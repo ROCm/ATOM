@@ -302,6 +302,10 @@ class Sequence:
     # default, so an unset rank adds nothing to the pickled state.
     pd_routed_dp_rank: int | None = None
 
+    # What `Scheduler.output_hooks` keeps on the request; its `outputs()` are
+    # added to the request's output. A class default, for the same reason.
+    extra_output: Any = None
+
     def __init__(
         self,
         token_ids: list[int],

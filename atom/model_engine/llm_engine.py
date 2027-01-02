@@ -1168,6 +1168,8 @@ class InputOutputProcessor:
                 "ttft": ttft,  # Time to first token in seconds
                 "tpot": tpot,  # Time per output token in seconds
             }
+            if req.extra_output is not None:
+                outputs[req.id].update(req.extra_output.outputs())
         return outputs
 
     def has_pending_requests(self):

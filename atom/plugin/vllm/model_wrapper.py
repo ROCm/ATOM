@@ -613,6 +613,15 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             else:
                 self.model = model_cls(self.atom_config)
 
+        if self.atom_config.enable_return_routed_experts and not (
+            self.is_spec_draft_model
+        ):
+            from atom.plugin.routed_experts import vllm_capture_sources
+
+            self.routed_experts_sources = vllm_capture_sources(
+                self.model, vllm_config.model_config.get_num_experts_per_tok()
+            )
+
         num_patched_post_load_hooks = _patch_required_act_dtype_post_load_hooks(
             self.model,
             vllm_config.model_config.dtype,

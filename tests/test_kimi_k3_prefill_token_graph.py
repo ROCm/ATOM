@@ -233,9 +233,13 @@ def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
     with _einops(), atom_without_aiter() as load:
         kimi = load("atom.model_ops.attentions.kimi_mla_gdn_attn")
     positions = torch.full((16,), 7)
+    slots = torch.full((16,), 7)
     runner = SimpleNamespace(
         config=SimpleNamespace(max_num_batched_tokens=8),
-        forward_vars={"positions": SimpleNamespace(gpu=positions)},
+        forward_vars={
+            "positions": SimpleNamespace(gpu=positions),
+            "slot_mapping": SimpleNamespace(gpu=slots),
+        },
     )
     build = kimi.KimiAiterMLAGDNMetadataBuilder.build_for_token_graph_capture
     builder = SimpleNamespace(model_runner=runner)
@@ -249,6 +253,10 @@ def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
     assert context.positions.data_ptr() == positions.data_ptr()
     assert torch.count_nonzero(positions[:8]) == 0
     assert bool((positions[8:] == 7).all())
+    # Its slots too, every row of the bucket on the pad slot.
+    assert attn_metadata.slot_mapping.data_ptr() == slots.data_ptr()
+    assert attn_metadata.slot_mapping.tolist() == [-1] * 8
+    assert bool((slots[8:] == 7).all())
     for tokens in (0, 9):
         message = f"bucket {tokens} is outside \\(0, max_num_batched_tokens=8]"
         with pytest.raises(ValueError, match=message):

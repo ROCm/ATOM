@@ -957,6 +957,19 @@ def test_take_prev_output_takes_the_status_queued_with_the_ids(processor):
     assert processor.recv_spec_status() == (None, None)
 
 
+def test_take_prev_output_runs_the_output_hooks_receive(processor):
+    """A take receives what each hook queued beside the ids, so the next output
+    step does not hand out `prev_batch`'s as its own."""
+    hook = mock.Mock()
+    processor.output_hooks = (hook,)
+    processor.prepare_sampled_ids(
+        _batch([10]), torch.tensor([5], dtype=torch.int32), mock.Mock()
+    )
+    hook.receive_output.assert_not_called()
+    assert processor.take_prev_output() is not None
+    assert hook.mock_calls == [mock.call.copy_output(), mock.call.receive_output()]
+
+
 def test_take_prev_output_takes_the_drafts_queued_with_the_ids(processor):
     """With a drafter each output step queues one draft set with its ids: a
     take hands them back with the ids, so the next output step's

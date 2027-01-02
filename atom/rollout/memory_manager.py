@@ -170,6 +170,7 @@ class MemoryManagerMixin:
       - self.attn_metadata_builder — owns any private pools in addition to
         the optional shared paged tensor (self.kv_cache)
       - self.enforce_eager (bool)
+      - self.step_hooks — `ModelRunner.step_hooks`
       - self.label (str)
       - self.h2d_owner — PublicationOwner for the current staging slot
       - self.tokenID_processor — tokenIDProcessor instance
@@ -189,6 +190,7 @@ class MemoryManagerMixin:
     reallocated (before the graphs are recaptured).
     """
 
+    step_hooks: tuple = ()
     # None once parameters and module-owned storage are both ready. An
     # empty dict still owes the module hooks if a previous wake failed.
     _released_weight_meta: dict[torch.nn.Parameter, torch.Size] | None = None
@@ -432,6 +434,8 @@ class MemoryManagerMixin:
         for name in vars(self).pop("_per_req_state_names", ()):
             vars(self).pop(name, None)
         vars(self).pop("_kv_cache_backup", None)
+        for hook in self.step_hooks:
+            hook.release_kv_cache()
         torch.cuda.empty_cache()
         logger.info(f"{self.label}: KV cache released (GPU memory freed)")
 

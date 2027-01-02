@@ -37,6 +37,7 @@ from atom.model_engine.engine_utility import (
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_engine.prefill_backlog import prefill_backlog
 from atom.model_engine.prefix_hash import attach_shipped_chains
+from atom.model_engine.routed_experts import scheduler_output_hooks
 from atom.model_engine.scheduler import DecodeScheduler, PrefillScheduler, Scheduler
 from atom.model_engine.sequence import (
     Sequence,
@@ -344,6 +345,7 @@ class EngineCore:
                 prefill_token_graphs=self.runner_mgr.call_func(
                     "prefill_token_graphs", wait_out=True
                 ),
+                output_hooks=scheduler_output_hooks(config),
             )
             if (
                 not dp_lockstep(config)

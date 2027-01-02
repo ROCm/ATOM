@@ -446,6 +446,9 @@ class ScheduledBatch:
     # (`Scheduler._inflight_token_block`, deferred): a step of pure middle
     # chunks then hands back the previous step's output.
     flush_prev: bool = False
+    # What `Scheduler.output_hooks` asks the runner's `step_hooks` to return
+    # with this step. A class default, so unset it is not pickled.
+    extra_output = None
 
     def __init__(
         self,
@@ -1040,6 +1043,10 @@ class ScheduledBatchOutput:
     pinned-memory allocator work on the next result's serialization path.
     """
 
+    # What the runner's `step_hooks` return with the token ids, for
+    # `Scheduler.output_hooks`. A class default, so unset it is not pickled.
+    extra_output = None
+
     def __init__(
         self,
         req_ids: list[int],
@@ -1118,6 +1125,11 @@ class Scheduler:
     :meth:`_update_from_kv_xfer_finished` (both sides).
     """
 
+    # Objects told of each request's schedule, output, preemption and finish,
+    # which exchange `extra_output` with the runner's `step_hooks`
+    # (`atom.model_engine.routed_experts`). None by default.
+    output_hooks: tuple = ()
+
     _ENGINE_LABEL = ""
     _METRICS_ROLE = ""
     # A preempted sequence recomputes its prompt here, which a KV change relies
@@ -1152,7 +1164,9 @@ class Scheduler:
         *,
         state_runtime: StateRuntime = DEFAULT_STATE_RUNTIME,
         prefill_token_graphs: bool = False,
+        output_hooks: tuple = (),
     ):
+        self.output_hooks = output_hooks
         # Separate phases yield decode only for buckets the runners recorded.
         self._yields_decode_to_group_prefill = (
             prefill_token_graphs and not config.enable_mixed_prefill_decode
@@ -3481,6 +3495,9 @@ class Scheduler:
         # Here for the same reason as the tick: what this pass decided about
         # blocks reaches the pool's backend once, whichever return was taken.
         self.block_manager.kv.flush()
+        if result is not None:
+            for hook in self.output_hooks:
+                hook.on_schedule(*result)
         self._record_throughput(num_prompt_tokens=_prompt_tokens_of(result))
         if not getattr(self, "_f1_diag_off", False):
             try:
@@ -4648,6 +4665,8 @@ class Scheduler:
         has_inflight_load = seq._counted_as_inflight_load
         seq.status = SequenceStatus.FINISHED
         seq.leave_reason = reason
+        for hook in self.output_hooks:
+            hook.on_reject(seq)
         seq.multimodal_data = None
         tracing.finish(seq, reason=reason)
         self._rejected.append(seq)
@@ -6318,6 +6337,8 @@ class Scheduler:
         if seq.is_partial_prefill:
             seq.is_partial_prefill = False
             self._partial_prefill_count -= 1
+        for hook in self.output_hooks:
+            hook.on_preempt(seq)
         # This free runs no `request_finished`; drop any stall-escaped save
         # tracker now so the connector's save loop cannot later read these
         # surrendered blocks (the mutator half of `should_defer_free`'s escape).
@@ -6552,6 +6573,8 @@ class Scheduler:
                 seq = running_by_id.get(request_id)
                 if seq is not None and "embedding_spans" in data:
                     seq.multimodal_cache_ready = True
+        for hook in self.output_hooks:
+            hook.on_output(batch, fwd_output, self.running)
         num_prefill = int(getattr(batch, "total_seqs_num_prefill", 0))
         prefill_ids = set(batch.req_ids[:num_prefill]) if num_prefill else set()
         # `seqs` is the batch just run (empty for a DP dummy); `batch` may be None.
@@ -7075,6 +7098,9 @@ class Scheduler:
                 # )
                 finished_seqs.append(seq)
 
+        for hook in self.output_hooks:
+            hook.on_settled(fwd_output, self.running)
+
         if stream_output_queue is not None and stream_outputs:
             stream_output_queue.put_nowait(stream_outputs)
 
@@ -7219,6 +7245,8 @@ class Scheduler:
             if reason == "aborted":
                 self._connector_abort_send(seq)
         seq.num_tokens = num_tokens
+        for hook in self.output_hooks:
+            hook.on_finish(seq, reason)
         seq.multimodal_data = None
         seq.status = SequenceStatus.FINISHED
         self.total_finished_requests += 1

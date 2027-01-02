@@ -100,6 +100,7 @@ from atom.model_engine.page_unit_checkpoint import (
     published_page_unit_bytes,
 )
 from atom.model_engine.recapture import RunnerRecapture
+from atom.model_engine.routed_experts import runner_step_hooks
 from atom.model_engine.run_labels import build_run_label
 from atom.model_engine.scheduler import (
     ScheduledBatch,
@@ -347,14 +348,19 @@ class TokenLocations(NamedTuple):
 
 
 class tokenIDProcessor:
+    # The runner's `step_hooks`, whose output rides the token ids' copy.
+    output_hooks: tuple = ()
+
     def __init__(
         self,
         runner: "ModelRunner",
         max_num_batched_tokens: int,
         use_spec: bool = False,
         num_spec_tokens: int = 0,
+        output_hooks: tuple = (),
     ):
         """Asynchronously copy the sampled_token_ids tensor to the host."""
+        self.output_hooks = output_hooks
         kv_cfg = getattr(runner.config, "kv_transfer_config", {}) or {}
         self.is_pipeline_parallel = (
             getattr(runner.config, "pipeline_parallel_size", 1) > 1
@@ -418,6 +424,11 @@ class tokenIDProcessor:
         data_ready: torch.cuda.Event,
         gpu_logprobs: torch.Tensor | None = None,
     ) -> None:
+        if self.output_hooks:
+            with torch.cuda.stream(self.async_copy_stream):
+                data_ready.wait(stream=self.async_copy_stream)
+                for hook in self.output_hooks:
+                    hook.copy_output()
         cpu_tensor_handle.send(gpu_tensor, ready=data_ready)
         if gpu_logprobs is None:
             self.logprobs_cpu.send_none()
@@ -425,8 +436,12 @@ class tokenIDProcessor:
             self.logprobs_cpu.send(gpu_logprobs, ready=data_ready)
 
     def recv_async_output(self, cpu_tensor_handle: D2HQueue) -> np.ndarray:
+        if not cpu_tensor_handle:
+            return np.empty(0, dtype=np.int32)
         output = cpu_tensor_handle.receive()
-        return np.empty(0, dtype=np.int32) if output is None else output
+        for hook in self.output_hooks:
+            hook.receive_output()
+        return output
 
     def recv_logprobs(self) -> torch.Tensor | None:
         """Pop and return the earliest logprobs from the async copy queue."""
@@ -498,6 +513,8 @@ class tokenIDProcessor:
             self.async_copy_stream,
         )
         self.logprobs_cpu = D2HQueue(None, self.async_copy_stream)
+        for hook in self.output_hooks:
+            hook.reset()
 
         self.prev_batch: ScheduledBatch | None = None
         self.prev_token_ids: torch.Tensor | None = None
@@ -1058,6 +1075,10 @@ def build_argmax_verify_picks(lm_head, runner) -> tuple[ArgmaxVerifyHead, int] |
 
 
 class ModelRunner:
+    # Objects given each target forward and a share of the KV budget, whose
+    # output returns with the step's token ids (`atom.model_engine.routed_experts`).
+    # None by default.
+    step_hooks: tuple = ()
     # Post-forward state stores issued so far: picks their descriptor slot.
     _post_forward_steps = 0
     # The verify head (`_bind_verify_head`), None where the logits are the
@@ -1220,11 +1241,13 @@ class ModelRunner:
         self._pp_ipc_rx = None
         self._pp_ipc_tx = None
         self._pp_pending_out: list = []
+        self.step_hooks = runner_step_hooks(self, config)
         self.tokenID_processor = tokenIDProcessor(
             self,
             self.config.max_num_batched_tokens,
             use_spec,
             self.num_spec_tokens,
+            self.step_hooks,
         )
         self.sampler = sampler_from_config(config)
         # Each `RequiredChannel` a batch has carried, as the kernels read it.
@@ -1717,6 +1740,8 @@ class ModelRunner:
             # scales and any indexer cache are regions of it, not attributes.
             for attr in ("kv_cache", *vars(self).pop("_per_req_state_names", ())):
                 vars(self).pop(attr, None)
+            for hook in vars(self).pop("step_hooks", ()):
+                hook.release_kv_cache()
             if hasattr(self, "model"):
                 del self.model
             if hasattr(self, "drafter"):
@@ -2351,6 +2376,8 @@ class ModelRunner:
         specs = list(self.attn_metadata_builder.sub_pool_specs())
         if hasattr(self, "draft_kv_builder"):
             specs += self.draft_kv_builder.sub_pool_specs()
+        for hook in self.step_hooks:
+            specs += hook.sub_pool_specs()
         return specs
 
     def _bind_draft_state(self) -> None:
@@ -2781,6 +2808,7 @@ class ModelRunner:
         # `free` is agreed above, so every rank raises here or none does.
         free_for_kv = KVConnectorFactory.connector_headroom(free, connector_bytes)
         available_for_kv = min(available_for_kv_budget, free_for_kv)
+        available_for_kv -= sum(hook.fixed_bytes() for hook in self.step_hooks)
 
         torch.set_default_device(None)
 
@@ -3230,6 +3258,10 @@ class ModelRunner:
             num_blocks=num_kvcache_blocks,
         )
 
+        # Charged to the PAGE budget, so allocated before the check below.
+        for hook in self.step_hooks:
+            hook.bind_kv_cache(num_kvcache_blocks)
+
         # Cross-validate: compare estimated vs actual KV cache allocation.
         # `actual_kv_bytes` includes BOTH the unified pool tensors (counted by
         # `block_bytes × num_blocks`) AND the per-request cache tensors (state
@@ -3243,7 +3275,9 @@ class ModelRunner:
         # straight from the sizing plan — which already absorbed the pipeline-
         # parallel reconciliation — so this mirrors the budget by construction
         # rather than re-deriving it.
-        expected_kv_bytes = self.pool_plan.total_reserved_bytes
+        expected_kv_bytes = self.pool_plan.total_reserved_bytes - sum(
+            hook.unallocated_bytes(num_kvcache_blocks) for hook in self.step_hooks
+        )
         # A pool another process allocated is not in this allocator's numbers.
         if expected_kv_bytes > 0 and self._kv_pool_memory().counted_by_torch:
             diff_pct = abs(actual_kv_bytes - expected_kv_bytes) / expected_kv_bytes
@@ -4739,7 +4773,7 @@ class ModelRunner:
         if verify_scheduler is not None:
             dspark_ell = verify_scheduler.ell_nonblocking()
 
-        return ScheduledBatchOutput(
+        output = ScheduledBatchOutput(
             req_ids=req_ids_out,
             token_ids=token_ids_out,
             draft_token_ids=draft_token_ids,
@@ -4750,6 +4784,9 @@ class ModelRunner:
             dspark_ell=dspark_ell,
             constraint_errors=constraint_errors(self),
         )
+        for hook in self.step_hooks:
+            hook.attach_output(output)
+        return output
 
     def _defer_pp_last_output(self, batch: ScheduledBatch, sampled_tokens):
         """Last PP stage: queue the sampled ids' D2H copy and return at once;
@@ -4945,6 +4982,8 @@ class ModelRunner:
         self._run_post_forward_state_stores(batch)
         # Every KV write of this forward is enqueued; sampling is not needed.
         self._kv_after_forward()
+        for hook in self.step_hooks:
+            hook.after_forward(batch)
         if pp_non_last or self._is_pure_middle_chunk(batch):
             # This return skips `postprocess`, hence propose() and the DP
             # collectives it carries. Run it for those and drop the ids.
@@ -5010,7 +5049,7 @@ class ModelRunner:
         if taken is None:
             return None
         token_id_dict, logprobs_map, rejected, bonus, draft_token_ids = taken
-        return ScheduledBatchOutput(
+        output = ScheduledBatchOutput(
             req_ids=list(token_id_dict),
             token_ids=list(token_id_dict.values()),
             draft_token_ids=draft_token_ids,
@@ -5019,6 +5058,9 @@ class ModelRunner:
             num_bonus=bonus,
             logprobs=logprobs_map,
         )
+        for hook in self.step_hooks:
+            hook.attach_output(output)
+        return output
 
     @torch.inference_mode()
     def flush_deferred_output(self) -> ScheduledBatchOutput:

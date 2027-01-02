@@ -154,7 +154,7 @@ quantization:
 
 moe:
   r3:
-    enabled: false                       # ATOM + R3 is fail-closed
+    enabled: false                       # true replays ATOM's expert ids
     record_router_logits: false
     replay_mode: hard_assignment
 

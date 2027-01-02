@@ -13,6 +13,9 @@ import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from routed_experts_helpers import routes_patch
+
+from atom.model_engine.routed_experts import RoutedExpertsRunnerHook
 
 runner_module = None  # bound by `_runner_module` for the whole file
 
@@ -845,6 +848,114 @@ def test_host_mirror_lookup_works_for_multi_element_tensors():
 
     gc.collect()
     assert key not in ot._HOST_MIRRORS
+
+
+class _DeviceRows:
+    """Rows whose host copy is another object, as a device tensor's is."""
+
+    def __init__(self, rows):
+        self._rows = torch.from_numpy(rows)
+
+    def to(self, device, non_blocking=False):
+        return self._rows.clone()
+
+
+def _gpu_routes(req_id, start, values):
+    rows = np.asarray(values).reshape(len(values), 1, 1)
+    return routes_patch(
+        (req_id, start, rows),
+        to_rows=_DeviceRows,
+    )
+
+
+@pytest.fixture
+def routes_hook(cpu_processor):
+    """The routed-expert hook on `cpu_processor`; its rows are put in
+    `_gathered`, where `after_forward` leaves them."""
+    hook = RoutedExpertsRunnerHook(runner=None)
+    cpu_processor.output_hooks = (hook,)
+    return hook
+
+
+def _send_ids(processor, mirrored=False):
+    ids = torch.tensor([3], dtype=torch.int32)
+    if mirrored:
+        attach_host_mirror(ids, ids.clone(), mock.Mock())
+    processor.send_to_cpu_async(ids, processor.token_ids_cpu, mock.Mock())
+
+
+def _received_routes(processor, hook):
+    processor.recv_async_output(processor.token_ids_cpu)
+    output = SimpleNamespace()
+    hook.attach_output(output)
+    return output.extra_output
+
+
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_routes_ride_the_token_copy_and_wait_for_their_own(
+    cpu_processor, routes_hook, mirrored
+):
+    """The device rows are held until their copy was waited on, also beside ids
+    with a host mirror, which queue no copy; they are handed out once."""
+    routes_hook._gathered.append(_gpu_routes(7, 0, [5, 6]))
+    refs = [weakref.ref(routes_hook._gathered[0].rows)]
+    _send_ids(cpu_processor, mirrored)
+    seen = _record_alive_at(routes_hook._copies[0].copy_done, refs)
+
+    got = _received_routes(cpu_processor, routes_hook)
+
+    assert seen == [[True]]
+    assert refs[0]() is None
+    assert isinstance(got.rows, np.ndarray)
+    assert got.rows[:, 0, 0].tolist() == [5, 6]
+    assert _received_routes(cpu_processor, routes_hook) is None
+
+
+def test_middle_chunk_routes_ride_the_next_copy_not_the_pending_one(
+    cpu_processor, routes_hook
+):
+    """An output-less middle chunk queues no copy: its rows ride the next send,
+    ahead of that step's own."""
+    routes_hook._gathered.append(_gpu_routes(7, 0, [1, 1]))
+    _send_ids(cpu_processor)
+    routes_hook._gathered.append(_gpu_routes(7, 2, [2, 2]))
+    routes_hook._gathered.append(_gpu_routes(7, 4, [3]))
+    got = _received_routes(cpu_processor, routes_hook)
+    assert got.rows[:, 0, 0].tolist() == [1, 1]
+
+    routes_hook._gathered.append(_gpu_routes(8, 0, [9]))
+    _send_ids(cpu_processor)
+    got = _received_routes(cpu_processor, routes_hook)
+    assert got.req_ids.tolist() == [7, 7, 8]
+    assert got.starts.tolist() == [2, 4, 0]
+    assert got.rows[:, 0, 0].tolist() == [2, 2, 3, 9]
+
+
+def test_middle_chunk_before_any_output_waits_for_the_first_copy(
+    cpu_processor, routes_hook
+):
+    routes_hook._gathered.append(_gpu_routes(9, 0, [4]))
+    assert _received_routes(cpu_processor, routes_hook) is None
+    _send_ids(cpu_processor)
+    got = _received_routes(cpu_processor, routes_hook)
+    assert got.rows[:, 0, 0].tolist() == [4]
+
+
+def test_clean_waits_for_the_routes_copies_it_drops(cpu_processor, routes_hook):
+    routes_hook._gathered.append(_gpu_routes(9, 0, [4]))
+    refs = [weakref.ref(routes_hook._gathered[0].rows)]
+    _send_ids(cpu_processor)
+    seen = _record_alive_at(routes_hook._copies[0].copy_done, refs)
+    cpu_processor.clean()
+    assert seen == [[True]]
+    assert refs[0]() is None and routes_hook._copies == []
+
+
+def test_clean_drops_the_routes_with_their_batch(cpu_processor, routes_hook):
+    routes_hook._gathered.append(_gpu_routes(9, 0, [4]))
+    cpu_processor.clean()
+    _send_ids(cpu_processor)
+    assert _received_routes(cpu_processor, routes_hook) is None
 
 
 @pytest.mark.parametrize("agrees", [False, True])

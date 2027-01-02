@@ -24,8 +24,16 @@ def _experts(use_triton=None, dp_size=1, use_ep=False, use_triton_ep=False):
     return SimpleNamespace(quant_method=quant_method, dp_size=dp_size, use_ep=use_ep)
 
 
-def _config(dp_attention=False, moe_backend="standard", fake_eplb=False, pcp=1, dcp=1):
+def _config(
+    dp_attention=False,
+    moe_backend="standard",
+    fake_eplb=False,
+    pcp=1,
+    dcp=1,
+    return_routes=False,
+):
     return SimpleNamespace(
+        enable_return_routed_experts=return_routes,
         enable_dp_attention=dp_attention,
         moe_backend=moe_backend,
         fake_eplb=fake_eplb,
@@ -59,6 +67,7 @@ def test_supported_paths(experts, dp_attention):
         (_experts(), _config(fake_eplb=True), "--fake-eplb"),
         (_experts(), _config(pcp=2), "-pcp 1"),
         (_experts(use_ep=True), _config(dcp=2), "-dcp 1"),
+        (_experts(), _config(return_routes=True), "--enable-return-routed-experts"),
     ],
 )
 def test_unsupported_paths_are_rejected(experts, config, hint):

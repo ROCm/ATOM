@@ -235,6 +235,7 @@ def runtime_config(**overrides):
         "parallel_config": SimpleNamespace(data_parallel_size=1),
         "enable_dp_attention": False,
         "enable_tbo": False,
+        "enable_return_routed_experts": False,
         "enable_tbo_decode": False,
         "kv_transfer_config": None,
         "enable_rapidserve": False,

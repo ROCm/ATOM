@@ -726,6 +726,7 @@ def _startup_runners(monkeypatch, core, eager):
         kv_transfer_config=None,
         prefill_admit_policy="interval",
         enable_dwdp=False,
+        enable_return_routed_experts=False,
     )
 
     def call(name, *args, **kwargs):

@@ -21,7 +21,10 @@ from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.multi.multi_connector import validate_multi_config
 from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
 from atom.model_engine import per_request_state
-from atom.model_engine.capabilities import pcp_group_size_of
+from atom.model_engine.capabilities import (
+    forward_pulls_peer_weights,
+    pcp_group_size_of,
+)
 from atom.model_engine.mixed_budget import prefill_floor
 from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefill_delayer import PREFILL_ADMIT_POLICIES
@@ -2634,6 +2637,108 @@ def _dwdp_gfx() -> str:
     return get_gfx_runtime()
 
 
+def _check_host_routed_experts(config: "Config") -> None:
+    """Refuse a host that would not collect every row ATOM routes."""
+    plugin = config.plugin_config
+    if plugin is None or not (plugin.is_vllm or plugin.is_sglang):
+        raise ValueError(
+            "enable_return_routed_experts in plugin mode requires vLLM or SGLang: "
+            "the host collects the routes, and no other host has a collector ATOM "
+            "binds to"
+        )
+    # vLLM checks this for its own platforms only and drops the routes on ATOM's.
+    if plugin.is_vllm and not getattr(plugin.vllm_config, "use_v2_model_runner", False):
+        raise ValueError(
+            "enable_return_routed_experts under vLLM requires Model Runner V2, "
+            "which collects the routes; set VLLM_USE_V2_MODEL_RUNNER=1"
+        )
+    if config.enable_tbo or config.enable_tbo_decode:
+        raise ValueError(
+            "enable_return_routed_experts does not support two-batch overlap in "
+            "plugin mode: the host's buffer is indexed by batch row, and both "
+            "micro-batches would write its first rows"
+        )
+    # The host's own setting: ATOM's `speculative_config` leaves out most of
+    # SGLang's algorithms, NGRAM among them, whose worker drops the routes.
+    if (
+        getattr(plugin.vllm_config, "speculative_config", None) is not None
+        if plugin.is_vllm
+        else plugin.sglang_speculative_algorithm is not None
+    ):
+        raise ValueError(
+            "enable_return_routed_experts does not support speculative decoding "
+            "in plugin mode: collecting the accepted tokens' routes is up to each "
+            "of the host's speculative workers, and none is validated with ATOM. "
+            "Turn speculative decoding off"
+        )
+
+
+def check_return_routed_experts(config: "Config") -> None:
+    """Refuse topologies that cannot assemble a full [seq_len-1] route tensor.
+
+    Under vLLM and SGLang the host collects the routes
+    (`atom/plugin/routed_experts.py`); `_check_host_routed_experts` holds what
+    only it needs. DCP / PCP, PP, Ulysses SP, KV transfer and RapidServe each
+    leave rank 0's capture without the whole step's routes or without a buffer;
+    DWDP runs undeferred, which returns no routes; TP MegaMoE routes without
+    `select_experts`, where the capture is taken; and `--fake-eplb` replaces the
+    router logits, so the routes would not be the model's.
+    """
+    if not config.enable_return_routed_experts:
+        return
+    plugin = config.plugin_config
+    if (plugin is not None and plugin.is_plugin_mode) or is_plugin_mode():
+        _check_host_routed_experts(config)
+    if (
+        config.decode_context_parallel_size != 1
+        or config.prefill_context_parallel_size != 1
+    ):
+        raise ValueError(
+            "enable_return_routed_experts requires decode_context_parallel_size "
+            "== 1 and prefill_context_parallel_size == 1"
+        )
+    if config.pipeline_parallel_size != 1:
+        raise ValueError(
+            "enable_return_routed_experts requires pipeline_parallel_size == 1"
+        )
+    if config.sequence_parallel_size != 1:
+        raise ValueError(
+            "enable_return_routed_experts requires sequence_parallel_size == 1: "
+            "each SP rank routes only its own token range, so rank 0 cannot "
+            "capture the whole step"
+        )
+    if config.kv_transfer_config:
+        raise ValueError(
+            "enable_return_routed_experts does not support KV transfer "
+            "(prefill/decode disaggregation or KV offload); routed-expert "
+            "metadata is not moved with KV blocks"
+        )
+    if config.enable_rapidserve:
+        raise ValueError(
+            "enable_return_routed_experts does not support RapidServe "
+            "prefill/decode disaggregation; decode skips KV allocation and "
+            "never initializes the process-local capture buffer"
+        )
+    if forward_pulls_peer_weights(config):
+        raise ValueError(
+            "enable_return_routed_experts does not support --enable-dwdp: its "
+            "output is not deferred, and routes are read back with deferred "
+            "output"
+        )
+    if config.moe_backend == "mega" and not config.enable_expert_parallel:
+        raise ValueError(
+            "enable_return_routed_experts does not support --moe-backend mega "
+            "without --enable-expert-parallel: TP MegaMoE routes inside its own "
+            "path, so no routes are captured"
+        )
+    if config.fake_eplb:
+        raise ValueError(
+            "enable_return_routed_experts does not support --fake-eplb: it "
+            "replaces the router logits with balanced ones, so the captured "
+            "routes would not be the model's"
+        )
+
+
 def is_muse_spark_hf(hf_config) -> bool:
     """Whether ``hf_config`` describes a Muse Spark model."""
     return getattr(hf_config, "model_type", "") in (
@@ -2792,6 +2897,10 @@ class Config:
     # DSA permits an explicit OPUS opt-in; V4/V4.1 follow their scorer backend.
     index_cache_layout: str | None = None
     enable_prefix_caching: bool = True
+    # Return per-request MoE routes from generate() as int16
+    # [seq_len - 1, num_layers, top_k]. Configurations that could return
+    # incomplete routes are refused (`check_return_routed_experts`).
+    enable_return_routed_experts: bool = False
     enable_chunked_prefill: bool = True
     enable_log_stats: bool = True
     enable_request_context_metrics: bool = False
@@ -3796,6 +3905,8 @@ class Config:
         self._check_tbo_support()
         # After TBO is final: "auto" never picks the mailbox next to decode TBO.
         self._resolve_dcp_comm_backend()
+
+        check_return_routed_experts(self)
 
         if self.speculative_config is not None:
             num_spec = self.speculative_config.num_speculative_tokens

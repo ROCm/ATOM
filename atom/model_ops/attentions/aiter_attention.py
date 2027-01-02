@@ -291,6 +291,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     # another the day the two stop agreeing.
     BACKEND: ClassVar[type[AiterBackend]] = AiterBackend
     BLOCK_TABLE_EXTENDER: ClassVar[list[list[int]]] = [[]]
+    supplies_token_slots = True
     # The device side of the window checkpoint (`swa_window_copy.py`), built when the pools exist
     _swa_window_copier: SwaWindowCopier | None = None
     # EagleProposer fuses the per-draft-step position bump into

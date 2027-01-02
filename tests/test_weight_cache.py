@@ -463,6 +463,17 @@ def test_a_backend_switch_loading_goes_by_is_in_the_key(tmp_path, monkeypatch, n
     assert key._diff_key(on, off) == [f"env.{name}: daemon=1 client=0"]
 
 
+def test_the_routed_experts_flag_is_in_the_key(tmp_path, monkeypatch):
+    """It turns `ATOM_M3_SP_PREFILL` off, and the weights that loads."""
+    on, off = (
+        _key(tmp_path, monkeypatch, enable_return_routed_experts=flag)
+        for flag in (True, False)
+    )
+    assert key._diff_key(on, off) == [
+        "options.enable_return_routed_experts: daemon=True client=False"
+    ]
+
+
 def test_the_quantization_config_is_in_the_key(tmp_path, monkeypatch):
     quant = [SimpleNamespace(compute_hash=lambda h=h: h) for h in ("fp8", "online")]
     a, b = (_key(tmp_path, monkeypatch, quant_config=q) for q in quant)

@@ -243,6 +243,7 @@ class ScheduledBatch:
 | `is_dummy_run` | `bool` | A fabricated batch: the warmup forward (before the KV pool is bound) or a dynamic-chunking profile; never an idle DP rank's step, which has no request |
 | `num_spec_step` | `int` | Number of speculative decode steps (`mtp_k`) |
 | `scheduled_spec_decode_tokens` | `np.ndarray[int32]` | Draft tokens from the prior speculative step, densified to `[bs, num_spec_step]` in batch order (the constructor takes them keyed by request ID) |
+| `extra_output` | `RoutesRequest \| None` | What `Scheduler.output_hooks` asks the runner to return with this step; set by `enable_return_routed_experts` only: the prefix-cache hits whose positions no earlier step returned routes for (`prefix_ranges`), and each request's preemption count once any is nonzero (`epochs`). See [Routed-expert replay](#routed-expert-replay) |
 
 ### ScheduledBatchOutput
 
@@ -257,6 +258,7 @@ Returned by the model runner after a forward pass:
 | `is_deferred_out`, `is_prev_prefill` | Deferred-output and previous-prefill state |
 | `logprobs` | Optional sampled-token log probabilities |
 | `dspark_ell` | Optional request-ID-to-verification-length map from the DSpark scheduler |
+| `extra_output` | What the runner's `step_hooks` return with the ids: a `RoutedExpertsPatch` under `enable_return_routed_experts`, the step's route rows, one segment per request, each starting at an absolute position. See [Routed-expert replay](#routed-expert-replay) |
 
 The output owns the storage of `draft_token_ids`, `num_rejected`, and
 `num_bonus`. The constructor copies non-owning NumPy views and retains
@@ -315,6 +317,63 @@ synchronizes its own `copy_done` completion event.
 
 `token_ids` contains accepted-token rows, not the runner's intermediate mapping:
 the runner extracts the deferred-output sentinel before constructing this object.
+
+### Routed-expert replay
+
+With `enable_return_routed_experts`, each request accumulates its MoE routes
+(int16 `[seq_len - 1, num_hidden_layers, top_k]`) in a `RequestRoutes` on its
+`Sequence.extra_output`, and `generate()` returns them as `routed_experts`. All
+of it is in `atom/model_engine/routed_experts.py`: a runner hook
+(`ModelRunner.step_hooks`) and a scheduler hook (`Scheduler.output_hooks`). With
+the flag off both tuples are empty and every `extra_output` is `None`.
+
+Under vLLM and SGLang the host's own `--enable-return-routed-experts` turns it on
+and the host collects and returns the routes, in its own format; none of the hooks
+below run. ATOM's MoE layers only hand their logical expert ids to the host's
+collector (`atom/plugin/routed_experts.py`). vLLM needs Model Runner V2
+(`VLLM_USE_V2_MODEL_RUNNER=1`), and two-batch overlap and speculative decoding are
+refused on both. The
+rest of this section is native ATOM.
+
+- **Capture.** `allocate_kv_cache` has the hook allocate one buffer indexed by
+  KV slot, `[num_slots + 1, num_hidden_layers, top_k]` (the extra row absorbs
+  CUDA-graph pad slots), and bind each target `FusedMoE` to its layer of it on
+  TP rank 0. The bound layers' `select_experts` hand over their `topk_ids`, and
+  the forward's last MoE layer scatters them all at its `slot_mapping` in one
+  write (ids in a buffer the layers share are written by each layer at once). HERD routing, which drops a candidate inside the
+  kernel, is turned off on every rank. Sleep frees the buffer with the KV
+  cache; wake binds a new one.
+- **Export.** After each forward the hook gathers that step's slots in batch
+  token order; the next token copy takes the gathered rows to the host on the
+  async copy stream, and they return as that copy's
+  `ScheduledBatchOutput.extra_output`, the same deferral as the tokens. A
+  prefix-cache hit adds its `prefix_ranges`, read from the cached blocks. A pure
+  middle prefill chunk queues no copy: its rows stay on the device and ride the
+  next step's copy (any step with output, a DP dummy included), so they arrive
+  one output later than a step's own.
+- **Merge.** `postprocess` has the hook apply each segment to its request by id.
+  Overlap overwrites; a segment starting past the rows held raises. Rows for a
+  request that has left `running` are dropped: a finished request's extra row
+  is past its routes, and a preempted request drops its held rows, rewinds
+  `forwarded_end` to 0, and asks for every position again (a prefix hit from the
+  blocks it resumes on, which may hold a newer forward's KV after a weight sync;
+  the rest by recompute). Each preemption also bumps the request's `epoch`, and
+  every segment carries the epoch it was scheduled under, so a segment from
+  before the preemption that arrives after the request resumes (waiting
+  middle-chunk rows, or an output still in flight) is dropped too. Rejected
+  speculative rows are trimmed each step.
+- **Finish.** The routes are trimmed to `num_tokens - 1` rows and frozen.
+  After each output the hook records `owed_from`, the first position a scheduled
+  forward still owes routes for: the just-scheduled batch's, plus any middle
+  chunks' whose rows have not arrived (`held_from` until a copy takes them). A
+  request finishing early (abort, structured-output or logprob error) may return
+  fewer rows when the missing ones are owed; fewer rows with nothing owed before
+  `num_tokens - 1` raises. Mid-prefill, including a mid-recompute after
+  preemption (where `forwarded_end` may already sit past the prompt), bounds the
+  check by `forwarded_end` rather than `num_tokens - 1`: the tail never ran.
+  These checks cover a running request only. A request finished from `waiting`
+  (`_finish_rejected_waiting`: an abort or "unschedulable", possibly after a
+  preemption) returns the rows it holds unchecked — 0 after a preemption.
 
 ## Block manager
 

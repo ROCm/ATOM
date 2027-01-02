@@ -6,7 +6,7 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 if TYPE_CHECKING:
     from atom.distributed.pcp_utils import PcpBalGroup
@@ -120,6 +120,11 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
     #: The builder holding the per-request state when this one does not: a
     #: draft's, set by `ModelRunner` once every builder exists.
     state_owner = None
+
+    # Every forward's `attn_metadata.slot_mapping` holds one KV slot per token
+    # the step runs, graph capture included. Routed-expert capture indexes by
+    # it, so `enable_return_routed_experts` refuses a builder that does not.
+    supplies_token_slots: ClassVar[bool] = False
 
     def recapture_block_reason(self) -> str | None:
         """Return a reason if this builder's state cannot be recaptured in place."""
@@ -1827,7 +1832,9 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         token-graph bucket. A dummy step: the model's eager regions hand back
         a tensor of their output's shape (Kimi-K3's split regions, zeros) and
         write no KV or state -- a replay runs them on the live step -- and the
-        segments need only its shape."""
+        segments need its shape and, where they capture routed experts, its
+        slots: every row's is the pad slot here, in the buffer a live prefill
+        stages its own in."""
         limit = self.model_runner.config.max_num_batched_tokens
         if not 0 < tokens <= limit:
             raise ValueError(
@@ -1836,6 +1843,8 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             )
         positions = self.model_runner.forward_vars["positions"].gpu[:tokens]
         positions.zero_()
+        slots = self.model_runner.forward_vars["slot_mapping"].gpu[:tokens]
+        slots.fill_(PAD_SLOT_ID)
         context = Context(
             positions=positions,
             is_prefill=True,
@@ -1845,7 +1854,10 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             running_bs=1,
             running_tokens=tokens,
         )
-        return AttentionMetaData(max_seqlen_q=tokens, max_seqlen_k=tokens), context
+        attn_metadata = AttentionMetaData(
+            slot_mapping=slots, max_seqlen_q=tokens, max_seqlen_k=tokens
+        )
+        return attn_metadata, context
 
     # The `running_bs` a prefill's model records some of its layers at as
     # `ReqGraph`s, each on `build_for_req_graph_capture`'s step

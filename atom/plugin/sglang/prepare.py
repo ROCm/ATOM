@@ -116,6 +116,11 @@ def prepare_model(config: Any):
 
         install_sglang_tbo_compat_patches()
 
+    if atom_config.enable_return_routed_experts:
+        from atom.plugin.routed_experts import install_sglang_routed_experts
+
+        install_sglang_routed_experts()
+
     model_cls = _ATOM_SUPPORTED_MODELS[model_arch]
     logger.info("ATOM model class for %s is %s", model_arch, model_cls)
 

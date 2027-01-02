@@ -43,6 +43,7 @@ def setup(monkeypatch, impl):
         parallel_config=SimpleNamespace(data_parallel_size=1),
         moe_ep_flatten_tp_across_dp=False,
         moe_all2all_backend="none",
+        enable_return_routed_experts=False,
     )
     monkeypatch.setattr(impl.qwen, "get_current_atom_config", lambda: config)
     monkeypatch.setattr(impl.topk, "get_current_atom_config", lambda: config)

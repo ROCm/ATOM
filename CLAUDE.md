@@ -103,6 +103,11 @@ Key entry points:
   the speculative status after the target's launch) or stages the step before
   that status and restages what it moves once taken
   (`settles_spec_status` / `take_spec_status`)
+- Rollout Router Replay (`--enable-return-routed-experts`):
+  `atom/model_engine/routed_experts.py`, its runner and scheduler hooks
+  (`ModelRunner.step_hooks`, `Scheduler.output_hooks`; empty with the flag off),
+  which exchange the `extra_output` of a batch, its output and a sequence; the
+  capture itself in `atom/model_ops/fused_moe/routed_experts_capturer.py`
 - Peer embedding: `atom/model_ops/peer_embedding.py` — a vocab-parallel
   embedding read from each row's owner rank's shard (HIP IPC), one launch;
   `shared_peer_embedding` one mapping an embedding and group (a DSpark draft

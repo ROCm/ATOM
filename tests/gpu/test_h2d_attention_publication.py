@@ -583,6 +583,23 @@ def test_kimi_capture_has_one_publication_and_rejects_rewrite(monkeypatch, dcp, 
     assert saved.tolist() == [0, 1, 2, 3]
 
 
+@pytest.mark.parametrize("q", [1, 4])
+def test_gdn_capture_has_a_slot_for_every_token_of_the_graph(monkeypatch, q):
+    """An MTP verify graph runs `bs * max_qlen` tokens, not `bs`."""
+    from atom.model_ops.attentions.gdn_attn import GDNAttentionMetadataBuilder
+
+    runner, builder = make_runner(monkeypatch, "mha", q=q, tbo=False)
+    builder.__class__ = GDNAttentionMetadataBuilder
+    builder._build_gdn_capture_metadata = lambda bs: None
+    runner.h2d_owner.begin()
+    md, _ = builder.build_for_cudagraph_capture(3)
+    assert md.slot_mapping.shape == (3 * q,)
+    assert md.slot_mapping.data_ptr() == (
+        runner.forward_vars["slot_mapping"].gpu.data_ptr()
+    )
+    finish(runner)
+
+
 @pytest.mark.parametrize("kind", ["mla", "mha"])
 @pytest.mark.parametrize("pp", [1, 2])
 @pytest.mark.parametrize("q,replay", [(1, False), (4, False), (4, True)])
