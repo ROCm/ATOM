@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""SDMA setup over a 2-rank gloo group with a stand-in aiter `SdmaComm`: a
-failure on one rank makes every rank fall back to RCCL, in step (no rank left
-in a collective the others skipped), with mori's queues freed where they were
-set up."""
+"""SDMA setup over a 2-rank gloo group with a stand-in aiter `SdmaComm`: every
+rank that set up zeroes its signal counters; a failure on one rank makes every
+rank fall back to RCCL, in step (no rank left in a collective the others
+skipped), with mori's queues freed where they were set up."""
 
 import sys
 import types
@@ -84,8 +84,10 @@ def _rank(rank, init_file, fail, results):
     from atom.model_ops.qwen4_exp import sp_sdma
 
     sp_sdma._local_unavailable_reason = lambda: None
-    # (fx, push_all, push_one, wait_all)
-    sp_sdma._build_kernels = lambda rank, world: (None,) * 4
+    # (fx, push_all, push_one, wait_all, reset_all)
+    sp_sdma._build_kernels = lambda rank, world: (None,) * 5
+    # A rank with a queue zeroes its signal counters before the agreement.
+    sp_sdma._MoriSdma.reset = lambda self: events.append("reset")
     reasons = []
     sp_sdma.logger.warning = lambda msg, *args: reasons.append(msg % args)
     torch.cuda.current_device = lambda: 0
@@ -100,22 +102,25 @@ def _rank(rank, init_file, fail, results):
 @pytest.mark.parametrize(
     "fail,events,reasons",
     [
+        # Every rank sets up, zeroes its counters and keeps SDMA.
+        ("", [["commit", "reset"], ["commit", "reset"]], None),
         # Rank 1 cannot construct it: nobody enters the collective commit.
         (
             "init",
-            [],
+            [[], []],
             ("another TP rank cannot set up SDMA", "setup failed: no SDMA bitcode"),
         ),
-        # Rank 1 got no SDMA queue: every rank frees its committed setup.
+        # Rank 1 got no SDMA queue: rank 0 sets up and zeroes its counters,
+        # then every rank frees its committed setup.
         (
             "queues",
-            ["commit", "close"],
+            [["commit", "reset", "close"], ["commit", "close"]],
             ("another TP rank cannot use SDMA", "mori set up no SDMA queue"),
         ),
         # Rank 0 cannot get mori's uid: nobody enters the uid broadcast.
         (
             "uid",
-            [],
+            [[], []],
             ("no bootstrap interface", "another TP rank cannot set up SDMA"),
         ),
     ],
@@ -135,9 +140,13 @@ def test_one_rank_failing_falls_back_on_all(
             p.kill()
         pytest.fail("a rank is stuck in a setup collective")
     got = dict(results)
+    fell_back = [fail != ""] * WORLD
     assert {r: got[r][:2] for r in got} == {
-        r: ([True] * WORLD, events) for r in range(WORLD)
+        r: (fell_back, events[r]) for r in range(WORLD)
     }
+    if reasons is None:
+        assert all(not got[r][2] for r in range(WORLD)), got
+        return
     # Each rank falls back for the failure it was given, not another error.
     for r in range(WORLD):
         assert len(got[r][2]) == 1 and reasons[r] in got[r][2][0], (r, got[r][2])

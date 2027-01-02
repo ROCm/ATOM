@@ -8,7 +8,13 @@ result against a reference: the all-gather bit for bit, the reduce-scatter
 against the fp32 sum. Token counts not divisible by the TP size, several
 chunk / push counts and a slow producer (`torch.cuda._sleep`) cover the
 padding, the chunk offsets and the waits. Like a decoder, the steps
-alternate all-gather and reduce-scatter so both receive slots get reused."""
+alternate all-gather and reduce-scatter so both receive slots get reused;
+every other step defers the all-gather wait and produces the reduce-scatter
+rows chunk by chunk, which must be called for the peers' rows first.
+
+The signal counters are left holding garbage before setup, as their
+uninitialized allocation can: setup must zero them, or the first waits pass
+before the rows have landed."""
 
 import itertools
 import os
@@ -20,6 +26,8 @@ import torch.multiprocessing as mp
 
 HIDDEN = 2560
 CAPACITY = 16384
+# A counter value a wait would take as long since reached.
+GARBAGE = 0x40000000
 # (tokens, reduce-scatter chunks, all-gather pushes)
 STEPS = [
     (12000, 4, 4),
@@ -40,6 +48,14 @@ def _rank(rank, world, init_file, failures):
     )
     from atom.model_ops.qwen4_exp import sp_sdma
 
+    init = sp_sdma._MoriSdma.__init__
+
+    def init_with_garbage(self, comm):
+        init(self, comm)
+        self.reset(GARBAGE)
+        torch.cuda.synchronize()
+
+    sp_sdma._MoriSdma.__init__ = init_with_garbage
     group = dist.group.WORLD
     col = sp_sdma.get_sdma_collectives(CAPACITY, HIDDEN, torch.bfloat16, group)
     errors = []
@@ -60,14 +76,35 @@ def _rank(rank, world, init_file, failures):
                 torch.cuda._sleep(1_000_000)
                 writer.rows(a, b).copy_(full[rank * local + a : rank * local + b])
                 writer.push(a, b)
-            if not torch.equal(writer.finish(), full[:tokens]):
+            gathered = writer.finish(wait=step % 2 == 0)
+            own = slice(rank * local, min((rank + 1) * local, tokens))
+            if not torch.equal(gathered[own], full[own]):
+                errors.append(f"all-gather step {step}: own rows before the wait")
+            writer.wait()
+            if not torch.equal(gathered, full[:tokens]):
                 errors.append(f"all-gather step {step} ({tokens} tokens)")
             # Reduce-scatter of every rank's partial sums.
             parts = torch.randn(
                 world, tokens, HIDDEN, generator=gen, device="cuda"
             ).bfloat16()
             torch.cuda._sleep(3_000_000)
-            got = col.reduce_scatter(parts[rank] * 1, local, chunks).result()
+            if step % 2:
+                mine, calls = parts[rank], []
+
+                def produce(r0, r1, mine=mine, calls=calls):
+                    calls.append((r0, r1))
+                    torch.cuda._sleep(300_000)
+                    return mine[r0:r1] * 1
+
+                pending = col.reduce_scatter(produce, local, chunks, num_tokens=tokens)
+                mine_rows = [c for c in calls if own.start <= c[0] < own.stop]
+                if own.start < tokens and calls[-1:] != [(own.start, own.stop)]:
+                    errors.append(f"step {step}: own rows not produced last: {calls}")
+                if len(mine_rows) > 1:
+                    errors.append(f"step {step}: own rows produced twice: {calls}")
+            else:
+                pending = col.reduce_scatter(parts[rank] * 1, local, chunks)
+            got = pending.result()
             ref = torch.zeros(world * local, HIDDEN, device="cuda")
             ref[:tokens] = parts.float().sum(0)
             ref = ref[rank * local : (rank + 1) * local]
