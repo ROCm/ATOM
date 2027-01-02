@@ -5300,8 +5300,8 @@ class Scheduler:
            prompt tokens behind it, so the tokens are there to forward. Only the
            rolling state class forks, so this job asks it directly.
 
-        No-op for models without per-request state, and for any prompt shorter
-        than one checkpoint interval.
+        No-op for models without per-request state. A prompt shorter than one
+        checkpoint interval has no rung, but its end and a demand still cut it.
         """
         bm = self.block_manager
         if self._requires_atomic_prefill(seq):

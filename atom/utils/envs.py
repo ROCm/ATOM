@@ -766,9 +766,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
     ),
     # Smallest gap, in tokens, a demand checkpoint is placed for: from the last
-    # checkpoint the prompt can resume from (in HBM, or in a state tier inside
-    # the engine's process) to where the new one would be kept. A checkpoint
-    # stores one state image whatever it saves. 0 places every demand.
+    # checkpoint the prompt can resume from (in HBM, or in the state tier of
+    # lmcache_offload or mooncake_store) to where the new one would be kept. A
+    # checkpoint stores one state image whatever it saves. 0 places every demand.
     "ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS": lambda: _nonnegative_int_env(
         "ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS", 0
     ),

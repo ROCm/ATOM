@@ -3828,7 +3828,7 @@ class TestPromptEndAnchorTemplateMargin:
         assert self._dropped(bm) == 1
 
     def test_a_deferred_next_turn_is_dropped_once_however_often_it_asks(self):
-        """Counted once per seq, as the other two demand counters are, and not
+        """Counted once per seq, as the other demand counters are, and not
         at all for a replayed hit, which wants no demand whatever the floor."""
         bm = self._grid_bm()
         t1 = self._prompt([], 7 * self.BLOCK + 5)
@@ -4922,6 +4922,7 @@ def test_the_demand_minimum(
 
     def run(tokens):
         seq = stateful_seq(tokens)
+        bm.can_allocate(seq)  # asked again for a request the queue defers
         if not grid:
             return run_prompt_on_the_ladder(bm, seq)
         bm.allocate(seq, bm.can_allocate(seq))
