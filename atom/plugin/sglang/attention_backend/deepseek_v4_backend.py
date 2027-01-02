@@ -157,6 +157,8 @@ class ATOMDeepseekV4BackendForSgl(AttentionBackend):
 
         values = dict(getattr(forward_batch, "__dict__", {}))
         values.update(
+            # The raw batch's slots are the live requests' alone.
+            num_padding=bs - forward_batch.out_cache_loc.numel() // tokens_per_req,
             actual_forward_mode=getattr(
                 forward_batch, "actual_forward_mode", forward_batch.forward_mode
             ),
@@ -169,154 +171,6 @@ class ATOMDeepseekV4BackendForSgl(AttentionBackend):
             spec_info=spec_info,
         )
         return SimpleNamespace(**values)
-
-    def _init_decode_cuda_graph_metadata(
-        self,
-        *,
-        bs: int,
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-        forward_mode,
-        seq_lens_cpu=None,
-        out_cache_loc=None,
-        positions=None,
-        actual_forward_mode=None,
-    ) -> None:
-        if not forward_mode.is_decode_or_idle():
-            self.atom_v4_graph_metadata = None
-            return
-
-        if positions is None:
-            positions = (seq_lens[:bs].to(torch.int64) - 1).clamp_min_(0)
-        elif positions.shape[0] < bs:
-            padded_positions = (seq_lens[:bs].to(torch.int64) - 1).clamp_min_(0)
-            padded_positions[: positions.shape[0]].copy_(positions)
-            positions = padded_positions
-        if seq_lens_cpu is None:
-            seq_lens_cpu = seq_lens.detach().cpu()
-
-        forward_batch = SimpleNamespace(
-            forward_mode=forward_mode,
-            actual_forward_mode=actual_forward_mode or forward_mode,
-            batch_size=bs,
-            req_pool_indices=req_pool_indices,
-            seq_lens=seq_lens,
-            seq_lens_cpu=seq_lens_cpu,
-            out_cache_loc=out_cache_loc,
-        )
-
-        from atom.plugin.sglang.deepseek_v4_bridge import (
-            build_atom_v4_decode_graph_metadata_from_sglang,
-        )
-
-        atom_model = getattr(getattr(self.model_runner, "model", None), "model", None)
-        self.forward_metadata = forward_batch
-        self.atom_v4_graph_metadata = build_atom_v4_decode_graph_metadata_from_sglang(
-            forward_batch,
-            positions,
-            proxy_pool=self.token_to_kv_pool,
-            req_to_token_pool=self.req_to_token_pool,
-            model=atom_model,
-        )
-        forward_batch.atom_v4_graph_metadata = self.atom_v4_graph_metadata
-        ATOMDeepseekV4BackendForSgl._last_atom_v4_graph_metadata = (
-            self.atom_v4_graph_metadata
-        )
-
-    def _init_verify_cuda_graph_metadata(
-        self,
-        *,
-        bs: int,
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-        forward_mode,
-        seq_lens_cpu=None,
-        out_cache_loc=None,
-        positions=None,
-        spec_info=None,
-        actual_forward_mode=None,
-    ) -> None:
-        is_graph_extend = forward_mode.is_target_verify() or is_draft_extend_mode(
-            forward_mode, include_v2=True
-        )
-        if not is_graph_extend:
-            self.atom_v4_graph_metadata = None
-            return
-
-        def _positive_int(value):
-            try:
-                value = int(value)
-            except (TypeError, ValueError):
-                return None
-            return value if value > 0 else None
-
-        tokens_per_req = _positive_int(getattr(spec_info, "num_tokens_per_req", None))
-        if tokens_per_req is None:
-            tokens_per_req = _positive_int(getattr(spec_info, "draft_token_num", None))
-        if tokens_per_req is None:
-            tokens_per_req = _positive_int(
-                getattr(spec_info, "speculative_num_draft_tokens", None)
-            )
-        if tokens_per_req is None:
-            tokens_per_req = (
-                max(1, int(positions.numel()) // max(1, int(bs)))
-                if positions is not None
-                else 1
-            )
-        tokens_per_req = int(tokens_per_req)
-        if positions is None:
-            base = (seq_lens[:bs].to(torch.int64) - tokens_per_req).clamp_min_(0)
-            offsets = torch.arange(
-                tokens_per_req, dtype=torch.int64, device=self.device
-            )
-            positions = (base[:, None] + offsets[None, :]).reshape(-1)
-        elif positions.shape[0] < bs * tokens_per_req:
-            padded_positions = torch.zeros(
-                (bs * tokens_per_req,), dtype=torch.int64, device=self.device
-            )
-            padded_positions[: positions.shape[0]].copy_(positions)
-            positions = padded_positions
-        if seq_lens_cpu is None:
-            seq_lens_cpu = seq_lens.detach().cpu()
-
-        if spec_info is None:
-            spec_info = SimpleNamespace(num_tokens_per_req=tokens_per_req)
-        elif _positive_int(getattr(spec_info, "num_tokens_per_req", None)) is None:
-            spec_info_dict = dict(getattr(spec_info, "__dict__", {}))
-            spec_info_dict.pop("num_tokens_per_req", None)
-            spec_info = SimpleNamespace(
-                **spec_info_dict,
-                num_tokens_per_req=tokens_per_req,
-            )
-
-        forward_batch = SimpleNamespace(
-            forward_mode=forward_mode,
-            actual_forward_mode=actual_forward_mode or forward_mode,
-            batch_size=bs,
-            req_pool_indices=req_pool_indices,
-            seq_lens=seq_lens,
-            seq_lens_cpu=seq_lens_cpu,
-            out_cache_loc=out_cache_loc,
-            spec_info=spec_info,
-        )
-
-        from atom.plugin.sglang.deepseek_v4_bridge import (
-            build_atom_v4_verify_graph_metadata_from_sglang,
-        )
-
-        atom_model = getattr(getattr(self.model_runner, "model", None), "model", None)
-        self.forward_metadata = forward_batch
-        self.atom_v4_graph_metadata = build_atom_v4_verify_graph_metadata_from_sglang(
-            forward_batch,
-            positions,
-            proxy_pool=self.token_to_kv_pool,
-            req_to_token_pool=self.req_to_token_pool,
-            model=atom_model,
-        )
-        forward_batch.atom_v4_graph_metadata = self.atom_v4_graph_metadata
-        ATOMDeepseekV4BackendForSgl._last_atom_v4_graph_metadata = (
-            self.atom_v4_graph_metadata
-        )
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -420,62 +274,8 @@ class ATOMDeepseekV4BackendForSgl(AttentionBackend):
         return [getattr(buffers, "custom_mask", None), None]
 
     def update_verify_buffers_to_fill_after_draft(self, spec_info, cuda_graph_bs):
-        if cuda_graph_bs is None:
-            return
-        graph_runner = getattr(self.model_runner, "graph_runner", None)
-        buffers = getattr(graph_runner, "buffers", None)
-        if buffers is None:
-            return
-
-        tokens_per_req = int(
-            getattr(
-                spec_info,
-                "num_tokens_per_req",
-                getattr(spec_info, "draft_token_num", 1),
-            )
-            or 1
-        )
-        total = int(cuda_graph_bs) * tokens_per_req
-
-        positions = getattr(spec_info, "positions", None)
-        if torch.is_tensor(positions):
-            copy_n = min(int(positions.numel()), total)
-            if copy_n:
-                buffers.positions[:copy_n].copy_(positions[:copy_n])
-            if total > copy_n:
-                buffers.positions[copy_n:total].zero_()
-            positions = buffers.positions[:total]
-        else:
-            positions = buffers.positions[:total]
-
-        custom_mask = getattr(spec_info, "custom_mask", None)
-        graph_custom_mask = getattr(buffers, "custom_mask", None)
-        if (
-            torch.is_tensor(custom_mask)
-            and torch.is_tensor(graph_custom_mask)
-            and custom_mask.data_ptr() != graph_custom_mask.data_ptr()
-        ):
-            graph_custom_mask[: custom_mask.numel()].copy_(custom_mask)
-
-        forward_mode = getattr(
-            getattr(self, "forward_metadata", None), "forward_mode", None
-        )
-        if forward_mode is None:
-            return
-        seq_lens_cpu = getattr(buffers, "seq_lens_cpu", None)
-        self._init_verify_cuda_graph_metadata(
-            bs=int(cuda_graph_bs),
-            req_pool_indices=buffers.req_pool_indices[: int(cuda_graph_bs)],
-            seq_lens=buffers.seq_lens[: int(cuda_graph_bs)],
-            seq_lens_cpu=(
-                seq_lens_cpu[: int(cuda_graph_bs)] if seq_lens_cpu is not None else None
-            ),
-            forward_mode=forward_mode,
-            out_cache_loc=buffers.out_cache_loc[:total],
-            positions=positions,
-            spec_info=spec_info,
-            actual_forward_mode=forward_mode,
-        )
+        """Called by SGLang's plan stream. The replay keeps the metadata that
+        `load_batch` staged, which knows the padding."""
 
     def forward_decode(self, *args, **kwargs):
         raise RuntimeError("ATOM DeepSeek-V4 SGLang bridge should use ATOM attention")

@@ -80,6 +80,18 @@ def _reshape_mtp_hidden_states(hidden_states: torch.Tensor, *, hidden_size: int)
     return hidden_states.view(hidden_states.shape[0], width // hidden_size, hidden_size)
 
 
+def _run_mtp(model, attn_metadata, **inputs) -> torch.Tensor:
+    """The draft's hidden states, zero for the padding of a decode graph: with FP8 KV
+    attention leaves it unwritten, and SGLang's draft graph reads every row's logits."""
+    hidden_states = model(**inputs)
+    if getattr(attn_metadata, "v4_decode_graph_replay", False):
+        padding = attn_metadata.batch_id_per_q_token < 0
+        # An idle DP rank's eager draft still finds the last graph's metadata.
+        if len(padding) == len(hidden_states):
+            hidden_states.masked_fill_(padding.view(-1, 1, 1), 0)
+    return hidden_states
+
+
 def _install_deepseek_v4_mtp_adapters(model: nn.Module) -> None:
     from atom.plugin.sglang.models.deepseek_v4_attention import (
         patch_deepseek_v4_attention_for_sglang,
@@ -294,7 +306,9 @@ class DeepseekV4ForCausalLMNextN(nn.Module):
                         get_forward_context(), "attn_metadata", None
                     )
                     refresh_v4_decode_graph_window(attn_metadata, runtime.positions)
-                    hidden_states = self.model(
+                    hidden_states = _run_mtp(
+                        self.model,
+                        attn_metadata,
                         input_ids=runtime.input_ids,
                         positions=runtime.positions,
                         hidden_states=model_hidden_states,
