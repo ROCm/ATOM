@@ -2293,6 +2293,31 @@ def test_the_head_fills_its_inflight_cap_past_the_stage_count():
     assert head.scheduler.schedule.call_count == 4
 
 
+@pytest.mark.parametrize(
+    "size, prefill, bound, batches",
+    [
+        (8192, 8192, 0, 8),  # off: the number alone
+        (8192, 8192, 30000, 3),
+        (300, 300, 30000, 8),  # short ones fill the line
+        (5, 0, 12000, 8),  # a decode batch counts its rows alone
+        (32768, 32768, 30000, 2),  # one a stage is always let through
+    ],
+)
+def test_the_head_stops_at_the_tokens_in_flight_too(
+    monkeypatch, size, prefill, bound, batches
+):
+    monkeypatch.setenv("ATOM_PP_INFLIGHT_TOKENS", str(bound))
+    chunk = SimpleNamespace(
+        req_ids=["r1"],
+        connector_meta_output=None,
+        produces_output=lambda: False,
+        total_tokens_num=size,
+        total_tokens_num_prefill=prefill,
+    )
+    head = _fake_head(chunk, launches=12, pp_size=2, pp_max_inflight=8)
+    assert len(head._in_flight) == batches
+
+
 @pytest.mark.parametrize("env, cap", [("0", 2), ("16", 16), ("-1", None)])
 def test_pp_max_inflight_defaults_to_the_stage_count(monkeypatch, env, cap):
     pp_engine_core = sys.modules[_pp_engine_core_cls().__module__]
