@@ -204,6 +204,37 @@ def test_all_groups_are_validated_before_any_upload(contract, invalid):
     assert not contract.launches
 
 
+def test_prepared_page_ids_skip_reindexing(contract, monkeypatch):
+    from atom.kv_transfer.offload.hybrid.dsv4 import codec
+
+    class BlockId(int):
+        pass
+
+    converted = []
+    original = codec.operator.index
+
+    def track(value):
+        converted.append(value)
+        return original(value)
+
+    monkeypatch.setattr(codec, "operator", SimpleNamespace(index=track))
+    # Only the int subclass should need normalization in this grouped input.
+    special = BlockId(2)
+    owner = _prepare(contract, [[[0, special]]])
+    restore = contract.codec.chunk_major_device_buffer_to_gpu_prepared
+    restore(_buffer(8), owner, 0, stream=contract.stream)
+    assert [x for x in converted if isinstance(x, int)] == [special]
+    assert type(owner._plans[0].sections[0].item_ids[1]) is int
+
+    # A corrupted plan must still fail its second check before another launch.
+    (plan,) = owner._plans
+    (section,) = plan.sections
+    bad = replace(plan, sections=(replace(section, item_ids=(0, 0)),))
+    with pytest.raises(ValueError, match="duplicate block ids"):
+        restore(_buffer(8), replace(owner, _plans=(bad,)), 0, stream=contract.stream)
+    assert len(contract.launches) == 1
+
+
 def test_preparation_rejects_device_or_stream_mismatch(contract):
     for device, stream in [
         ("cpu", contract.stream),

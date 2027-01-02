@@ -113,6 +113,9 @@ class _NullCtx:
 
 def _integer(name: str, value: object, *, minimum: int = 0) -> int:
     value_type = type(value)
+    # Most PAGE IDs are plain ints in both planning and revalidation.
+    if value_type is int and value >= minimum:
+        return value
     if isinstance(value, (bool, torch.Tensor)) or (
         value_type.__module__.split(".", 1)[0] == "numpy"
         and value_type.__name__ in {"bool", "bool_"}
