@@ -610,6 +610,7 @@ that ever changes, so a fusion left inert by an unrecognised layout says so.
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | **ATOM_ENABLE_RELAXED_MTP** | bool | 0 (false) | Accept a draft token when it lands in the target's top 10 within 0.6 of the top logit, instead of requiring the argmax. Intended for quantized MTP heads, whose drafts are right about the region and wrong about the exact winner often enough that strict acceptance throws away usable tokens. Read once at `rejection_sampler` import, so it must be set before the server starts. |
+| **ATOM_VERIFY_NEXT_IDS** | bool | 0 (false) | Speculative steps whose LM head picks the ids and verifies the drafts on them (`atom/model_ops/verify_ids.py`): the verify's launch also writes each request's last emitted token, which seeds the draft and the next step, in place of the gather launch behind it. Same values. Steps verified by another kernel (the rejection sampler, a mono head's ratio verify, DeepSeek-V4.1's in-graph verify, Muse Spark's own) keep the gather. Read when the verify head is bound, so it must be set before the server starts. |
 
 ## Structured output
 

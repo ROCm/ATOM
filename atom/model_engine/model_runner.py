@@ -404,6 +404,8 @@ class tokenIDProcessor:
         # Eager verify heads reuse ids and status in place. Their status copy
         # follows the ids on this stream, and the next output step receives
         # it before run_lm_head (prepare_input_ids or take_deferred_spec_status).
+        # With ATOM_VERIFY_NEXT_IDS `prev_token_ids` is such a buffer too: the next
+        # step's input fill reads it before that step's verify.
         # The drafter waits on its own copy event (await_draft_ids_copy).
         self.async_copy_stream = torch.cuda.Stream(runner.device)
         self.zero_spec_counts = torch.zeros(
@@ -4609,11 +4611,15 @@ class ModelRunner:
             next_token_locs = num_bonus_tokens
             spec_counts = spec_status[:2]
 
+        # What this rank's verify wrote (ATOM_VERIFY_NEXT_IDS): dropped below where rank
+        # 0's ids replace its own. Muse Spark's verify output has no such field.
+        next_token_ids = getattr(verified, "next_ids", None)
         # The ids feed the next forward: PCP near-tie argmaxes differ (~1 bf16
         # ULP), and each SP rank samples with its own RNG.
         if (pcp_is_enabled() or sp_is_enabled()) and _needs_id_sync(
             self.tokenID_processor.is_deferred_out, hasattr(self, "drafter")
         ):
+            next_token_ids = None
             sampled_tokens = get_pcp_group().broadcast(
                 sampled_tokens.contiguous(), src=0
             )
@@ -4630,6 +4636,7 @@ class ModelRunner:
             spec_decode_metadata=spec_decode_metadata,
             sampler_ids_agree=sampler_ids_agree,
         ):
+            next_token_ids = None
             sampled_tokens = get_tp_group().broadcast(sampled_tokens, src=0)
 
         # From the ids every rank now agrees on. Only a deferred step needs
@@ -4685,8 +4692,9 @@ class ModelRunner:
         token_ids_out = list(token_id_dict.values())
 
         draft_token_ids: np.ndarray | None = None
-        next_token_ids = None
-        if hasattr(self, "drafter"):
+        if next_token_ids is not None:
+            next_token_ids = next_token_ids[:bs]
+        elif hasattr(self, "drafter"):
             next_token_ids = torch.gather(
                 sampled_tokens.view(bs, batch.num_spec_step + 1),
                 1,

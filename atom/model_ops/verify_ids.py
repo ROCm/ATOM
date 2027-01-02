@@ -23,26 +23,31 @@ from atom.model_ops.rejection_sampler import (
 )
 from atom.model_ops.verify_kernels import _verify_by_ids
 from atom.sampling_params import SAMPLER_EPS
+from atom.utils import envs
 
 
 @triton.jit
 def _verify_ids_kernel(
     out_ptr, spec_status_ptr, cu_ptr, input_ids_ptr, target_idx_ptr,
     bonus_idx_ptr, head_ids_ptr, cond_rates_ptr, launches_ptr, seed_base,
-    num_spec_steps, SP: tl.constexpr, SYNTHETIC: tl.constexpr,
+    num_spec_steps, next_ids_ptr, SP: tl.constexpr, SYNTHETIC: tl.constexpr,
 ):  # fmt: skip
-    """Program ``req_idx``, request ``req_idx`` (``_verify_by_ids``).
+    """Program ``req_idx``, request ``req_idx`` (``_verify_by_ids``); its last emitted
+    token, the head's id at the anchor row, into ``next_ids_ptr`` too unless None.
     ``launches[0]``: the launch count every ``num_tokens`` shares (the same on every rank: each replays the same
     launches), the tag of the head's samples on this step's ids
     (``IdVerifiers.temperature_sampling``) and, ``SYNTHETIC``, of the uniforms (seeded
     ``seed_base`` + it); the launch's last program to arrive
     (``launches[1]``) then bumps it."""
     tag = tl.load(launches_ptr)
-    _verify_by_ids(
+    anchor = _verify_by_ids(
         out_ptr, spec_status_ptr, cu_ptr, input_ids_ptr, target_idx_ptr,
         bonus_idx_ptr, head_ids_ptr, cond_rates_ptr, seed_base + tag,
         tl.program_id(0), num_spec_steps, SP=SP, SYNTHETIC=SYNTHETIC,
     )  # fmt: skip
+    if next_ids_ptr is not None:
+        last = tl.load(head_ids_ptr + anchor).to(tl.int32)
+        tl.store(next_ids_ptr + tl.program_id(0), last)
     # every program read the count before its arrival
     if tl.atomic_add(launches_ptr + 1, 1) == tl.num_programs(0) - 1:
         tl.store(launches_ptr, tag + 1)
@@ -57,6 +62,9 @@ class VerifyOutput(NamedTuple):
     token_ids: torch.Tensor
     # [3, batch_size]: accepted drafts, rejected drafts, the anchor row
     spec_status: torch.Tensor
+    # [batch_size]: each request's last emitted token (``ATOM_VERIFY_NEXT_IDS``);
+    # None: the runner gathers it from ``token_ids``
+    next_ids: torch.Tensor | None = None
 
 
 HEAD_SAMPLING_SEED = 0x5EED_D4A3_0F1C_E5A7
@@ -103,6 +111,9 @@ class IdVerifier:
         self.cond_rates, self.seed_base, self.launches = cond_rates, seed_base, launches
         self.out = torch.zeros(batch_size, num_tokens_per_req, **i32)
         self.spec_status = torch.zeros(3, batch_size, **i32)
+        self.next_ids = (
+            torch.zeros(batch_size, **i32) if envs.ATOM_VERIFY_NEXT_IDS else None
+        )
         self.cu = torch.arange(1, batch_size + 1, **i32) * num_spec_steps
         indices = torch.arange(batch_size * num_tokens_per_req, device=device).view(
             batch_size, num_tokens_per_req
@@ -122,6 +133,8 @@ class IdVerifier:
         view.spec_status = self.spec_status.view(-1)[: 3 * batch_size].view(
             3, batch_size
         )
+        if self.next_ids is not None:
+            view.next_ids = self.next_ids[:batch_size]
         view.cu = self.cu[:batch_size]
         view.target = self.target[: batch_size * (self.num_tokens_per_req - 1)]
         view.bonus = self.bonus[:batch_size]
@@ -132,11 +145,11 @@ class IdVerifier:
         _verify_ids_kernel[(self.batch_size,)](
             self.out, self.spec_status, self.cu, input_ids, self.target,
             self.bonus, head_ids, self.cond_rates if synthetic else head_ids,
-            self.launches, self.seed_base, self.num_tokens_per_req - 1,
+            self.launches, self.seed_base, self.num_tokens_per_req - 1, self.next_ids,
             SP=triton.next_power_of_2(self.num_tokens_per_req),
             SYNTHETIC=synthetic, num_warps=1,
         )  # fmt: skip
-        return VerifyOutput(self.out, self.spec_status)
+        return VerifyOutput(self.out, self.spec_status, self.next_ids)
 
 
 class IdVerifiers:
