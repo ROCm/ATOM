@@ -939,6 +939,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         _optional_int_env("ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8", min_value=1)
         or 16
     ),
+    # The scatter of a step's packed metadata reads the host's arena over the bus,
+    # with no copy of it to the device in front. Same values. Off by default; read
+    # when the arena is made, at startup.
+    "ATOM_UPLOAD_IN_PLACE": lambda: _flag_env("ATOM_UPLOAD_IN_PLACE"),
     # GLM-5.2 (glm_moe_dsa): enable the fused indexer qk-rope + fp8-quant + kv-cache
     # kernel (indexer_qk_rope_quant_and_cache), same path DeepSeek-V3.2 uses. GLM's
     # indexer dims (index_head_dim=128, qk_rope_head_dim=64, per_1x128, neox rope) are

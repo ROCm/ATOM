@@ -609,7 +609,8 @@ def _init_v41_publication(forward_vars, members, device):
     on the packed transport native configures
     (`ModelRunner._init_h2d_publication`): one group per builder-declared
     phase (``members``, `h2d_group_members`), each gathered into one pinned
-    arena and published as one H2D copy plus one scatter kernel. Native's
+    arena and published as one H2D copy plus one scatter kernel (by
+    default: `ATOM_UPLOAD_IN_PLACE` drops the copy). Native's
     other composed groups (``prefill_metadata`` from the runner's
     ``seq_metadata`` and ``positions`` producers, the token inputs, MRoPE)
     have no producers on the shim runner."""

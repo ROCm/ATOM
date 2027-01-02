@@ -1,7 +1,8 @@
 # Packed metadata publication
 
 The runner combines small metadata uploads: each consumer group goes up as one
-H2D of a packed arena and one GPU scatter. There is no per-member mode.
+H2D of a packed arena and one GPU scatter (`ATOM_UPLOAD_IN_PLACE=1`: the scatter
+alone, which reads the arena over the bus). There is no per-member mode.
 Packing is selected once for eligible groups; noncontiguous bindings use direct
 copies. A single active member also uses a direct copy to avoid an extra kernel.
 It neither borrows the packed arena nor releases an earlier packed read.
@@ -24,7 +25,7 @@ uploads only the members its producers count.
 | `ub{i}_metadata` | One TBO micro-batch's own copy of its phase's metadata, with its query prefix and token map: every buffer tagged `ub{i}_metadata`, either phase | That micro-batch's first kernel |
 | `ub{i}_prefill_metadata` | A V4.1 prefill micro-batch's step and plans | That micro-batch's first kernel |
 
-Every step uses two H2Ds and two scatters: token inputs and its phase's
+By default every step uses two H2Ds and two scatters: token inputs and its phase's
 metadata, out to the running rows; a TBO micro-batch adds its own. MRoPE
 counts its positions plane into the phase group (`_stage_mrope`). A builder
 declares its members where it allocates them (`h2d_group_members`), joining
@@ -81,6 +82,9 @@ A deliberate second publication supplies a reason and acquires its source
 before rewriting it. Enqueue failures invalidate the owner and retain storage.
 
 The packed arena contains int64 offset/count pairs and byte payloads in one DMA.
+With `ATOM_UPLOAD_IN_PLACE=1` there is no DMA: the scatter reads the host's arena in
+place, so it stays borrowed until the scatter ends. The completion event is recorded
+behind the scatter either way.
 A producer may also hand a packed group a row plan for a two-dimensional `rows`
 member (`set_row_plan(buffer, RowPlan(rows, row_bytes))`, after `set_count`).
 That one publish then takes a separate path (`PackedCopy._submit_planned`):

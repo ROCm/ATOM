@@ -12,18 +12,20 @@ import pytest
 import torch
 
 from atom.model_engine.sequence import new_block_table
-from atom.utils import CpuGpuBuffer
+from atom.utils import CpuGpuBuffer, envs
 from atom.utils.block_tables import block_table_state
 from atom.utils.h2d import PublicationOwner, RowPlan
 from tests.block_table_churn import decode_churn, ids
 
 
-@pytest.fixture(autouse=True)
-def _plan_every_table(monkeypatch):
+@pytest.fixture(autouse=True, params=["0", "1"], ids=["copied", "in_place"])
+def _plan_every_table(request, monkeypatch):
     """These tables are small and often change most rows; plan them anyway
-    (`WHOLE_PREFIX_BYTES`, `PLAN_MAX_CHANGED_FRACTION`)."""
+    (`WHOLE_PREFIX_BYTES`, `PLAN_MAX_CHANGED_FRACTION`). Every test with the
+    packed arena copied to the device, and read where it is."""
     from atom.utils import block_tables
 
+    monkeypatch.setenv("ATOM_UPLOAD_IN_PLACE", request.param)
     monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", 0)
     monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 1.0)
 
@@ -42,6 +44,7 @@ def _owner(table, others):
     members += [owner.bind(b, f"o{i}") for i, b in enumerate(others)]
     group = owner.group("step", members)
     assert group.use_packed() == "packed"
+    assert group._backend.scatter_source.is_cuda != envs.ATOM_UPLOAD_IN_PLACE
     return owner, group
 
 
