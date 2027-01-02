@@ -2135,3 +2135,123 @@ def test_router_kill_switch_is_documented():
     name = re.search(r'EARLY_HANDOFF_ENV: &str = "([A-Z_]+)"', rust).group(1)
     doc = (root / "docs/environment_variables.md").read_text()
     assert f"**{name}**" in doc
+
+
+def test_a_rejected_transfer_id_reuse_is_not_preempted_while_it_runs(
+    monkeypatch, seq_factory
+):
+    """The refusal only marks it aborted, and a preemption would clear that mark."""
+    from atom.model_engine.sequence import SequenceStatus
+
+    p = _p_scheduler(monkeypatch)
+    owner, reuse = (
+        seq_factory(_prompt(1), kv_transfer_params=p_params(early=True))
+        for _ in range(2)
+    )
+    p.extend([owner, reuse])
+    worker, *_ = idle_producer()
+    batch, seqs = p.schedule()
+    assert list(seqs) == [owner.id, reuse.id]
+    worker.start_load_kv(batch.connector_meta_output)
+    p._update_from_kv_xfer_finished(worker.get_finished())  # the refusal
+    assert reuse.status == SequenceStatus.ABORTED
+    assert not p.preempt(reuse)
+
+
+def test_a_rejected_reuse_that_outlives_its_owner_is_released(monkeypatch, seq_factory):
+    """The owner's source can be sent and retired before the reuse ends."""
+    from atom.model_engine.scheduler import ScheduledBatchOutput
+    from atom.sampling_params import SamplingParams
+
+    p = _p_scheduler(monkeypatch)
+    owner, reuse = (
+        seq_factory(
+            _prompt(1),
+            sampling_params=SamplingParams(max_tokens=max_tokens),
+            kv_transfer_params=p_params(early=True),
+        )
+        for max_tokens in (1, 64)
+    )
+    p.extend([owner, reuse])
+    worker, request, *_ = idle_producer()
+    request.update(transfer_id=TRANSFER, dst_block_ids=[2])
+
+    def step():
+        batch, seqs = p.schedule()
+        worker.start_load_kv(batch.connector_meta_output)
+        if state := worker._chunked_prefills.get(TRANSFER):
+            publish(state, int(batch.context_lens[0]))
+        p.postprocess(
+            list(seqs.values()),
+            ScheduledBatchOutput(list(seqs), [(7,)] * len(seqs), None, None, None),
+            batch=batch,
+        )
+        worker.start_load_kv(p.kv_connector.build_connector_meta())
+
+    step()
+    request["prompt_digest"] = owner.kv_transfer_params["prompt_digest"]
+    dispatch(worker, request)  # D's write request: the owner is sent
+    p._update_from_kv_xfer_finished(worker.get_finished())  # and the refusal
+    assert TRANSFER in worker._retired_chunked_transfers
+    assert p.kv_connector._awaiting_send == {str(reuse.id)}
+    step()  # the refused reuse ends
+    p._update_from_kv_xfer_finished(worker.get_finished())
+    assert not p.kv_connector._awaiting_send and not p.deferred_free_blocks
+
+
+@pytest.mark.parametrize("owner_waits_for_d", [False, True])
+def test_a_rejected_transfer_id_reuse_leaves_its_owner_alone(
+    monkeypatch, seq_factory, owner_waits_for_d
+):
+    """A reuse that allocates before D can prefill and finish before P reads its
+    rejection: after the owner's allocation, or before it while the owner waits
+    for D. D must get the owner's blocks and first token, and P keeps neither
+    request's source."""
+    import ctypes
+
+    from atom.model_engine.scheduler import ScheduledBatchOutput
+    from atom.sampling_params import SamplingParams
+
+    p = _p_scheduler(monkeypatch)
+    owner, reuse = (
+        seq_factory(
+            _prompt(1),
+            sampling_params=SamplingParams(max_tokens=1),
+            kv_transfer_params=p_params(early=early),
+        )
+        for early in (not owner_waits_for_d, True)
+    )
+    p.extend([owner, reuse])
+    worker, request, src, _dst = idle_producer()
+    request.update(transfer_id=TRANSFER, dst_block_ids=[2])
+
+    def prefill():
+        batch, seqs = p.schedule()
+        worker.start_load_kv(batch.connector_meta_output)
+        if state := worker._chunked_prefills.get(TRANSFER):
+            publish(state, int(batch.context_lens[0]))
+        tokens = [(42 if sid == owner.id else 77,) for sid in seqs]
+        p.postprocess(
+            list(seqs.values()),
+            ScheduledBatchOutput(list(seqs), tokens, None, None, None),
+            batch=batch,
+        )
+        worker.start_load_kv(p.kv_connector.build_connector_meta())
+        return list(seqs)
+
+    first = prefill()
+    assert first == ([reuse.id] if owner_waits_for_d else [owner.id, reuse.id])
+    record = worker._chunked_prefills.get(TRANSFER)  # the owner's alone
+    assert record is None if owner_waits_for_d else record.req_id == owner.id
+    # The same prompt, so the same digest.
+    request["prompt_digest"] = reuse.kv_transfer_params["prompt_digest"]
+    dispatch(worker, request)  # D's write request
+    if owner_waits_for_d:
+        p._update_from_kv_xfer_finished(worker.get_finished())  # admits the owner
+        assert prefill() == [owner.id]
+    source = ctypes.addressof(src) + owner.block_table[0] * 4
+    p._update_from_kv_xfer_finished(worker.get_finished())
+    worker._notify_transfer_result.assert_called_once_with(request, success=True)
+    assert request["prefill_handoff"]["first_token_id"] == 42
+    assert worker.transfer_engine.writes.get_nowait()[0] == [source]
+    assert not p.kv_connector._awaiting_send and not p.deferred_free_blocks
