@@ -5,7 +5,8 @@
 
 With early handoff (ATOM_PD_EARLY_HANDOFF) P answers the router (NDJSON line
 1) when its scheduler first schedules the request's prefill, not when the
-request is dispatched to a DP rank. The decision is the Mooncake scheduler
+request is dispatched to a DP rank; with ATOM_PD_EARLY_HANDOFF_LAST_PASS when
+the end of the prompt is near. The decision is the Mooncake scheduler
 connector's (`MooncakeConnectorScheduler`, in the engine-core process); the
 answer is the API server's. This module carries one message between them, the
 request's `transfer_id`, over a local ZMQ PUSH/PULL pair, so neither the

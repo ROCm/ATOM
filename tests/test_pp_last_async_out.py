@@ -28,6 +28,7 @@ def _run(batches):
     """Drive the last stage's loop over ``batches``; the events it produced."""
     proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
     proc.is_last = True
+    proc._notes_first_tokens = False
     proc.pp_last_async_out = True
     proc.kv_transfer_enabled = False
     proc.scheduler = MagicMock()

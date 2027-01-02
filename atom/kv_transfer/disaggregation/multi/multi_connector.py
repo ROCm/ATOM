@@ -383,6 +383,13 @@ class MultiConnector(KVConnectorBase):
         for connector in self._connectors:
             connector.publish_prefill_chunks(batch)
 
+    def note_first_tokens(self, tokens: dict) -> None:
+        """Forward the last pipeline stage's first tokens to a P/D producer."""
+        for connector in self._connectors:
+            note = getattr(connector, "note_first_tokens", None)
+            if callable(note):
+                note(tokens)
+
     def record_kv_cache_ready(self, req_ids: list) -> None:
         """Forward a prefill-ready event hook to connector implementations."""
         for connector in self._connectors:
@@ -603,6 +610,16 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             note = getattr(connector, "note_scheduled_tokens", None)
             if callable(note):
                 note(scheduled_seqs, num_scheduled_tokens)
+
+    def note_pass_launched(self) -> None:
+        """Tell each sub that a pipeline's head has launched a pass."""
+        for note in self._sub_methods("note_pass_launched"):
+            note()
+
+    def note_pass_ended(self) -> None:
+        """Tell each sub that a pipeline's head has got its oldest pass back."""
+        for note in self._sub_methods("note_pass_ended"):
+            note()
 
     def __init__(self, config: Any) -> None:
         self._connectors = _build_subconnectors(config, role="scheduler")
@@ -951,6 +968,9 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         if c is not None and hasattr(c, "should_park_partial_prefill_for_load"):
             return c.should_park_partial_prefill_for_load(seq)
         return False
+
+    def holds_inflight_source(self, seq: Any) -> bool:
+        return any(held(seq) for held in self._sub_methods("holds_inflight_source"))
 
     def should_defer_free(self, seq: Any) -> bool:
         # Defer if ANY sub wants to defer (so neither a pending save nor a

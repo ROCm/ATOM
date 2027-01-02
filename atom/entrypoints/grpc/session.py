@@ -74,7 +74,7 @@ class Submission:
     first_token_time: float = 0.0
     cached_tokens: int = 0  # the engine's count, from its latest output
     # A prefill whose handoff is answered before it ends: its transfer id, whether P's
-    # scheduler has scheduled it, and whether its handoff has been sent.
+    # scheduler has said the answer is due, and whether its handoff has been sent.
     early_transfer: str | None = None
     scheduled: bool = False
     handed_off: bool = False
@@ -301,7 +301,7 @@ class Session:
                 and not submission.handed_off
                 and self.api._prefill_succeeded(output.finish_reason)
             ):
-                # It ended having handed its KV off, the notice that P scheduled it
+                # It ended having handed its KV off, P's notice that the answer is due
                 # still on the way: its handoff goes first, as HTTP's line 1 does.
                 handoff = self._handoff(submission)
                 if handoff is not None:
@@ -336,8 +336,8 @@ class Session:
             counts["decode_kv_outputs_withheld"] += 1
 
     def scheduled(self, submission: Submission) -> None:
-        """P's scheduler scheduled an early-handoff prefill: its handoff is answered
-        now, or once `_submit` knows the rank it was dispatched to."""
+        """P's scheduler says an early-handoff prefill's answer is due: its handoff is
+        sent now, or once `_submit` knows the rank it was dispatched to."""
         submission.scheduled = True
         self.hand_off(submission)
 

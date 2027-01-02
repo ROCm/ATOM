@@ -497,10 +497,11 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         session.preprocessed(submission, seq, chain)
         api._validate_sequence_context_length(seq, params)
         if early_params is not None:
-            # The handoff is answered when P's scheduler schedules the prefill, as
-            # HTTP holds its line 1 (`_wait_until_scheduled`): a request still queued
-            # on P reserves nothing on D. Expected before the submit: P may schedule
-            # the request at once. The notice comes on the listener's thread.
+            # The handoff is answered when P's scheduler schedules the prefill (with
+            # ATOM_PD_EARLY_HANDOFF_LAST_PASS, near the end of the prompt), as HTTP
+            # holds its line 1 (`_wait_until_scheduled`): a request still queued on P
+            # reserves nothing on D. Expected before the submit: P may schedule the
+            # request at once. The notice comes on the listener's thread.
             loop = asyncio.get_running_loop()
             api._early_answers().expect(
                 submission.early_transfer,

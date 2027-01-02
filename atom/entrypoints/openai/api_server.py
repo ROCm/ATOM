@@ -1210,11 +1210,12 @@ class _TokenTiming:
 # P offers it in /kv_transfer_info (`early_handoff`), D declares what it can
 # receive (`chunked_receive`), and the router asks P for it per request
 # (`kv_transfer_params.early_handoff`) only for a compatible pair. P then
-# answers when its scheduler first schedules the request's prefill (the
-# Mooncake scheduler connector says when, over `early_answer`): an NDJSON body
-# whose line 1 is the usual prefill response with chunked-transfer metadata
-# and whose line 2 is written when the prefill ends, so the router holds P's
-# load for the whole prefill and sees a P failure after the early answer.
+# answers when its scheduler first schedules the request's prefill, or with its
+# last pass (ATOM_PD_EARLY_HANDOFF_LAST_PASS); the Mooncake scheduler connector
+# says when, over `early_answer`. The answer is an NDJSON body whose line 1 is
+# the usual prefill response with chunked-transfer metadata and whose line 2 is
+# written when the prefill ends, so the router holds P's load for the whole
+# prefill and sees a P failure after the early answer.
 EARLY_HANDOFF_HEADER = "x-atom-pd-early-handoff"
 EARLY_HANDOFF_DONE_KEY = "atom_pd_prefill_done"
 # Wire version of `early_handoff` / `chunked_receive`.
@@ -1222,7 +1223,7 @@ EARLY_HANDOFF_VERSION = 1
 _early_handoff_endpoint_cache: list[dict[str, Any] | None] = []
 _early_answer_listener: list[EarlyAnswerListener] = []
 _early_answer_listener_lock = threading.Lock()
-# The token-queue item `_early_answers` posts when P schedules the request.
+# The token-queue item `_early_answers` posts when the answer is due.
 _EARLY_SCHEDULED = "pd_early_scheduled"
 
 
@@ -1273,7 +1274,7 @@ def _early_handoff_endpoint() -> dict[str, Any] | None:
 
 
 def _early_answers() -> EarlyAnswerListener:
-    """Where P's scheduler connectors say an early request was scheduled;
+    """Where P's scheduler connectors say an early request's answer is due;
     bound on first use (an early request implies `_early_handoff_endpoint`)."""
     if not _early_answer_listener:
         # The HTTP routes' loop and the gRPC server's thread both get here: bound once.
@@ -1342,7 +1343,9 @@ def _early_handoff_params(
         chunked_transfer=True,
         transfer_id=f"early-{uuid.uuid4().hex}",
         # Lets the connector allocate before D's write request when P's pool
-        # provably keeps room (`_may_allocate_before_d`).
+        # provably keeps room (`_may_allocate_before_d`); with
+        # ATOM_PD_EARLY_HANDOFF_LAST_PASS there is nobody to keep it for
+        # (`_validate_chunked_send`).
         pd_early_handoff=True,
     )
     return params
@@ -1352,7 +1355,9 @@ def _early_handoff_answer(transfer_id: str, dp_rank: int) -> dict[str, Any]:
     """What the router relays to D: P's endpoint, the transfer and the DP rank
     (`dp_rank`, renamed to `remote_dp_rank` by the relay). No first token: D
     takes it, and the drafts, from the transfer's final handoff."""
-    return {
+    from atom.kv_transfer.disaggregation.pd_producer import hands_over_last_pass
+
+    answer = {
         **_early_handoff_endpoint(),
         "do_remote_prefill": True,
         "do_remote_decode": False,
@@ -1360,6 +1365,12 @@ def _early_handoff_answer(transfer_id: str, dp_rank: int) -> dict[str, Any]:
         "transfer_id": transfer_id,
         "dp_rank": dp_rank,
     }
+    if answer.get("remote_pp_size", 1) > 1 and hands_over_last_pass(
+        _mooncake_connector(engine.config, "kv_producer")
+    ):
+        # Each stage ends its part by itself; D asks for that in its write request.
+        answer["handoff_from_last_stage"] = True
+    return answer
 
 
 def _prefill_succeeded(finish_reason: str | None) -> bool:
@@ -1374,11 +1385,13 @@ def _prefill_succeeded(finish_reason: str | None) -> bool:
 
 
 async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) -> None:
-    """Hold the early answer until P's scheduler schedules the request's
-    prefill (`_early_answers` posts `_EARLY_SCHEDULED`). A request that ends
+    """Hold the early answer until P's scheduler says it is due
+    (`_early_answers` posts `_EARLY_SCHEDULED`). A request that ends
     first and handed its KV off was scheduled, its notice still on the way:
-    answer it, and line 2 follows at once. One that ends otherwise was never
-    prefilled: fail it like a prefill error. The router leaving aborts it."""
+    answer it, and line 2 follows at once. One that ends otherwise was not
+    prefilled to the point of the answer (with
+    ATOM_PD_EARLY_HANDOFF_LAST_PASS, earlier passes may have run): fail it
+    like a prefill error. The router leaving aborts it."""
     ended = False
     try:
         while True:
@@ -1392,7 +1405,7 @@ async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) ->
                     token_queue.put_nowait(item)  # line 2's
                     return
                 raise RuntimeError(
-                    "P/D early handoff: prefill ended before it was scheduled "
+                    "P/D early handoff: prefill ended before its answer was due "
                     f"({reason})"
                 )
     except BaseException:
@@ -1406,8 +1419,8 @@ async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) ->
 
 
 class _EarlyPrefill:
-    """A prefill whose answer (HTTP line 1, or Generate's handoff chunk) left
-    when P scheduled it, until the engine ends it."""
+    """A prefill whose answer (HTTP line 1, or Generate's handoff chunk) has
+    left, until the engine ends it."""
 
     def __init__(
         self,
@@ -1979,6 +1992,25 @@ def _validate_chunked_receive(params: dict[str, Any] | None) -> None:
         )
 
 
+def _validate_chunked_send(params: dict[str, Any]) -> None:
+    """Refuse a chunked request without early handoff on a P that hands requests over
+    from their last pass. Its decode is asked first and holds pages for it, while those
+    are pinned on P with no room kept for it: each could wait for the other's pages. The
+    router sends such a P none, as it offers no `chunked_transfer`
+    (`kv_transfer_info_body`)."""
+    if not params.get("chunked_transfer"):
+        return
+    from atom.kv_transfer.disaggregation.pd_producer import hands_over_last_pass
+
+    producer = _mooncake_connector(engine.config, "kv_producer")
+    if producer is not None and hands_over_last_pass(producer):
+        raise HTTPException(
+            status_code=400,
+            detail="This prefill takes no chunked_transfer request with "
+            "ATOM_PD_EARLY_HANDOFF_LAST_PASS set; ask for early_handoff instead",
+        )
+
+
 def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
     """Refuse handoff metadata no leg can serve, before enqueue or SSE headers.
 
@@ -1992,6 +2024,7 @@ def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
     if "prompt_token_ids" in params:
         params["prompt_token_ids"] = pack_token_ids(params["prompt_token_ids"])
     _validate_chunked_receive(params)
+    _validate_chunked_send(params)
     check_media_handoff(params, _get_engine_max_model_len())
 
 

@@ -2423,6 +2423,7 @@ def _downstream_stage(**overrides):
 def _run_last_stage(batch):
     PPEngineCoreProc = _pp_engine_core_cls()
     stage = _downstream_stage()
+    stage._notes_first_tokens = False
     stage.pull_and_process_input_queue = MagicMock(side_effect=[False, True])
     stage.pp_transport.recv_metadata.return_value = batch
     stage.runner_mgr.call_func.return_value = "fwd-out"

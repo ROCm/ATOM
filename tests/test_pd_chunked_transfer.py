@@ -196,6 +196,41 @@ def test_transfers_only_ready_pages_once_and_waits_for_handoff(pp_size):
         assert c.get_finished().is_empty()
 
 
+def test_a_source_named_again_before_its_first_forward_sends_the_new_blocks():
+    """A tier load that fails moves the prompt into other blocks."""
+    c, state, req, src, dst = producer()
+    meta = ConnectorMetadata()
+    params = {
+        "transfer_id": "xfer-a",
+        "chunked_transfer": True,
+        "num_prompt_tokens": 10,
+    }
+    meta.add_new_req_to_save(7, [5, 1, 3], params)
+    c.start_load_kv(meta)
+    publish(state, 10)
+    state.finish({"first_token_id": 42, "draft_token_ids": []})
+    dispatch(c, req)
+    assert bytes(dst[0][16:20]) == bytes(src[12:16])  # block 3, not the first 8
+
+
+def test_a_rejected_id_reuse_cannot_replace_the_owners_blocks():
+    """With early handoff a duplicate's admission and its allocation come together."""
+    c, state, req, src, dst = producer()
+    meta = ConnectorMetadata()
+    meta.chunked_admissions = {8: "xfer-a"}
+    params = {
+        "transfer_id": "xfer-a",
+        "chunked_transfer": True,
+        "num_prompt_tokens": 10,
+    }
+    meta.add_new_req_to_save(8, [2, 6, 0], params)
+    c.start_load_kv(meta)
+    publish(state, 10)
+    state.finish({"first_token_id": 42, "draft_token_ids": []})
+    dispatch(c, req)
+    assert bytes(dst[0][16:20]) == bytes(src[32:36])  # still the owner's block 8
+
+
 def test_decode_prefix_is_skipped_even_before_source_blocks_are_available():
     c, state, req, src, dst = producer()
     req.update(num_computed_blocks=1, dst_block_ids=[9, 4])
@@ -244,6 +279,62 @@ def test_abort_does_not_release_a_source_while_rdma_is_reading():
     }
     with pytest.raises(RuntimeError, match="cancelled"):
         state.acquire(("late",), 1)
+
+
+def test_blocks_replaced_under_a_running_send_cancel_it():
+    c, state, req, _, _ = producer()
+    entered, release = threading.Event(), threading.Event()
+    engine_write = c.transfer_engine.batch_transfer_sync_write
+
+    def blocked_write(*args):
+        entered.set()
+        assert release.wait(5)
+        return engine_write(*args)
+
+    c.transfer_engine.batch_transfer_sync_write = blocked_write
+    publish(state, 4)
+    meta = ConnectorMetadata()
+    params = {
+        "transfer_id": "xfer-a",
+        "chunked_transfer": True,
+        "num_prompt_tokens": 10,
+    }
+    meta.add_new_req_to_save(7, [2, 6, 0], params)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(dispatch, c, req)
+        assert entered.wait(5)
+        c.start_load_kv(meta)
+        assert c.get_finished().is_empty()  # the write still reads the old blocks
+        release.set()
+        future.result(timeout=5)
+    c._notify_transfer_result.assert_called_once_with(req, success=False)
+    assert c.get_finished().connector_completions == {
+        ConnectorCompletion("pd_source_safe", 7, True)
+    }
+
+
+def test_replaced_blocks_must_cover_the_prompt():
+    state = ChunkedPrefill(1, [4, 9], 8, 4)
+    with pytest.raises(ValueError, match="does not cover the prompt"):
+        state.replace_blocks([4])
+
+
+def test_an_abort_with_no_block_table_cancels_the_source():
+    """A failed tier load can drop the whole table before the request is aborted."""
+    c, state, _, _, _ = producer()
+    meta = ConnectorMetadata()
+    params = {
+        "transfer_id": "xfer-a",
+        "chunked_transfer": True,
+        "num_prompt_tokens": 10,
+        "prefill_aborted": True,
+    }
+    meta.add_new_req_to_save(7, [], params)
+    c.start_load_kv(meta)
+    assert state.cancelled
+    assert c.get_finished().connector_completions == {
+        ConnectorCompletion("pd_source_safe", 7, True)
+    }
 
 
 def test_fanout_and_duplicate_write_request_keep_independent_cursors():
@@ -849,8 +940,11 @@ def test_mutable_slot_is_sent_once_after_final_metadata():
     c._notify_transfer_result.assert_called_once_with(req, success=True)
 
 
+@pytest.mark.parametrize("last_pass", [False, True])
 @pytest.mark.parametrize("reverse_indexed", [False, True])
-def test_swa_only_pool_transfers_final_relocated_slot(monkeypatch, reverse_indexed):
+def test_swa_only_pool_transfers_final_relocated_slot(
+    monkeypatch, reverse_indexed, last_pass
+):
     import msgpack
 
     p, state, _, page_src, page_destinations = producer()
@@ -930,15 +1024,30 @@ def test_swa_only_pool_transfers_final_relocated_slot(monkeypatch, reverse_index
 
     state.slot_index = 0
     state.swa_block_ids = [0]
+    state.last_pass = last_pass
     with ThreadPoolExecutor(1) as pool:
         publish(state, 4)
         future = pool.submit(dispatch, p, request)
         p.transfer_engine.writes.get(timeout=5)
         assert not any(swa_dst)
-        publish(state, 10)
-        p.transfer_engine.writes.get(timeout=5)
-        assert not any(swa_dst)
+        if last_pass:
+            # The prompt's last pass ran with slot 1, not the allocation's slot 0:
+            # its state leaves once its event fires, ahead of the head's handoff.
+            event = Event()
+            state.publish(10, event, state_slot=1)
+            assert event.waiting.wait(5) and not any(swa_dst)
+            event.ready.set()
+        else:
+            publish(state, 10)
+        p.transfer_engine.writes.get(timeout=5)  # the pages
+        if last_pass:
+            for _ in range(500):  # the state write follows, with no handoff yet
+                if p.transfer_engine.writes.qsize():
+                    break
+                time.sleep(0.01)
+        assert any(swa_dst) is last_pass
         assert not future.done()
+        p._notify_transfer_result.assert_not_called()
         state.finish({"first_token_id": 42}, slot_index=1, swa_block_ids=[1])
         future.result(timeout=5)
 

@@ -4617,7 +4617,8 @@ class Scheduler:
         """Tell the connector how many tokens this step's forward computes.
 
         lmcache_mp emits a chunk's save in the step that computes it. Mooncake
-        publishes an early handoff only at the first positive prefill commit;
+        publishes an early handoff at the first positive prefill commit, or, with
+        ATOM_PD_EARLY_HANDOFF_LAST_PASS, from the pass that ends the prompt;
         MultiConnector forwards this callback to its participating connectors.
         """
         note = getattr(self.kv_connector, "note_scheduled_tokens", None)
@@ -6124,9 +6125,16 @@ class Scheduler:
 
     def _is_preemptable(self, seq: Sequence) -> bool:
         # A deferred hold is still in flight: preempting would strip its
-        # placeholder while the forward that fills it has already run. (Under
-        # PP the in-flight set is checked by each caller, as before.)
-        if self.is_deferred_out and seq.id in self._inflight_token_block:
+        # placeholder while the forward that fills it has already run. Under PP a
+        # source handed over with its last pass may have lost its send claim while
+        # that pass is still out (`holds_inflight_source`).
+        if seq.id in self._inflight_token_block and (
+            self.is_deferred_out
+            or (
+                self.kv_connector is not None
+                and self.kv_connector.holds_inflight_source(seq)
+            )
+        ):
             return False
         return not self._connector_should_defer_free(seq)
 
@@ -6446,6 +6454,7 @@ class Scheduler:
         """
         for req_id in self._pp_inflight_req_ids(batch):
             self._inflight_token_block.add(req_id)
+        self._tell_connector_of_pass("note_pass_launched")
 
     def release_pp_inflight(self, batch: ScheduledBatch) -> None:
         """Head: release seqs blocked by mark_pp_inflight after postprocess.
@@ -6456,6 +6465,14 @@ class Scheduler:
         """
         for req_id in self._pp_inflight_req_ids(batch):
             self._inflight_token_block.discard(req_id)
+        self._tell_connector_of_pass("note_pass_ended")
+
+    def _tell_connector_of_pass(self, hook: str) -> None:
+        """Head: one pass more, or less, in the pipeline (a P/D producer answers by the
+        number in front of a prompt's last pass)."""
+        note = getattr(self.kv_connector, hook, None)
+        if callable(note):
+            note()
 
     def _batch_seq_lookup(self, seqs: Iterable[Sequence] | None) -> dict[int, Sequence]:
         """Look up batch seqs directly; falls back to ``running`` if None."""

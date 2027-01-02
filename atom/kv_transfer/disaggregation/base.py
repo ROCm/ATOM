@@ -280,6 +280,11 @@ class KVConnectorSchedulerBase(ABC):
         """Populate KV transfer output metadata when a request completes."""
         ...
 
+    def holds_inflight_source(self, seq: Any) -> bool:
+        """Whether `seq`, with a pipeline pass still out, must not be preempted
+        although `should_defer_free` may no longer say so."""
+        return False
+
     @abstractmethod
     def should_defer_free(self, seq: Any) -> bool:
         """Whether this connector still owns the request's source blocks.

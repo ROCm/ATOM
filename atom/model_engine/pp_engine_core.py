@@ -16,6 +16,7 @@ from atom.distributed.pp_transport import (
     PPStageTransport,
     stages_push_load_terminals,
 )
+from atom.kv_transfer.disaggregation.pd_producer import last_stage_notes_first_tokens
 from atom.kv_transfer.disaggregation.pp_kv_aggregator import PPKVAggregator
 from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
@@ -42,6 +43,28 @@ def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
     """ATOM_PP_MAX_INFLIGHT, else the stage count, or twice it over the IPC
     stage boundary (`pp_ipc`), whose transfers overlap compute."""
     return envs.ATOM_PP_MAX_INFLIGHT or (2 * pp_size if ipc_boundary else pp_size)
+
+
+def report_batch(stage, batch, fwd_out) -> None:
+    """Last stage: report a batch it has run to the head, and before that the first
+    tokens sampled in it to this stage's own connector, where one asks for them."""
+    if not batch.produces_output():
+        if batch.pp_completion_ack:
+            stage.pp_transport.send_completion(batch.req_ids)
+        return
+    if stage._notes_first_tokens:
+        # Rows in the batch's order, as the head takes them; a request that failed is the
+        # head's to end.
+        tokens = {
+            req_id: int(sampled[0])
+            for req_id, final, sampled in zip(
+                batch.req_ids, batch.is_final_chunk or (), fwd_out.token_ids
+            )
+            if final and sampled and req_id not in fwd_out.constraint_errors
+        }
+        if tokens:
+            stage.runner_mgr.call_func("note_first_tokens", tokens)
+    stage.pp_transport.send_completion(batch.req_ids, fwd_out)
 
 
 class PPEngineCoreProc(EngineCore):
@@ -71,6 +94,9 @@ class PPEngineCoreProc(EngineCore):
         self._in_flight: deque = deque()
         # Stage load terminals land any time: the head also polls between launches.
         self._stages_push_load_terminals = stages_push_load_terminals(config)
+        self._notes_first_tokens = self.is_last and last_stage_notes_first_tokens(
+            config
+        )
         self._pending_prefix_hash: deque = deque()
         bm = self.scheduler.block_manager
         # Deferring used to be off under SWA: the sliding window published its
@@ -594,10 +620,7 @@ class PPEngineCoreProc(EngineCore):
                     if not isinstance(fwd_out, str):
                         self._report_last_stage(unreported)
                 elif self.is_last:
-                    if batch.produces_output():
-                        self.pp_transport.send_completion(batch.req_ids, fwd_out)
-                    elif batch.pp_completion_ack:
-                        self.pp_transport.send_completion(batch.req_ids)
+                    report_batch(self, batch, fwd_out)
         finally:
             try:
                 if unreported:
@@ -626,10 +649,7 @@ class PPEngineCoreProc(EngineCore):
             batch, fwd_out = unreported.popleft()
             if isinstance(fwd_out, str):
                 fwd_out = self.runner_mgr.call_func("pp_collect_output", wait_out=True)
-            if batch.produces_output():
-                self.pp_transport.send_completion(batch.req_ids, fwd_out)
-            elif batch.pp_completion_ack:
-                self.pp_transport.send_completion(batch.req_ids)
+            report_batch(self, batch, fwd_out)
 
     def _poll_and_send_kv_status(self):
         """Downstream: collect TP-aggregated KV status and send to head."""

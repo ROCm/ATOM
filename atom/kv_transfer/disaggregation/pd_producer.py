@@ -158,6 +158,24 @@ def producer_chunked_transfer(connector: dict) -> bool:
     )
 
 
+def hands_over_last_pass(connector: dict) -> bool:
+    """Whether a ``kv_producer`` entry hands an early request over from the pass on that
+    ends its prompt (ATOM_PD_EARLY_HANDOFF_LAST_PASS), rather than from its first one.
+    Not with ``enable_chunked_transfer``: P then has to keep room for requests whose
+    decode is asked first, and the last pass pins a source without a room check."""
+    return (
+        envs.ATOM_PD_EARLY_HANDOFF
+        and envs.ATOM_PD_EARLY_HANDOFF_LAST_PASS is not None
+        and not connector.get("enable_chunked_transfer", False)
+    )
+
+
+def last_stage_notes_first_tokens(config) -> bool:
+    """Whether a pipeline's last stage hands its sampled first tokens to its own
+    connector, which ends a transfer with them."""
+    return any(map(hands_over_last_pass, mooncake_producer_connectors(config)))
+
+
 def index_staging_pool_size(config) -> int:
     """Slots for one Mooncake producer's send-worker concurrency.
 

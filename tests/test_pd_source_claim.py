@@ -68,6 +68,7 @@ def _mooncake(is_producer=True):
         # Early handoff off: no early-handoff state may be touched.
         _speculative=False,
         _aborted_sends=set(),
+        _source_tables={},
     )
 
 
