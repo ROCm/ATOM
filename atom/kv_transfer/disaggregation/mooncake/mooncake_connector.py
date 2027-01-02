@@ -190,6 +190,12 @@ KV_CACHE_READY_EXPIRED_MAX = 1 << 16
 # its queued write requests wait for (`_wait_write_fences`).
 WRITE_FENCE_POLL_S = 0.0002
 
+# What a pair whose state slots differ in size has to align.
+_SLOT_SIZE_SETTINGS = (
+    "model, spec config, ATOM_ENABLE_REPLAYSSM, ATOM_REPLAYSSM_CACHE_LEN, "
+    "ATOM_REPLAYSSM_RECORD_DTYPE and ATOM_GDN_SSM_DTYPE"
+)
+
 
 class SlotPool:
     """Free slot indices of one staging pool, shared across threads.
@@ -3380,7 +3386,7 @@ class MooncakeConnector(KVConnectorBase):
                 f"Mooncake producer at {addr} (TP {meta.tp_size}) has state "
                 f"slots of {theirs} B, this consumer (TP {self.tp_size}) "
                 f"expects {expected} B; prefill and decode must run the same "
-                "model and spec config"
+                f"{_SLOT_SIZE_SETTINGS}"
             )
 
     def close(self) -> None:
@@ -5109,7 +5115,7 @@ class MooncakeConnector(KVConnectorBase):
                     f"State slot size mismatch for req {req_id}: producer "
                     f"region {region_idx} has {bps} B, consumer region {cidx} "
                     f"has {dst_bps} B; prefill and decode must run the same "
-                    "model and spec config"
+                    f"{_SLOT_SIZE_SETTINGS}"
                 )
             if not split:
                 continue
@@ -5130,7 +5136,8 @@ class MooncakeConnector(KVConnectorBase):
                 raise RuntimeError(
                     f"Slot region {region_idx} cannot split {tp_ratio} ways "
                     f"for req {req_id}: segments={segments}, producer unit "
-                    f"{bps} B, consumer unit {dst_bps} B"
+                    f"{bps} B, consumer unit {dst_bps} B; prefill and decode must "
+                    f"run the same {_SLOT_SIZE_SETTINGS}"
                 )
 
         # ---- Phase 1: Block transfer ----

@@ -18,7 +18,7 @@ RECORDS = ("replayssm_buf_k", "replayssm_buf_u", "replayssm_buf_g")
 
 @pytest.fixture
 def pool(monkeypatch):
-    """`(make, gdn)`: `make(model_type, value)` is a builder with its pool on
+    """`make`: `make(model_type, value)` returns `(builder, tensors)`, the pool on
     the CPU under `ATOM_REPLAYSSM_RECORD_DTYPE=value`."""
     with atom_under_stubs() as load:
         gdn = load("atom.model_ops.attentions.gdn_attn")
