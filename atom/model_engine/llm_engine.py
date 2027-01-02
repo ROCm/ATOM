@@ -30,7 +30,7 @@ from atom.structured_output.validation import (
     require_available,
     validate_execution_options,
 )
-from atom.utils import envs
+from atom.utils import envs, set_ulimit
 
 logger = logging.getLogger("atom")
 
@@ -106,6 +106,13 @@ def prepare_config(model, tokenizer=None, **kwargs):
 class LLMEngine:
 
     def __init__(self, model, tokenizer=None, **kwargs):
+        # Before any engine process starts, so that every rank inherits it: a
+        # rank left at the default soft open-file limit (1024 in a container
+        # started without --ulimit) can run out of descriptors while its RCCL
+        # communicator initializes. The API server raises it at its start; an
+        # offline launch (an LLMEngine made in the caller's own script) had no
+        # one to raise it.
+        set_ulimit()
         config, self.tokenizer = prepare_config(model, tokenizer, **kwargs)
         self.config = config
         self._recapture = EngineRecapture()

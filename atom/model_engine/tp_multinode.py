@@ -23,7 +23,7 @@ import uuid
 from datetime import timedelta
 
 from atom.process_env import gpu_worker_env, scoped_env
-from atom.utils import envs, get_mp_context, shutdown_all_processes
+from atom.utils import envs, get_mp_context, set_ulimit, shutdown_all_processes
 
 logger = logging.getLogger("atom")
 
@@ -207,6 +207,9 @@ def serve_remote_tp_ranks(engine_args) -> int:
     config.parallel_config.tensor_parallel_size_local = local
     config.parallel_config.tensor_parallel_rank = start
 
+    # No LLMEngine is built on this node to raise the soft open-file limit:
+    # raised here, so that these ranks inherit it as the engine node's do.
+    set_ulimit()
     ctx = get_mp_context()
     procs = []
     for rank in ranks:

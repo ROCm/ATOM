@@ -34,7 +34,7 @@ from atom.diffusion.engine.protocol import (
     RequestType,
 )
 from atom.process_env import gpu_worker_env, scoped_env
-from atom.utils import get_open_port, get_open_zmq_ipc_path, make_zmq_socket
+from atom.utils import get_open_port, get_open_zmq_ipc_path, make_zmq_socket, set_ulimit
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +88,10 @@ class DiffusionCoreManager:
         master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
         master_port = os.environ.get("MASTER_PORT") or str(get_open_port())
         logger.info("worker rendezvous at %s:%s", master_addr, master_port)
+
+        # The ranks inherit this process's soft open-file limit, and no
+        # LLMEngine is built here to raise it: raised before they start.
+        set_ulimit()
 
         # spawn, never fork: forking a process that has touched CUDA
         # re-initialises the runtime in the child and crashes.
