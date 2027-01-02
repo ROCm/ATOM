@@ -6,6 +6,7 @@
 import logging
 import multiprocessing
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -61,10 +62,15 @@ def test_a_warning_is_written_when_its_call_returns(log):
 def test_a_warning_waits_for_a_hung_disk_only_so_long(log):
     logger, handler, stream = log
     assert handler.WAIT_S == 5
-    handler.WAIT_S = 0.1
+    handler.WAIT_S = 1
+    other = threading.Thread(target=logger.warning, args=("nobody reads the pipe",))
+    other.start()
+    assert stream.writing.wait(10)
     start = time.monotonic()
-    logger.warning("nobody reads the pipe")
-    assert time.monotonic() - start < 4 and not stream.text
+    logger.info("meanwhile")  # the one that waits does not hold this one up
+    assert time.monotonic() - start < 0.5 and other.is_alive()
+    other.join(4)
+    assert not other.is_alive() and not stream.text
 
 
 @pytest.mark.parametrize("last", ["a warning", "the exit"])
@@ -109,6 +115,8 @@ def test_a_child_forked_during_a_write_writes_its_own_line(log):
             os._exit(0)
         os._exit(stream.text != "parent\nchild\n")
     assert os.waitpid(pid, 0)[1] == 0
+    logger.warning("parent again")
+    assert stream.text == "parent\nparent again\n"
 
 
 def test_no_line_overtakes_a_queued_one_at_exit(log):
@@ -123,12 +131,20 @@ def test_no_line_overtakes_a_queued_one_at_exit(log):
         join()
         logger.info("second")
 
+    drain = handler._drain
+
+    def then_another_line():
+        drain()
+        if not handler._stopped:
+            logger.info("between")
+
     handler._writer.join = other_threads_log_meanwhile
+    handler._drain = then_another_line
     stream.flush = lambda: stream.text[-6:] == "first\n" and logger.warning("__del__")
     start = time.monotonic()
     handler._at_exit()
     logger.warning("third")
-    assert stream.text == "zero\nfirst\nsecond\n__del__\nthird\n"
+    assert stream.text == "zero\nfirst\nsecond\n__del__\nbetween\nthird\n"
     assert time.monotonic() - start < 4
 
 
@@ -170,25 +186,33 @@ def test_a_multiprocessing_child_loses_no_line_when_it_ends(tmp_path, start):
     assert path.read_text().split() == [*map(str, range(99))]
 
 
-def test_the_switch_and_the_last_lines_of_a_process():
+@pytest.mark.parametrize("app_prints", [False, True])
+@pytest.mark.parametrize(
+    ("flag", "kind"), [("1", "ThreadedConsoleHandler"), ("", "StreamHandler")]
+)
+def test_the_switch_and_the_last_lines_of_a_process(flag, kind, app_prints):
     code = (
-        "import atexit\n"
+        "import atexit, logging\n"
         "atexit.register(lambda: logger.info('exit hook'))\n"  # after the handler's
         "from atom.utils import logger\n"
-        "logger.info(type(logger.handlers[0]).__name__)\n"
+        + "logging.basicConfig()\n" * app_prints
+        + "logger.info(type(logger.handlers[0]).__name__)\n"
         "for i in range(99): logger.info(i)\n"
     )
-    for flag, kind in (("1", "ThreadedConsoleHandler"), ("", "StreamHandler")):
-        out = subprocess.check_output(
-            [sys.executable, "-c", code],
-            env={
-                **os.environ,
-                "ATOM_LOG_THREAD": flag,
-                "ATOM_LOG_LEVEL": "INFO",
-                "ATOM_LOG_MORE": "0",
-            },
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        lines = [line.split("] ")[1] for line in out.splitlines() if "[atom " in line]
-        assert lines == [kind, *map(str, range(99)), "exit hook"]
+    out = subprocess.check_output(
+        [sys.executable, "-c", code],
+        env={
+            **os.environ,
+            "ATOM_LOG_THREAD": flag,
+            "ATOM_LOG_LEVEL": "INFO",
+            "ATOM_LOG_MORE": "0",
+        },
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    prefix = "INFO:atom:" if app_prints else "[atom "
+    lines = [
+        re.split("] |atom:", line)[1] for line in out.splitlines() if "atom" in line
+    ]
+    assert lines == [kind, *map(str, range(99)), "exit hook"]
+    assert all(line.startswith(prefix) for line in out.splitlines() if "atom" in line)

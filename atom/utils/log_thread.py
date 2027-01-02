@@ -35,7 +35,7 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
             target=self._write, name="atom-log", daemon=True
         )
         self._writer.start()
-        # Not `atexit`: a multiprocessing child ends without it.
+        # Not `atexit`: a forked multiprocessing child ends without it.
         self._at_exit = multiprocessing.util.Finalize(None, self._stop, exitpriority=-1)
         # A child forked during a write would wait for the stream's lock forever.
         os.register_at_fork(
