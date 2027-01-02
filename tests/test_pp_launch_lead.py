@@ -32,14 +32,12 @@ def test_a_forward_waits_until_the_one_its_lead_before_has_begun(
     monkeypatch.setenv("ATOM_PP_LAUNCH_LEAD", str(lead))
     with atom_under_stubs() as load:
         runner_module = load("atom.model_engine.model_runner")
-        owner = load("atom.utils.h2d").PublicationOwner
         monkeypatch.setattr("torch.cuda.Event", event)
         runner = object.__new__(runner_module.ModelRunner)
         runner.config = SimpleNamespace(pipeline_parallel_size=stages)
-        runner.enforce_eager = True
+        runner.enforce_eager, runner.device = True, "cpu"
         runner.forward_vars = {"input_ids": 0, "decode_src": 0, "batch_info": 0}
         runner.tokenID_processor = SimpleNamespace()
-        runner.build_h2d_slot = lambda variables, event: (owner("cpu", event), {})
         runner._init_forward_vars_ring()
         runner._init_h2d_publication()
         waited = []
@@ -52,5 +50,10 @@ def test_a_forward_waits_until_the_one_its_lead_before_has_begun(
             runner._mark_staging_h2d_enqueued()
             now = f"{step} done"
             runner._record_forward_vars_event()
-    last = [f"{11 - stages} done"] if stages > 1 else ["10 begun"]
-    assert waited[-1] == ([] if waits is None else [f"{11 - waits} begun"]) + last
+
+    def mark(step, what):
+        return f"{step} {what}" if step >= 0 else "init"
+
+    for step, seen in enumerate(waited):
+        slot = mark(step - stages, "done") if stages > 1 else mark(step - 1, "begun")
+        assert seen == ([mark(step - waits, "begun"), slot] if waits else [slot])

@@ -2029,7 +2029,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Forwards a pipeline stage launches ahead of the one its GPU has begun
     # (`pp_launch_lead.py`). 0 (default): what its slots allow, one fewer
-    # than the stages.
+    # than the stages, unless the stage waits for sampled ids or a checkpoint copy.
     "ATOM_PP_LAUNCH_LEAD": lambda: (
         _optional_int_env("ATOM_PP_LAUNCH_LEAD", min_value=0) or 0
     ),
