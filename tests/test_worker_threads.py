@@ -5,6 +5,7 @@
 on 4 intra-op threads unless the launcher set a thread count, and never on
 more threads than torch already gives it."""
 
+import atexit
 from types import SimpleNamespace
 
 import pytest
@@ -88,19 +89,13 @@ def test_fewer_threads_are_not_raised(threads):
     assert threads["n"] == 2
 
 
-def test_worker_start_caps_its_threads(monkeypatch):
-    """A model-runner worker hands its config to the cap at start, before it
-    builds anything (the rest of `AsyncIOProc.__init__` is cut off here)."""
+class _Stop(Exception):
+    pass
 
-    class Stop(Exception):
-        pass
 
-    seen = []
-
-    def cap(config):
-        seen.append(config)
-        raise Stop
-
+def _start_worker(monkeypatch, **stand_ins):
+    """`AsyncIOProc.__init__` with its startup calls stood in for, until a
+    stand-in raises `_Stop`."""
     monkeypatch.setattr(atom.utils, "enable_orphan_reaping", lambda: True)
     for name in (
         "worker_process_name",
@@ -109,12 +104,52 @@ def test_worker_start_caps_its_threads(monkeypatch):
         "maybe_attach_gc_debug_callback",
         "local_device_index",
         "numa_bind_to_node",
+        "cap_worker_threads",
+        "init_exit_handler",
+        "PushSender",
+        "quick_reduce_int4",
+        "fly_ar_pull_default",
     ):
-        monkeypatch.setattr(async_proc, name, lambda *a, **k: None)
-    monkeypatch.setattr(async_proc, "cap_worker_threads", cap)
+        stand_ins.setdefault(name, lambda *a, **k: None)
+    for name, value in stand_ins.items():
+        monkeypatch.setattr(async_proc, name, value)
+    monkeypatch.setattr(atexit, "register", lambda f: None)
+    monkeypatch.setattr(
+        async_proc.MessageQueue, "create_from_handle", lambda *a: None, raising=False
+    )
     config = _config(tp=8)
-    with pytest.raises(Stop):
+    config.master_addr, config.port, config.mono_poll_sleep_units = "x", 1, 0
+    with pytest.raises(_Stop):
         async_proc.AsyncIOProc(
             "w", None, 0, "x.Runner", 0, None, None, config, rpc_output_addr="ipc://x"
         )
-    assert seen == [config]
+    return config
+
+
+def test_worker_start_caps_its_threads(monkeypatch):
+    """A model-runner worker hands its config to the cap at start, before it
+    builds anything."""
+    seen = []
+
+    def cap(config):
+        seen.append(config)
+        raise _Stop
+
+    assert seen == [_start_worker(monkeypatch, cap_worker_threads=cap)]
+
+
+def test_worker_start_sets_the_blocking_sync_flag_before_its_runner(monkeypatch):
+    """On the worker's own device, before its GPU setup."""
+    order = []
+
+    def setup(**kwargs):
+        order.append("setup")
+        raise _Stop
+
+    _start_worker(
+        monkeypatch,
+        local_device_index=lambda *a: 3,
+        maybe_set_hip_blocking_sync=lambda device: order.append(("flag", device)),
+        setup_model_runner_process=setup,
+    )
+    assert order == [("flag", 3), "setup"]

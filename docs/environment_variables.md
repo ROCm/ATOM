@@ -1104,6 +1104,13 @@ MLA and MiniMax share the staging pool lifecycle, landing receiver and failure
 handling described above; the peer topology selects ownership and the region
 layout selects bytes.
 
+## Host waits on GPU work
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_HIP_BLOCKING_SYNC** | bool | 0 | Model runner workers and P/D send processes request `hipDeviceScheduleBlockingSync` on their own device before their first GPU queue, so a host wait on GPU work (the runner's per-step device-to-host copy and `torch.cuda.synchronize()`, the send threads' waits on their gathers) can sleep instead of spinning a core. Cost: an interrupt wake-up on each such wait. A request, not a guarantee: a device that refuses it is logged and keeps spinning, and a process that already has a GPU queue keeps spinning although the call succeeds. |
+| **ATOM_HOST_WAIT_POLL** | bool | 0 | `1`: the P/D send relay waits for a forward's event by polling `query()` every 200 µs (`atom/utils/host_wait.wait_event`, as the Mooncake write-request thread always does) instead of `synchronize()`. Cost: up to one poll interval of extra delay per hand-off. With `ATOM_HIP_BLOCKING_SYNC` on, the relay still polls when this is `1`. |
+
 ## P/D concurrent dispatch (late KV)
 
 | Variable | Type | Default | Description |

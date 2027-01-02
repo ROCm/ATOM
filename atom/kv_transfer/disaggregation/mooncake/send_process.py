@@ -29,6 +29,7 @@ from atom.kv_transfer.disaggregation.pd_producer import (
 )
 from atom.kv_transfer.disaggregation.staging_config import minimax_page_staging
 from atom.utils import envs
+from atom.utils.host_wait import maybe_set_hip_blocking_sync, wait_event
 
 logger = logging.getLogger("atom")
 
@@ -171,6 +172,7 @@ class StageLink:
     def __init__(self, spec: SendProcessSpec) -> None:
         from atom.utils import get_mp_context
 
+        self._poll = envs.ATOM_HOST_WAIT_POLL
         ctx = get_mp_context()
         child_in, self._to_child = ctx.Pipe(duplex=False)
         self._from_child, child_out = ctx.Pipe(duplex=False)
@@ -239,7 +241,10 @@ class StageLink:
                 if kind == READY:
                     event, payload = payload
                     # The forward that wrote these pages has completed.
-                    event.synchronize()
+                    if self._poll:
+                        wait_event(event)
+                    else:
+                        event.synchronize()
                 self._to_child.send((kind, payload))
                 if kind == STOP:
                     return
@@ -587,6 +592,8 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
 
     started = time.monotonic()
     try:
+        # Its send threads wait on their gathers (`stream.synchronize()`) per transfer.
+        maybe_set_hip_blocking_sync(spec.state["_cuda_device"])
         torch.cuda.set_device(spec.state["_cuda_device"])
         opened: dict[bytes, int] = {}
         views = _open_views(spec, opened)

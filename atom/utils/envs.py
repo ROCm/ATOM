@@ -2019,6 +2019,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sends only its 1/tp_size slice and the receiver all-gathers, cutting PP
     # link traffic by tp_size. Default on; set "0" for full-tensor sends.
     "ATOM_PP_SEND_ALLGATHER": lambda: os.getenv("ATOM_PP_SEND_ALLGATHER", "1") == "1",
+    # Host waits on GPU work (atom/utils/host_wait.py). 1: model runner workers and
+    # P/D send processes request hipDeviceScheduleBlockingSync on their device
+    # before their first queue.
+    "ATOM_HIP_BLOCKING_SYNC": lambda: _flag_env("ATOM_HIP_BLOCKING_SYNC", "0"),
+    # 1: the P/D send relay polls its forward event's query() (host_wait.wait_event)
+    # instead of synchronize().
+    "ATOM_HOST_WAIT_POLL": lambda: _flag_env("ATOM_HOST_WAIT_POLL", "0"),
     # Batches the PP head keeps in flight, middle prefill chunks included,
     # before it waits for the oldest to come back. At the default (the stage
     # count), one slow batch stalls the head while the stages ahead of it

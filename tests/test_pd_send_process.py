@@ -742,7 +742,11 @@ def test_the_child_hands_the_stage_slot_regions_to_its_connector(pool, monkeypat
     monkeypatch.setattr(atom.utils, "enable_orphan_reaping", lambda: None)
     monkeypatch.setattr(atom.utils, "set_process_title", lambda label: None)
     monkeypatch.setattr(sp.logger, "addFilter", lambda f: None)
-    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    order = []
+    monkeypatch.setattr(
+        sp, "maybe_set_hip_blocking_sync", lambda device: order.append(("flag", device))
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: order.append("device"))
     monkeypatch.setattr(sp, "_connector_class", lambda: Connector)
     monkeypatch.setattr(sp.os, "_exit", exit_)
     to_stage = SimpleNamespace(send=reported.append)
@@ -750,6 +754,10 @@ def test_the_child_hands_the_stage_slot_regions_to_its_connector(pool, monkeypat
         sp.child_main(spec, None, to_stage)
     assert created == [([0], [(base + 2048, 1024, 256)], 4)]
     assert reported[-1][0] == sp.FATAL
+    assert order == [
+        ("flag", 0),
+        "device",
+    ]  # the flag precedes the child's first GPU use
 
 
 @pytest.mark.parametrize("views", ["one short", "one extra", "renumbered"])
@@ -884,16 +892,28 @@ def test_a_send_process_that_cannot_start_fails_registration(spawnable):
         sp.StageLink(spec)
 
 
-def test_ready_is_relayed_only_after_its_forward_completed(spawnable, monkeypatch):
-    link = link_to(children.echo, monkeypatch)
+def _unsynchronizable():
+    raise AssertionError("synchronize() with ATOM_HOST_WAIT_POLL set")
+
+
+@pytest.mark.parametrize("poll", [False, True])
+def test_ready_is_relayed_only_after_its_forward_completed(
+    poll, spawnable, monkeypatch
+):
     completed = threading.Event()
-    forward = SimpleNamespace(synchronize=lambda: completed.wait(30))
+    if not poll:
+        forward = SimpleNamespace(synchronize=lambda: completed.wait(30))
+    else:
+        monkeypatch.setenv("ATOM_HOST_WAIT_POLL", "1")
+        forward = SimpleNamespace(query=completed.is_set, synchronize=_unsynchronizable)
+    link = link_to(children.echo, monkeypatch)
     link.saved({"a": 1})
     link.ready(forward, ["a"])
     link.saved({"b": 2})
     assert link._from_child.recv() == ("echo", (sp.SAVED, {"a": 1}))
     assert not link._from_child.poll(0.3)  # READY waits for the forward
     completed.set()
+    assert link._from_child.poll(10), link._error  # the relay waited without failing
     assert link._from_child.recv() == ("echo", (sp.READY, ["a"]))
     assert link._from_child.recv() == ("echo", (sp.SAVED, {"b": 2}))
     link.close()
