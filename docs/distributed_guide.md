@@ -386,10 +386,11 @@ checkpointing off on a checkpoint-only state, nothing beyond a rebuild on the
 load).
 
 The OpenAI server reads the session ID from `X-Dynamo-Session-ID`, falling back
-to `X-Correlation-ID`; `X-Dynamo-Parent-Session-ID` is retained for routing
-observability. For AIPerf agentic workloads, the normal correlation header is
-therefore sufficient. `AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=1`
-can also be used when parent-session telemetry is desired.
+to `X-Session-ID`, then to `X-Correlation-ID`; `X-Dynamo-Parent-Session-ID` is
+retained for routing observability. For AIPerf agentic workloads, the normal
+correlation header is therefore sufficient.
+`AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=1` can also be used when
+parent-session telemetry is desired.
 
 Bookkeeping is maintained entirely inside `CoreManager` (no engine-core protocol
 change): for the load-aware strategies, load is charged on dispatch and released

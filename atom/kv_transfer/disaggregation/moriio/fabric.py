@@ -155,10 +155,10 @@ def build_page_batch(
     *,
     local_slot: int = -1,
     remote_slot: int = -1,
-) -> tuple[list[int], list[int], list[int]]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Pool-relative ``(local_offsets, remote_offsets, sizes)`` for one fabric
     push from ``local_block_ids`` into ``remote_block_ids``, with adjacent
-    segments contiguous on both ends merged.
+    segments contiguous on both ends merged, as int64 arrays.
 
     Block runs are coalesced once (O(blocks)) and broadcast across forward PAGE
     regions in NumPy so the Python loop stays O(regions) and segment expansion
@@ -266,10 +266,10 @@ def build_page_batch(
     )
 
     if not local_parts:
-        return [], [], []
-    merged = coalesce_contiguous(
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty, empty
+    return coalesce_contiguous(
         local_parts[0] if len(local_parts) == 1 else np.concatenate(local_parts),
         remote_parts[0] if len(remote_parts) == 1 else np.concatenate(remote_parts),
         size_parts[0] if len(size_parts) == 1 else np.concatenate(size_parts),
     )
-    return tuple(a.tolist() for a in merged)

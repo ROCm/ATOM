@@ -22,6 +22,7 @@ from atom.plugin.sglang.deepseek_v41_bridge import (
     install_v41_decoder_floor_gate,
     is_deepseek_v41_config,
     log_deepseek_v41_runtime,
+    mark_v41_moe_compaction_readers,
     refuse_fp4ptpc_without_online_quant,
     refuse_fp8_kv_without_backend,
     refuse_unsupported_sglang_features,
@@ -169,6 +170,7 @@ def _install_deepseek_v41_adapters(model: Any) -> None:
     # (`v41_decoder_floors`).
     install_v41_chunk_decoder_gate()
     install_v41_decoder_floor_gate()
+    mark_v41_moe_compaction_readers(model)
     log_deepseek_v41_runtime(model)
 
 
