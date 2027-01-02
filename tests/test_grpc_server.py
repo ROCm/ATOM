@@ -62,7 +62,7 @@ class FakeEngine:
         self.core_mgr = SimpleNamespace(
             add_request=self.add_request,
             abort_request=self.abort_request,
-            max_pool_tokens=None,
+            max_prompt_tokens=None,
             latest_metrics={},
         )
         self.running = {}  # submitted seqs no step has ended

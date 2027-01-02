@@ -22,6 +22,7 @@ from conftest import MockConfig
 with stubbed_aiter():
     from atom.model_engine.engine_core import EngineCore
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
+from atom.entrypoints.openai import api_server
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.model_engine.collective_rpc import (
     DISCARD_WEIGHT_SYNC_CMD,
@@ -460,7 +461,7 @@ def _manager(engine_count):
     mgr._weight_sync_dispatch_token = object()
     mgr._rpc_ranks_per_engine = 1
     mgr._weight_syncs_unavailable = {}
-    mgr.max_pool_tokens = None
+    mgr.max_prompt_tokens = None
     mgr._dp_session_affinity_enabled = False
     return mgr
 
@@ -778,13 +779,21 @@ def test_an_engine_says_what_a_prefix_resume_needs_when_ready():
     """DP routing's process builds no BlockManager: the engine sends it."""
     core = object.__new__(EngineCore)
     block_manager = SimpleNamespace(max_pool_tokens=64, prefix_resume="resume")
-    core.scheduler = SimpleNamespace(block_manager=block_manager)
+    core.scheduler = SimpleNamespace(block_manager=block_manager, max_prompt_tokens=60)
     core.utility_handler = EngineUtilityHandler(None, None)
 
     assert core._ready_payload() == {
-        "max_pool_tokens": 64,
+        "max_prompt_tokens": 60,
         "prefix_resume": "resume",
     }
+
+
+def test_the_api_takes_the_lowest_prompt_limit_any_engine_reported(monkeypatch):
+    mgr = _manager(3)
+    for limit in (60, 50, 70):
+        mgr._record_ready_payload({"max_prompt_tokens": limit})
+    monkeypatch.setattr(api_server, "engine", SimpleNamespace(core_mgr=mgr))
+    assert api_server._get_engine_max_prompt_tokens() == 50
 
 
 def test_a_refusal_the_engines_were_not_told_of_fences_no_engine():

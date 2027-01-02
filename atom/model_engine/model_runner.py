@@ -2981,6 +2981,7 @@ class ModelRunner:
             "pool_entry_bytes": dict(plan.entry_bytes),
             "pool_entries_per_req": dict(plan.entries_per_req),
             "state_transfer_slots": config.state_transfer_slots,
+            "block_table_cols": self.attn_metadata_builder.block_table_cols,
             "state_runtime": state_runtime.to_wire(),
             "swa_window_checkpoint": (
                 None if window_spec is None else window_spec.to_wire()
@@ -6353,6 +6354,7 @@ class RapidServeModelRunner(ModelRunner):
                 )
             return {
                 "num_kvcache_blocks": 0,
+                "block_table_cols": self.attn_metadata_builder.block_table_cols,
                 "state_runtime": StateRuntime(transfer=transfer).to_wire(),
             }
         return super().get_num_blocks()

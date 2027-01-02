@@ -468,7 +468,7 @@ class EngineCore:
         payload = {}
         if self.scheduler is not None:
             block_manager = self.scheduler.block_manager
-            payload["max_pool_tokens"] = block_manager.max_pool_tokens
+            payload["max_prompt_tokens"] = self.scheduler.max_prompt_tokens
             payload["prefix_resume"] = block_manager.prefix_resume
         unavailable = self.utility_handler.runner_refusals()
         if unavailable:
@@ -806,6 +806,7 @@ class EngineCore:
         config.pool_entry_bytes = block_info.get("pool_entry_bytes", {})
         config.pool_entries_per_req = block_info.get("pool_entries_per_req", {})
         config.state_transfer_slots = block_info.get("state_transfer_slots", 0)
+        config.block_table_cols = block_info.get("block_table_cols")
         window_wire = block_info.get("swa_window_checkpoint")
         config.swa_window_checkpoint_spec = (
             None
@@ -1886,9 +1887,12 @@ class PrefillEngineCore(EngineCore):
         with self.scheduler._pending_lock:
             if not self._pending_assignments:
                 return
-            for seq in self.scheduler.waiting:
+            for seq in list(self.scheduler.waiting):
                 if seq.id in self._pending_assignments:
                     assignment = self._pending_assignments.pop(seq.id)
+                    if not assignment.block_table:  # decode refused the request
+                        self.scheduler.waiting.remove(seq)
+                        continue
                     seq.block_table = new_block_table(assignment.block_table)
                     seq.num_cached_tokens = assignment.num_cached_tokens
 
@@ -2138,7 +2142,8 @@ class DecodeEngineCore(EngineCore):
             )
 
     def _send_block_assignment(self, seq: Sequence):
-        """Send BlockAssignment to prefill for a newly allocated sequence."""
+        """Send BlockAssignment to prefill for a newly allocated sequence, or for a
+        refused one, without blocks: prefill drops its copy of that."""
         assignment = BlockAssignment(
             seq_id=seq.id,
             block_table=list(seq.block_table),
@@ -2146,6 +2151,11 @@ class DecodeEngineCore(EngineCore):
             context_len=seq.num_tokens,
         )
         self._d2p_sock.send(pickle.dumps((DisaggMsgType.BLOCK_ASSIGNMENT, assignment)))
+        if not assignment.block_table:
+            logger.info(
+                f"DecodeEngineCore: seq {seq.id} refused; prefill drops its copy"
+            )
+            return
         logger.info(
             f"DecodeEngineCore: seq {seq.id} blocks assigned "
             f"({len(assignment.block_table)} blocks), waiting for prefill"
@@ -2165,6 +2175,12 @@ class DecodeEngineCore(EngineCore):
             self.scheduler.extend(recv_reqs)
         for seq in self.scheduler.allocate_waiting():
             self._send_block_assignment(seq)
+        rejected = self.scheduler.take_rejected()
+        if rejected:
+            self._release_request_resources(rejected)
+            self.output_queue.put_nowait(rejected)
+            for seq in rejected:
+                self._send_block_assignment(seq)
         return False
 
     def _process_engine_step_inner(self):

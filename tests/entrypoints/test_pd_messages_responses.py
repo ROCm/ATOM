@@ -333,7 +333,7 @@ class TestNotCut:
     ):
         # With 4096 the context limit fails too (8000 + 4096 > 8192); the pool
         # answers first, since a smaller max_tokens cannot help.
-        monkeypatch.setattr(api_server, "_get_engine_max_pool_tokens", lambda: 4000)
+        monkeypatch.setattr(api_server, "_get_engine_max_prompt_tokens", lambda: 4000)
         _admit(monkeypatch)
         server.template = "<long prompt>"
         reply = _messages(max_tokens=max_tokens)
@@ -347,7 +347,7 @@ class TestNotCut:
     ):
         # The pool is sized from free memory, so it is often larger than the
         # context. A prompt past both is too long for the context, not the pool.
-        monkeypatch.setattr(api_server, "_get_engine_max_pool_tokens", lambda: 20000)
+        monkeypatch.setattr(api_server, "_get_engine_max_prompt_tokens", lambda: 20000)
         monkeypatch.setattr(
             api_server.engine.io_processor,
             "encode_prompt",
@@ -365,7 +365,7 @@ class TestNotCut:
     ):
         # max_tokens omitted and the prompt fills the context: the pool, the
         # tighter limit, is what the client is told.
-        monkeypatch.setattr(api_server, "_get_engine_max_pool_tokens", lambda: 4000)
+        monkeypatch.setattr(api_server, "_get_engine_max_prompt_tokens", lambda: 4000)
         monkeypatch.setattr(
             api_server.engine.io_processor,
             "encode_prompt",

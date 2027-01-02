@@ -425,11 +425,11 @@ class CoreManager:
         # an api_server <-> engine_core_mgr import cycle). Stays None on every
         # path that never streams, which the output thread checks for.
         self._flush_stream_batch_fn = None
-        # Longest prompt the KV pool can hold, reported by each rank's READY.
+        # `Scheduler.max_prompt_tokens`, reported by each rank's READY.
         # None until the first one arrives, and thereafter the smallest across
         # ranks: a DP rank sizes its pool from its own free memory, so a prompt
         # is only safe to admit if it fits wherever the router sends it.
-        self.max_pool_tokens: int | None = None
+        self.max_prompt_tokens: int | None = None
         # What some engine's runners cannot take, by feature, as each said at
         # startup.
         self._weight_syncs_unavailable: dict[str, str] = {}
@@ -874,13 +874,13 @@ class CoreManager:
         resume = data.get("prefix_resume")
         if resume is not None:
             self._narrow_prefix_credit(resume)
-        reported = data.get("max_pool_tokens")
+        reported = data.get("max_prompt_tokens")
         if reported is None:
             return
-        if self.max_pool_tokens is None:
-            self.max_pool_tokens = reported
+        if self.max_prompt_tokens is None:
+            self.max_prompt_tokens = reported
         else:
-            self.max_pool_tokens = min(self.max_pool_tokens, reported)
+            self.max_prompt_tokens = min(self.max_prompt_tokens, reported)
 
     def _narrow_prefix_credit(self, resume: PrefixResume) -> None:
         """Hand the engines' `PrefixResume` to DP routing

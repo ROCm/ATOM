@@ -47,7 +47,7 @@ class _Engine:
             add_request=self._add,
             abort_request=self.aborted.append,
             is_healthy=lambda: True,
-            max_pool_tokens=None,
+            max_prompt_tokens=None,
             _flush_stream_batch_fn=None,
         )
 
@@ -149,7 +149,7 @@ def test_context_fit_shrinks_a_default_and_refuses_an_overflow():
 
 def test_a_prompt_larger_than_the_kv_pool_is_refused():
     bridge = _bridge()
-    bridge.engine.core_mgr.max_pool_tokens = 10
+    bridge.engine.core_mgr.max_prompt_tokens = 10
     seq = types.SimpleNamespace(num_prompt_tokens=11, max_tokens=1)
     with pytest.raises(ValueError):
         bridge._fit_context(seq, bridge._sampling_params({"max_tokens": 1}))

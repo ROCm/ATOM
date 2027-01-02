@@ -117,6 +117,7 @@ class MockConfig:
             "enable_dwdp": False,
             "kv_transfer_config": {},
             "state_transfer_slots": 0,
+            "block_table_cols": None,
             "max_model_len": 64,
             "bos_token_id": 1,
             "eos_token_id": 2,

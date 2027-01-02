@@ -168,14 +168,14 @@ fn a_link_handshakes_and_routes_input_and_control_to_their_core() {
     let dir = TempDir::new().unwrap();
     let spec = core_spec(&dir, std::process::id());
     let ready = pb::envelope::Body::Ready(pb::Ready {
-        max_pool_tokens: Some(4096),
+        max_prompt_tokens: Some(4096),
     });
     let core = fake_core(spec.clone(), ready);
 
     let ctx = zmq::Context::new();
-    let (link, _output, max_pool_tokens) =
+    let (link, _output, max_prompt_tokens) =
         CoreLink::connect(&ctx, spec, &never_interrupted).unwrap();
-    assert_eq!(max_pool_tokens, Some(4096));
+    assert_eq!(max_prompt_tokens, Some(4096));
 
     let tokens = wire::token_frame(&[1, 2, 3]);
     let submit = pb::SubmitBatch {

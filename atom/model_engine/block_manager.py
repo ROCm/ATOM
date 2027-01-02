@@ -1103,7 +1103,7 @@ class BlockManager:
         from the allocator as soon as that arithmetic moved. Runs once, at
         startup.
 
-        Mirrors the ceiling `Scheduler._unschedulable_reason` enforces, so the
+        Mirrors the pool ceiling `Scheduler._unschedulable_reason` enforces, so the
         frontend can predict that verdict and refuse an oversized prompt with an
         error while it is still answering the client, instead of leaving the
         scheduler to discover it once the client is already waiting. The API

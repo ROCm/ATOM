@@ -35,7 +35,7 @@ from atom import SamplingParams, structured_output
 from atom.entrypoints.openai.api_server import (
     _coerce_n,
     _validate_context_length,
-    _validate_pool_capacity,
+    _validate_prompt_limit,
 )
 from atom.entrypoints.openai.chat_encoders import (
     chat_template_source,
@@ -361,9 +361,8 @@ class TokenBridge:
                 raise ValueError("The prompt leaves no context space for output tokens")
             seq.max_tokens = min(seq.max_tokens, remaining)
         _validate_context_length(seq.num_prompt_tokens, seq.max_tokens, limit)
-        _validate_pool_capacity(
-            seq.num_prompt_tokens,
-            getattr(self.engine.core_mgr, "max_pool_tokens", None),
+        _validate_prompt_limit(
+            seq.num_prompt_tokens, self.engine.core_mgr.max_prompt_tokens
         )
 
     def _forget(self, seq_ids: list[int]) -> None:
