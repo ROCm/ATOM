@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary
 
+import pytest
 from conftest import with_min_load
 
 from atom.kv_transfer.disaggregation.types import (
@@ -129,9 +130,9 @@ def _freed(adapter):
     return [(f["start"], f["end"]) for f in adapter.freed]
 
 
-def _scheduler(monkeypatch, *, chunks, replay=REPLAY, min_load=0):
+def _scheduler(monkeypatch, *, chunks, replay=REPLAY, min_load=0, n=1):
     """`replay`: the engine's `Config.state_replay_tokens`; with one the layout
-    stores no images, without one (0) it does."""
+    stores no images, without one (0) it does. `n`: the DP ranks."""
     monkeypatch.setenv("OFFLOAD_MIN_SAVE_TOKENS", "0")
     monkeypatch.setattr(
         deployment.offcfg,
@@ -156,7 +157,7 @@ def _scheduler(monkeypatch, *, chunks, replay=REPLAY, min_load=0):
                 "kv_role": "offload",
                 "kv_connector_extra_config": {"lmcache.chunk_size": CHUNK},
             },
-            parallel_config=SimpleNamespace(data_parallel_rank=0),
+            parallel_config=SimpleNamespace(data_parallel_rank=0, data_parallel_size=n),
             state_replay_tokens=replay,  # what `Config.__post_init__` sets
         )
     )
@@ -238,6 +239,29 @@ def test_with_images_the_server_hit_carries_one(monkeypatch):
     seq = _seq()
     assert _look_up(scheduler, seq) == (2 * CHUNK, True)
     assert seq.offload_joint.kv_only_tokens == 0
+
+
+@pytest.mark.parametrize("replay", [REPLAY, 0], ids=["page_only", "images"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_dp_rank_keeps_a_hit_past_its_memo(monkeypatch, replay, fails):
+    """A request held for KV blocks is looked up afresh, without asking on this
+    thread, once its answer, or a failed lookup's, has no replay left."""
+    monkeypatch.setenv("OFFLOAD_LOOKUP_MEMO_STEPS", "2")
+    monkeypatch.setenv("OFFLOAD_LOOKUP_RETRY_STEPS", "2")
+    scheduler, _, adapter, _ = _scheduler(monkeypatch, chunks=3, replay=replay, n=2)
+    monkeypatch.setattr(adapter, "maybe_submit_lookup_request", None)
+    seq = _seq()
+    if fails:
+        with monkeypatch.context() as broken:
+            broken.delattr(_Future, "result")
+            assert _look_up(scheduler, seq) == (0, False)
+        scheduler.build_connector_meta()
+    hits = []
+    for _ in range(8):
+        hit, _ = _look_up(scheduler, seq)
+        hits.append(hit or scheduler._kv_reach.get("1", (seq, 0))[1])
+        scheduler.build_connector_meta()
+    assert hits == [0] * 2 * fails + [24] * (8 - 2 * fails)
 
 
 def test_a_kv_only_load_reads_page_alone_and_restores_nothing(monkeypatch):

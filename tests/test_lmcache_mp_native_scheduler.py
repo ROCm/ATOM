@@ -19,6 +19,7 @@ from atom.kv_transfer.disaggregation.types import (
 )
 from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_SOURCE_SAFE_CHANNEL
 from atom.kv_transfer.offload.mp import deployment, transfer
+from atom.kv_transfer.offload.mp import lookup as mp_lookup
 from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp.connector import LMCacheMPConnectorScheduler
 from atom.kv_transfer.offload.mp.native_state_scheduler import (
@@ -36,6 +37,7 @@ from atom.model_engine.page_unit_checkpoint import (
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Replay, Sequence, SequenceStatus, SequenceType
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
+from atom.plugin.vllm.kv_transfer.plugin_schedulers import PluginMPScheduler
 from atom.sampling_params import SamplingParams
 from tests.lmcache_mp_support import shipped_tokens as _shipped_tokens
 
@@ -113,6 +115,7 @@ def make_scheduler(
             dcp_config=SimpleNamespace(interleave_size=1),
             speculative_config=None,
             hf_config=SimpleNamespace(model_type="kimi_linear"),
+            parallel_config=SimpleNamespace(data_parallel_size=1),
             kv_transfer_config={
                 "kv_role": role,
                 "kv_connector_extra_config": {
@@ -707,6 +710,7 @@ def engine_scheduler(
         "pool_entries": {"state": 4},
         "state_checkpoint_interval_tokens": 0,
         "state_checkpoint_demand": False,
+        "parallel_config": SimpleNamespace(data_parallel_size=1),
         "kv_transfer_config": {
             "kv_connector": "lmcache_mp",
             "kv_role": role,
@@ -878,7 +882,9 @@ def test_engine_gates_a_prefetched_answer_while_every_restore_slot_is_taken(
 ):
     # Prefetched lookups answer in order: two 2-chunk hits, then `third` chunks.
     engine, _connector, _adapter = engine_scheduler(
-        monkeypatch, adapter=_AsyncAdapter(_Client(0, status=[2, 2, third]))
+        monkeypatch,
+        adapter=_AsyncAdapter(_Client(0, status=[2, 2, third])),
+        parallel_config=SimpleNamespace(data_parallel_size=2, data_parallel_rank=0),
     )
     seqs = [
         Sequence(list(range(100 * i, 100 * i + 24)), 4, has_per_req_cache=True)
@@ -891,6 +897,72 @@ def test_engine_gates_a_prefetched_answer_while_every_restore_slot_is_taken(
         SequenceStatus.WAITING_FOR_REMOTE_KVS
     ] * 2 + [SequenceStatus.RUNNING if runs else SequenceStatus.WAITING]
     assert scheduled == ({seqs[2].id: seqs[2]} if runs else {})
+    monkeypatch.setenv("OFFLOAD_LOOKUP_DEFER_S", "0")  # then the idle vote wants a pass
+    assert [engine.has_forward_work() for _ in range(2)] == [runs, True]
+
+
+@pytest.mark.parametrize(
+    "ranks, host, place, end",
+    [(1, "", 0, 1002.0), (2, "dwdp", 0, 1002.0), (2, "vllm", 0, 1002.0)]
+    + [(2, "", 0, 1030.0), (2, "", 1, 1030.0)],
+)
+def test_a_silent_server_does_not_stop_a_dp_group(monkeypatch, ranks, host, place, end):
+    """One DP rank that waits for its answer on this thread stops them all: there the
+    request waits in the queue, to the lookup's timeout, and then just runs, also past
+    the prefetch's depth. DWDP engines step alone; vLLM fails a dropped load."""
+    now, slept = [1000.0], []
+    monkeypatch.setattr("time.monotonic", lambda: now[0] + sum(slept))
+    monkeypatch.setattr("time.sleep", slept.append)
+    monkeypatch.setenv("OFFLOAD_ASYNC_LOOKUP_DEPTH", "1")
+    if host == "vllm":
+        own, flag = mp_scheduler.LMCacheMPConnectorScheduler, "_queues_unanswered"
+        monkeypatch.setattr(own, flag, getattr(PluginMPScheduler, flag))
+    parallel = SimpleNamespace(data_parallel_size=ranks, data_parallel_rank=0)
+    dwdp = host == "dwdp"
+    adapter = _AsyncAdapter(_Client(2, lookup_done=False))
+    engine, connector, _ = engine_scheduler(
+        monkeypatch, adapter=adapter, parallel_config=parallel, enable_dwdp=dwdp
+    )
+    seqs = [Sequence([i] * 24, 4, has_per_req_cache=True) for i in range(place + 1)]
+    engine.extend(seqs)
+    for now[0] in (1000.0, end):
+        engine.schedule()
+        assert seqs[place].status == SequenceStatus.WAITING and not slept
+        assert connector.lookup_would_defer(seqs[place])
+    now[0] = end + 0.1
+    _, scheduled = engine.schedule()
+    assert seqs[place].id in scheduled and bool(slept) == (end == 1002.0)
+    assert str(seqs[place].id) not in connector._lookup_defer_since  # waits anew
+    if not slept:  # nor is one asked here, which the adapter would wait for
+        client = connector._lookup_client
+        adapter._pending_lookups = {mp_lookup._mp_session_id(client._config, "failed")}
+        assert client.lookup([9] * 24, "failed") is None
+        assert client.submit([9] * 24, "failed")  # by the next pass
+
+
+@pytest.mark.parametrize("ranks, blocks, runs", [(2, 8, 2), (2, 40, 3), (1, 8, 3)])
+def test_without_room_a_lookup_keeps_its_place(monkeypatch, ranks, blocks, runs):
+    ranks = SimpleNamespace(data_parallel_size=ranks, data_parallel_rank=0)
+    adapter = _AsyncAdapter(_Client(2, lookup_done=False))
+    engine, connector, _ = engine_scheduler(
+        monkeypatch, adapter=adapter, parallel_config=ranks, num_kvcache_blocks=blocks
+    )
+    engine.extend([Sequence([i] * n, 4) for i, n in enumerate((7, 7, 24, 7))])
+    connector.prefetch_lookups(engine.waiting)  # the third: does the last overtake it?
+    walk = engine._admission_walk(64, 0, stop_when_uncertain=False)
+    assert len(walk.admitted) == len(engine.schedule()[1]) == runs
+
+
+@pytest.mark.parametrize("sends, depth", [(False, "16"), (True, "0")])
+def test_a_dp_rank_asks_where_nothing_is_sent_ahead(monkeypatch, sends, depth):
+    monkeypatch.setenv("OFFLOAD_ASYNC_LOOKUP_DEPTH", depth)
+    adapter = Adapter()
+    if sends:
+        vars(adapter).update(dict.fromkeys(mp_lookup._ASYNC_ADAPTER_ATTRS))
+    ranks = SimpleNamespace(data_parallel_size=2, data_parallel_rank=0)
+    made = engine_scheduler(monkeypatch, adapter=adapter, parallel_config=ranks)
+    assert not made[1].sends_lookup_at_admission
+    start_engine_load(made[0])  # parks on the hit it asked for
 
 
 def test_unaligned_hbm_handoffs_do_not_reserve_past_the_restore_slots(monkeypatch):

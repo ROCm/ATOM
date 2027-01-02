@@ -116,6 +116,7 @@ class _MPLookupClient(LookupClient):
         lock: Any = None,
         driver_window: int | None = None,
         read_ttl_s: float = _DEFAULT_READ_TTL_S,
+        never_wait: bool = False,
     ) -> None:
         if timeout <= 0 or poll_interval <= 0:
             raise ValueError("LMCache MP lookup timeout and poll interval must be > 0")
@@ -160,6 +161,8 @@ class _MPLookupClient(LookupClient):
         # without them falls back to the synchronous lookup.
         missing = [name for name in _ASYNC_ADAPTER_ATTRS if not hasattr(adapter, name)]
         self._async_supported = not missing
+        # `lookup` gives None for an answer that is not here, without asking.
+        self._never_wait = never_wait and self._async_supported
         if missing:
             logger.warning(
                 "LMCache MP adapter %s lacks %s; tier lookups stay synchronous",
@@ -371,7 +374,8 @@ class _MPLookupClient(LookupClient):
         try:
             return self._advance(lookup_id)
         except Exception:
-            # Let the synchronous path ask again and surface the error there.
+            # Let the synchronous path ask again and surface the error there. Where
+            # `lookup` never asks, the request runs without the tier.
             phase = self._drop_failed(lookup_id)
             logger.warning(_ASYNC_LOOKUP_FAILED, lookup_id, phase, exc_info=True)
             return True
@@ -637,7 +641,7 @@ class _MPLookupClient(LookupClient):
             self._offered.pop(lookup_id, None)
             in_flight = lookup_id in self._async
         if in_flight:
-            deadline = time.monotonic() + self._timeout
+            deadline = time.monotonic() + (0 if self._never_wait else self._timeout)
             while True:
                 with self._lock:
                     if lookup_id not in self._async:
@@ -653,10 +657,10 @@ class _MPLookupClient(LookupClient):
                         raise
                     if time.monotonic() >= deadline:
                         logger.warning(
-                            "LMCache MP async lookup timed out after %.1fs for "
-                            "request %s",
-                            self._timeout,
+                            "LMCache MP async lookup of request %s has no answer "
+                            "after its timeout of %.1fs",
                             lookup_id,
+                            self._timeout,
                         )
                         self._orphans.add(lookup_id)
                         return None
@@ -665,6 +669,10 @@ class _MPLookupClient(LookupClient):
             self._async_tokens.pop(lookup_id, None)
             self._answered_at.pop(lookup_id, None)
             async_hit = self._async_hits.pop(lookup_id, None)
+            if async_hit is None and self._never_wait:
+                # It may have failed, and is sent again only without this entry.
+                self._try_cleanup_lookup_result(lookup_id)
+                return None
             state = _LookupState(token_ids=token_ids)
             self._lookups[lookup_id] = state
             if async_hit is not None:

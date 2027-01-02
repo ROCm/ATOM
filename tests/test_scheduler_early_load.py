@@ -618,6 +618,7 @@ def _chunked_with_tracker():
     conn._save_tracker = {}
     conn._admission_undo = None
     conn._load_specs = {}
+    conn._lookup_defer_since = {}
     conn._reqs_need_recv = {}
     conn._hit_save_floors = {"7": 48}
     conn._begin_load_lifecycle = lambda seq: None

@@ -353,7 +353,10 @@ holds is back in HBM, for example a recorded benchmark warmup after it was
 replayed: `POST /offload/lookups` with `{"enabled": false}` makes every DP
 engine start no tier lookup for new requests, and `true` resumes them. An
 answer a request already holds still loads, and a load planned before the
-switch re-takes its pin with one synchronous lookup when it is dispatched. A
+switch re-takes its pin with one synchronous lookup when it is dispatched (in
+ATOM's own engine with DP ranks that step together, which never wait for a
+lookup unless `OFFLOAD_ASYNC_LOOKUP_DEPTH=0`, it is dropped and the request
+recomputes). A
 lookup that no request has consumed yet, answered or still in flight, is
 released, so that request prefills its prompt and is not held back waiting
 for the tier. The call

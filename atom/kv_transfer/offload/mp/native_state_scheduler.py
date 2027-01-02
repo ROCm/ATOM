@@ -264,6 +264,10 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
             return 0
         return entry[1]
 
+    def _forget_answer(self, sid: str) -> None:
+        self._kv_reach.pop(sid, None)
+        super()._forget_answer(sid)
+
     def _release_lookup(self, sid: str) -> None:
         if sid in self._kv_reach:
             # Its reach is not weighed yet (admission does that), and its

@@ -66,7 +66,7 @@ class FakeSchedSub:
         self._match = match
         self.is_producer = is_producer
         self.is_offload = is_offload
-        self.supports_early_load = False
+        self.supports_early_load = self.sends_lookup_at_admission = False
         self.alloc_calls = []
         self.finished_calls = []
         self.cancelled = []
@@ -363,6 +363,13 @@ def test_requests_any_sub_aborted_in_place_are_reported():
     pd.take_aborted_waiting = lambda: ["a", "b"]
     offload.take_aborted_waiting = lambda: ["c"]
     assert _sched([pd, offload]).take_aborted_waiting() == ["a", "b", "c"]
+
+
+def test_the_tier_says_whether_admission_sends_lookups():
+    offload = FakeSchedSub(is_offload=True)
+    for sends in (False, True):
+        offload.sends_lookup_at_admission = sends
+        assert _sched([offload]).sends_lookup_at_admission is sends
 
 
 def test_state_is_supplied_when_any_sub_supplies_it():

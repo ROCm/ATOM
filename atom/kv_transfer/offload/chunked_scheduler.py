@@ -263,7 +263,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     def prefetch_lookups(self, seqs) -> None:
         """Send lookups for waiting requests before they reach admission.
 
-        Called once per scheduling pass with the head of the waiting queue.
+        Called once per scheduling pass with the head of the waiting queue, and by
+        admission for a request past it (`sends_lookup_at_admission`).
         The answer is consumed by the ordinary `_fresh_tier_lookup` when the
         request is admitted, so only the round trip moves off the admission
         path; the hit, its pin and the memo are exactly what a synchronous
@@ -286,7 +287,9 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
                 continue
             entry = memo.get(sid)
             if entry is not None and entry[0]() is seq:
-                continue
+                if entry[2] > 0 or not self.sends_lookup_at_admission:
+                    continue
+                self._forget_answer(sid)
             if self._load_failed_seqs.get(sid) is seq:
                 continue
             # Its lookup was consumed when it parked; a finished load moves it
@@ -471,13 +474,23 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         sid = str(seq.id)
         return client is not None and client.is_pending(sid) and not client.poll(sid)
 
+    # Where a wait on this thread stops more than `seq`, `lookup` never asks: every
+    # lookup is sent without waiting, and passed over for at least this long.
+    sends_lookup_at_admission = False
+    _min_lookup_defer_s = 0.0
+
+    @property
+    def lookup_defer_s(self) -> float:
+        """How long admission passes over a request whose lookup is in flight."""
+        return max(envs.OFFLOAD_LOOKUP_DEFER_S, self._min_lookup_defer_s)
+
     def lookup_would_defer(self, seq) -> bool:
         """What `lookup_pending` would answer, without starting the defer clock:
         for probes that must not decide when `seq`'s window runs out."""
         if not self._lookup_in_flight(seq):
             return False
         first = self._lookup_defer_since.get(str(seq.id))
-        return first is None or time.monotonic() - first <= envs.OFFLOAD_LOOKUP_DEFER_S
+        return first is None or time.monotonic() - first <= self.lookup_defer_s
 
     def lookup_pending(self, seq) -> bool:
         """True while admission should pass over `seq`: its lookup is in flight.
@@ -485,7 +498,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         Waiting a step or two for an answer that may carry tens of thousands of
         prompt tokens is cheaper than either blocking the scheduler thread on
         it (every DP rank waits in lockstep) or admitting the request without
-        it (a recompute). Bounded by `OFFLOAD_LOOKUP_DEFER_S` from the first
+        it (a recompute). Bounded by `lookup_defer_s` from the first
         call here, which Phase 2 makes, or `Scheduler.has_forward_work` when
         its DP vote (`ATOM_DP_IDLE_WHEN_BLOCKED`) first sees `seq` blocked, at
         the time the first pass would have; past it admission goes ahead with
@@ -497,7 +510,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             return False
         now = time.monotonic()
         first = self._lookup_defer_since.setdefault(sid, now)
-        if now - first > envs.OFFLOAD_LOOKUP_DEFER_S:
+        if now - first > self.lookup_defer_s:
             self._perf_bump("lookup_defer_expired")
             return False
         self._perf_bump("lookup_deferred")
@@ -692,6 +705,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         # Admitted: the frontier moves and the load spec is dispatched, so a
         # remembered hit has been spent. A preempted request asks again.
         self._forget_tier_hit(sid)
+        self._lookup_defer_since.pop(sid, None)
         ls = self._load_specs.get(sid) if self._do_load else None
         logger.debug(
             "[OFFLOAD-ALLOC] seq=%s ls_found=%s num_cached_now=%s",
@@ -731,6 +745,11 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         self._handoff_loads.discard(sid)
         self._load_save_floors.pop(sid, None)
         self._hit_save_floors.pop(sid, None)
+        self._release_lookup(sid)
+
+    def _forget_answer(self, sid: str) -> None:
+        """Give back the lookup behind a remembered answer, so another can be sent."""
+        self._forget_tier_hit(sid)
         self._release_lookup(sid)
 
     def _release_lookup(self, sid: str) -> None:

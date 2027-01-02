@@ -1848,6 +1848,7 @@ class Scheduler:
         starts copying in, and the connector's admission gate (registered at
         arrival, or by the walk's gate check) can notice an expired
         admission. It does not foresee what Phase 2 learns only by admitting:
+        a lookup nobody sent yet (`_awaits_tier_lookup` sends it and passes on),
         a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
         `pd_admission`'s check, an allocation that fails, a tier load (only
         the connector's match can tell; such a request counts as a local
@@ -2037,7 +2038,7 @@ class Scheduler:
         hbm_probe, probed_tier_kv, lookup_detachable = None, (0, 0), False
         if admission.is_walk:
             if self._head_waits_on_tier_lookup(seq):
-                return AdmissionDecision(AdmissionAction.PARK)
+                return self._passed_over_for_lookup(seq)
             lookup_detachable = (
                 not offload_resume
                 and admission.is_lookup_detach_on
@@ -2051,8 +2052,8 @@ class Scheduler:
             # so a request held back by the budget or the pool keeps its
             # prefetched lookup for the next pass.
             hbm_probe, probed_tier_kv, lookup_detachable = self._admission_probe(seq)
-            if not lookup_detachable and conn is not None and conn.lookup_pending(seq):
-                return AdmissionDecision(AdmissionAction.PARK)
+            if not lookup_detachable and self._awaits_tier_lookup(seq):
+                return self._passed_over_for_lookup(seq)
         skip_match = offload_resume or lookup_detachable
         if not admission.is_walk:
             needs_remote_load = self._query_connector_prefill_match(
@@ -2644,6 +2645,29 @@ class Scheduler:
             )
         )
 
+    def _awaits_tier_lookup(self, seq: Sequence) -> bool:
+        """Whether Phase 2 passes over `seq` for its tier lookup. Where asking at
+        admission would stop the DP group, one past the prefetch's depth is sent
+        here and passed over like the others."""
+        conn = self.kv_connector
+        if conn is None or conn.lookup_pending(seq):
+            return conn is not None
+        if not self._connector_flag("sends_lookup_at_admission"):
+            return False
+        conn.prefetch_lookups((seq,))
+        return conn.lookup_pending(seq)
+
+    def _passed_over_for_lookup(self, seq: Sequence) -> AdmissionDecision:
+        """Let others go ahead of `seq` while its tier lookup is in flight. Where a
+        remembered answer is asked for again that way, `seq` may be held for KV
+        blocks: one without room for them keeps its place, as it did before."""
+        if (
+            self._connector_flag("sends_lookup_at_admission")
+            and self.block_manager.can_allocate_memoized(seq) < 0
+        ):
+            return AdmissionDecision(AdmissionAction.BLOCKED)
+        return AdmissionDecision(AdmissionAction.PARK)
+
     def _kv_usage(self) -> float:
         """Fraction of KV-cache blocks currently in use ∈ [0, 1].
 
@@ -2889,7 +2913,8 @@ class Scheduler:
           pages (`admission_ready`, as Phase 2 checks it);
         - a waiting request Phase 2 would pass over for its in-flight tier
           lookup (`_head_waits_on_tier_lookup`), for at most
-          `OFFLOAD_LOOKUP_DEFER_S` from when it was first seen here.
+          `OFFLOAD_LOOKUP_DEFER_S` from when it was first seen here, or as long
+          as Phase 2 does where it never waits (`sends_lookup_at_admission`).
         Sends this rank's waiting lookups first (`prefetch_lookups`, as
         `_schedule` does), so a fresh request blocks on its lookup instead of
         costing a pass, and starts the connector's defer window when it first
@@ -2950,7 +2975,10 @@ class Scheduler:
                     first = blocked_since[seq.id] = now
                     conn.lookup_pending(seq)
                 live.add(seq.id)
-                if now - first <= envs.OFFLOAD_LOOKUP_DEFER_S:
+                if now - first <= envs.OFFLOAD_LOOKUP_DEFER_S or (
+                    self._connector_flag("sends_lookup_at_admission")
+                    and not conn.lookup_ready(seq)
+                ):
                     continue
             return True
         for sid in list(blocked_since):

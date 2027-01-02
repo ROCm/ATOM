@@ -145,6 +145,7 @@ def with_min_load(config):
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
     config.offload_min_load_tokens = KVConnectorFactory.resolve_min_load_tokens(config)
+    config.enable_dwdp = getattr(config, "enable_dwdp", False)
     return config
 
 

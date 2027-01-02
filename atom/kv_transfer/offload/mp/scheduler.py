@@ -49,6 +49,7 @@ from atom.kv_transfer.offload.mp.transfer import (
     _enforce_transfer_deadline,
     _transfer_deadline_s,
 )
+from atom.model_engine.capabilities import dp_lockstep
 from atom.model_engine.sequence import SequenceStatus
 from atom.utils import envs
 
@@ -69,6 +70,8 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
     # leave reason); decided once in `__init__`, off for stand-ins without it.
     _supports_defer_decode_save = True
     _hold_decode_saves = False
+    # ATOM's own scheduler can do without an answer, so the client never waits.
+    _queues_unanswered = True
 
     def __init__(
         self, config: Any, *, checkpoint_spec: Any = None, images: bool = True
@@ -102,15 +105,28 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
             read_ttl_s = float(
                 extra.get("lmcache.mp.read_ttl_seconds", _DEFAULT_READ_TTL_S)
             )
+            # DP ranks step together: one that waits for the server on this
+            # thread stops them all, for as long as the server is silent. Its
+            # request waits in the queue instead, up to the lookup's timeout,
+            # and runs without the tier if no answer came.
+            never_wait = (
+                self._queues_unanswered
+                and dp_lockstep(config)
+                and envs.OFFLOAD_ASYNC_LOOKUP_DEPTH > 0
+            )
             lookup_client = _MPLookupClient(
                 adapter,
                 config=config,
+                never_wait=never_wait,
                 timeout=timeout,
                 poll_interval=poll_interval,
                 lock=lock,
                 driver_window=driver_window,
                 read_ttl_s=read_ttl_s,
             )
+            if never_wait and lookup_client.supports_async():
+                self.sends_lookup_at_admission = True
+                self._min_lookup_defer_s = timeout
             self._mp_adapter = adapter
             self._scheduler_deadline_s = (
                 _transfer_deadline_s(config) + _SCHEDULER_DEADLINE_MARGIN_S
@@ -197,7 +213,8 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
 
         Off once what a read-only tier holds is back in HBM (a replayed warmup).
         An answer already held still loads, and a load planned before the
-        switch re-takes its pin with one synchronous lookup when dispatched.
+        switch re-takes its pin with one synchronous lookup when dispatched, or
+        is dropped where this thread never asks (`sends_lookup_at_admission`).
         A lookup no request has consumed, answered or not, is released, so
         that request prefills its prompt.
         Refused while this scheduler saves: without a lookup its saves would
