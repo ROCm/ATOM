@@ -1,4 +1,4 @@
-"""ROCm workarounds for Flash on SGLang 0.5.23.
+"""ROCm workarounds for Flash on SGLang 1.0.0.
 
 Ling's #2385 owns the Qwen4Exp MTP adapter (draft rewrite, QSA bridge,
 NextN wrapper). This patch stays in the plugin and only covers a shape

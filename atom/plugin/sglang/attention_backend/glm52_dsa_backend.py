@@ -193,6 +193,25 @@ def install_upstream_glm52_graph_metadata_adapter() -> None:
     DeepseekSparseAttnBackend._atom_glm52_graph_metadata_patched = True
 
 
+class _StepBackendProxy:
+    """Delegate per-step calls without exposing a self-referential ``attn_backends``.
+
+    SGLang 1.0.0's ``_window_metadata_builders`` walks ``backend.attn_backends``
+    recursively; storing ``[self]`` causes ``RecursionError``.
+    """
+
+    attn_backends = None
+
+    def __init__(self, backend):
+        object.__setattr__(self, "_backend", backend)
+
+    def __getattr__(self, name: str):
+        return getattr(self._backend, name)
+
+    def __setattr__(self, name: str, value):
+        setattr(self._backend, name, value)
+
+
 class ATOMGLM52DSABackendForSgl(AttentionBackend):
     """Publish fixed-address ATOM GLM-5.2 metadata for SGLang CUDA graphs."""
 
@@ -210,7 +229,7 @@ class ATOMGLM52DSABackendForSgl(AttentionBackend):
         self.atom_glm52_graph_metadata = None
         self._target_verify_graph_metadata = {}
         self._cuda_graph_seq_len_fill_value = 1
-        self.attn_backends = [self]
+        self.attn_backends = [_StepBackendProxy(self)]
 
     @staticmethod
     def _is_target_verify(forward_mode) -> bool:

@@ -6,9 +6,9 @@ adapts SGLang scheduling, QSA KV pools, PLE state and HC hidden storage.
 Run this recipe inside the ATOM SGLang release Docker image with its bundled
 ATOM, SGLang, and AITER. The
 [release image definition](../../docker/sglang_release.dockerfile) currently
-pins SGLang v0.5.23. The plugin's full-attention backend imports the 0.5.23
+pins SGLang v1.0.0. The plugin's full-attention backend imports the 1.0.0
 kernel layout (`sglang.kernels.ops.attention.kv_indices` and friends), so this
-integration requires SGLang 0.5.23; upstream recognizes `qwen4_exp`, and the recognition patch adds only
+integration requires SGLang 1.0.0; upstream recognizes `qwen4_exp`, and the recognition patch adds only
 the MTP draft-arch and HC-width adapters.
 The bundled AITER must include [ROCm/aiter#8083](https://github.com/ROCm/aiter/pull/8083)
 (`db870a851` or later), which provides the QSA support queries used by ATOM.
@@ -53,8 +53,10 @@ python -m sglang.launch_server \
 The target and draft share the same checkpoint, including its `mtp.*` weights.
 Flash MTP supports one QSA draft layer and top-k 1; separate draft checkpoints
 and other speculative algorithms are rejected. For eager comparison, replace
-the two CUDA graph flags with `--disable-cuda-graph` and add
-`--disable-overlap-schedule`. To serve without MTP, omit the speculative flags.
+the two CUDA graph flags with `--disable-decode-cuda-graph
+--disable-prefill-cuda-graph` (SGLang `v1.0.0` removed `--disable-cuda-graph`)
+and add `--disable-overlap-schedule`. To serve without MTP, omit the
+speculative flags.
 
 PLE committed pools retain fixed n-gram and convolution history widths. Verify
 scratch and QSA graph buffers reserve SGLang's maximum supported draft-token

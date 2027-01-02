@@ -82,6 +82,8 @@ def test_proxy_geometry_matches_per_layer_cache_views():
     )
     assert pool.needs_paged_swa_allocator is True
     assert pool.request_window is None
+    # SGLang 1.0.0 reset_request_rows reads this before the view.
+    assert pool.request_window_memory is None
     geometry = _proxy_pool_geometry(pool)
 
     assert geometry.classes == (DENSE_RATIO, CSA_RATIO, HCA_RATIO)

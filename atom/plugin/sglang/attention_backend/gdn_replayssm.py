@@ -145,8 +145,9 @@ def prepare_layer(
     """Allocate every layer once, then return this pool index's stable views."""
     global _LOGGED
     install_sglang_replayssm_commit()
-    # TARGET_VERIFY already called mamba2_layer_cache, which gets this index
-    # through mamba2_layer_index and performs the layer's HiCache wait.
+    # TARGET_VERIFY already waited in ``_mamba2_layer_cache`` before calling
+    # prepare_layer; do not wait again here (HybridReqToTokenPool has no
+    # ``token_to_kv_pool`` / ``layer_transfer_counter`` to look up).
     layer_index = pool.mamba_map[layer_num]
     temporal = pool.mamba_pool.mamba_cache.temporal
     cache_len = _cache_len(max_query_len)
@@ -493,8 +494,13 @@ def _materialize_track_states(
         return
     pool = linear.req_to_token_pool
     # Keep each live accessor's HiCache wait before reading the shared storage.
+    from atom.plugin.sglang.attention_backend.attention_gdn import (
+        _mamba2_layer_index,
+    )
+
+    token_to_kv_pool = getattr(linear, "token_to_kv_pool", None)
     for layer_num in pool.mamba_map:
-        pool.mamba2_layer_index(layer_num)
+        _mamba2_layer_index(pool, layer_num, token_to_kv_pool=token_to_kv_pool)
     temporal = pool.mamba_pool.mamba_cache.temporal
     layers, slots = temporal.shape[:2]
     if temporal.shape[:2] != ring[0].shape[:2]:

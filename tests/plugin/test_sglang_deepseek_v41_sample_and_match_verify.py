@@ -7,7 +7,7 @@ verify accepts by the target's own sample
 
 CPU tests: the branch predicate, delegation of every other call with its
 arguments, the switch, the recipe entry and the version / source guards.
-GPU tests (skipped without a GPU, SGLang 0.5.23's DSpark kernels and aiter's
+GPU tests (skipped without a GPU, SGLang 1.0.0's DSpark kernels and aiter's
 sampling op): over many copies of one request the sample-and-match rule's
 accept-length histogram and per-position emitted-token frequencies match
 SGLang's rejection sampler given the same one-hot draft (the two rules are
@@ -109,7 +109,7 @@ def test_delegates_other_calls_with_their_arguments(monkeypatch):
         "cutoff_layout": "cut",
         "fused_argmax": True,
         "block_verification": False,
-        "rejection_noise": "n",  # SGLang 0.5.23's accept takes it; passed through
+        "rejection_noise": "n",  # SGLang 1.0.0's accept takes it; passed through
     }
     assert wrapped(**kw) == "sglang"
     assert seen == kw

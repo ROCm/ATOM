@@ -9,6 +9,25 @@ from atom.plugin.sglang.runtime.context import is_draft_extend_mode
 logger = logging.getLogger("atom.plugin.sglang.attention_backend.deepseek_v4")
 
 
+class _StepBackendProxy:
+    """Delegate per-step calls without exposing a self-referential ``attn_backends``.
+
+    SGLang 1.0.0's ``_window_metadata_builders`` walks ``backend.attn_backends``
+    recursively; storing ``[self] * N`` causes ``RecursionError``.
+    """
+
+    attn_backends = None
+
+    def __init__(self, backend):
+        object.__setattr__(self, "_backend", backend)
+
+    def __getattr__(self, name: str):
+        return getattr(self._backend, name)
+
+    def __setattr__(self, name: str, value):
+        setattr(self._backend, name, value)
+
+
 class ATOMDeepseekV4BackendForSgl(AttentionBackend):
     """SGLang backend shim for ATOM-owned DeepSeek-V4 attention.
 
@@ -34,8 +53,8 @@ class ATOMDeepseekV4BackendForSgl(AttentionBackend):
         # SGLang EAGLE multi-step draft code expects decode backends to expose
         # one attention backend per draft step.  ATOM DSV4 owns the real
         # per-layer state in the model/bridge, so all draft steps can share this
-        # shim instance.
-        self.attn_backends = [self] * max(1, speculative_num_steps)
+        # shim instance through a non-recursive proxy.
+        self.attn_backends = [_StepBackendProxy(self)] * max(1, speculative_num_steps)
 
     @staticmethod
     def get_name() -> str:
@@ -404,7 +423,6 @@ class ATOMDeepseekV4BackendForSgl(AttentionBackend):
         ATOMDeepseekV4BackendForSgl._last_atom_v4_graph_metadata = (
             self.atom_v4_graph_metadata
         )
-        return None
 
     def get_cuda_graph_seq_len_fill_value(self):
         return int(self._cuda_graph_seq_len_fill_value)

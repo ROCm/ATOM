@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 import torch
 
-pytest.importorskip("sglang", reason="the bridge runs against SGLang 0.5.23")
+pytest.importorskip("sglang", reason="the bridge runs against SGLang 1.0.0")
 
 import sglang.srt.mem_cache.base_swa_memory_pool  # noqa: F401
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -551,7 +551,7 @@ class TestLaunchRefusals:
 
     def test_overlap_schedule_is_served(self, dspark_launch):
         # A DSpark round (draft, verify, accept, commit) is one worker call
-        # under SGLang's overlap loop (0.5.22 and 0.5.23): nothing to refuse.
+        # under SGLang's overlap loop (0.5.23 and 1.0.0): nothing to refuse.
         dspark_launch.bags["schedule"].disable_overlap_schedule = False
         refuse_unsupported_sglang_features()
 

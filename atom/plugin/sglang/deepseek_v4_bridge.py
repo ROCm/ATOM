@@ -467,8 +467,11 @@ class ATOMDeepSeekV4ProxyKVPool(BaseSWAKVPool):
         # paged SWA bookkeeping path, so the flag stays on.
         self.needs_paged_swa_allocator = True
         # Encoder-replay pools own a RequestWindow. ATOM stays on the paged
-        # SWA map, which 0.5.22 selects when this is None.
+        # SWA map, which SGLang selects when both are None. 1.0.0's
+        # reset_request_rows also reads request_window_memory before the
+        # view, so expose the memory handle too (None = unused).
         self.request_window = None
+        self.request_window_memory = None
         self.unified_kv_pool = None
         self.c4_kv_pool = None
         self.c128_kv_pool = None
@@ -825,6 +828,23 @@ class ATOMDeepSeekV4ProxyKVPool(BaseSWAKVPool):
         # DSV4 pools do not use the generic precomputed SWA location path, and
         # ATOM writes the proxy arena through its own bridge metadata.
         pass
+
+    def clear_unaccepted_c128_draft_states(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        accept_lens: torch.Tensor,
+        num_draft_tokens: int,
+    ) -> None:
+        """EAGLE verify calls this when ``isinstance(pool, DeepSeekV4TokenToKVPool)``.
+
+        Upstream clears rejected draft slots in SGLang's offline C128
+        ``CompressStatePool`` ring. ATOM keeps HCA compress state on the native
+        compressor (``score_state`` / ``kv_state`` per request slot) after
+        ``bind_deepseek_v4_proxy_cache_views``, so there is no SGLang ring for
+        the cleanup kernel to touch. No-op keeps the verify ABI.
+        """
+        del req_pool_indices, seq_lens, accept_lens, num_draft_tokens
 
     def get_unified_kv(self, layer_id: int) -> torch.Tensor:
         """Expose ATOM's carved unified plane for SGLang duck-typed readers.

@@ -123,6 +123,86 @@ def test_every_lookup_waits_for_the_layer_transfer(gdn):
     assert waits == [3, 3, 5]
 
 
+def _install_state_part(monkeypatch, attention_gdn, value="state"):
+    """Publish ``STATE_PART`` so ``_hicache_state_part`` can resolve once."""
+    import types
+
+    decl = types.ModuleType("sglang.srt.mem_cache.kv.decl")
+    decl.STATE_PART = value
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.kv.decl", decl)
+    for name in (
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.mem_cache",
+        "sglang.srt.mem_cache.kv",
+    ):
+        monkeypatch.setitem(
+            sys.modules, name, sys.modules.get(name) or types.ModuleType(name)
+        )
+    # Force re-resolve if a prior test already cached a different part token.
+    attention_gdn._STATE_PART = None
+    return value
+
+
+def test_lookup_waits_without_mamba2_layer_index(gdn, monkeypatch):
+    """1.0.0 dropped ``mamba2_layer_index``; wait via ``layer_router``."""
+    _install_state_part(monkeypatch, gdn.attention_gdn)
+    reads = []
+
+    class _PoolV100(_Pool):
+        def __getattribute__(self, name):
+            if name == "mamba2_layer_index":
+                raise AttributeError(name)
+            return object.__getattribute__(self, name)
+
+    pool = _PoolV100()
+    router = SimpleNamespace(read=lambda layer_id, part: reads.append((layer_id, part)))
+    kv = SimpleNamespace(layer_router=router)
+    for layer in (4, 4, 6):
+        gdn.attention_gdn._layer_states(pool, layer, token_to_kv_pool=kv)
+    assert reads == [(4, "state"), (4, "state"), (6, "state")]
+
+
+def test_mamba2_layer_cache_waits_even_when_pool_exposes_helper(gdn, monkeypatch):
+    """A fake that still has ``mamba2_layer_cache`` must not skip HiCache wait."""
+    _install_state_part(monkeypatch, gdn.attention_gdn)
+    reads = []
+    pool = _Pool()
+    state = pool.mamba_pool.mamba_cache
+
+    def cache(layer_id):
+        index = pool.mamba_map[layer_id]
+        return SimpleNamespace(
+            conv=[state.conv[0][index]], temporal=state.temporal[index]
+        )
+
+    pool.mamba2_layer_cache = cache
+    router = SimpleNamespace(read=lambda layer_id, part: reads.append((layer_id, part)))
+    kv = SimpleNamespace(layer_router=router)
+    for layer in (4, 6):
+        gdn.attention_gdn._mamba2_layer_cache(pool, layer, token_to_kv_pool=kv)
+    assert reads == [(4, "state"), (6, "state")]
+
+
+def test_lookup_waits_via_layer_router(gdn, monkeypatch):
+    """1.0.0 production wait is ``token_to_kv_pool.layer_router.read``."""
+    _install_state_part(monkeypatch, gdn.attention_gdn)
+    reads = []
+
+    class _PoolV100(_Pool):
+        def __getattribute__(self, name):
+            if name == "mamba2_layer_index":
+                raise AttributeError(name)
+            return object.__getattribute__(self, name)
+
+    pool = _PoolV100()
+    router = SimpleNamespace(read=lambda layer_id, part: reads.append((layer_id, part)))
+    kv = SimpleNamespace(layer_router=router)
+    for layer in (4, 6):
+        gdn.attention_gdn._layer_states(pool, layer, token_to_kv_pool=kv)
+    assert reads == [(4, "state"), (6, "state")]
+
+
 def _same_view(a, b):
     return (
         a.data_ptr() == b.data_ptr()
@@ -132,25 +212,33 @@ def _same_view(a, b):
     )
 
 
-def test_layer_states_match_sglangs_own_accessor(gdn):
+def test_layer_states_match_sglangs_own_accessor(gdn, monkeypatch):
+    """Hold the 1.0.0 lookup to HybridReqToTokenPool + MambaPool accessors."""
     memory_pool = pytest.importorskip("sglang.srt.mem_cache.memory_pool")
+    _install_state_part(monkeypatch, gdn.attention_gdn)
     state = _Pool().mamba_pool.mamba_cache
     mamba_pool = memory_pool.MambaPool.__new__(memory_pool.MambaPool)
     mamba_pool.mamba_cache = memory_pool.MambaPool.State(
         conv=state.conv, temporal=state.temporal
     )
     pool = memory_pool.HybridReqToTokenPool.__new__(memory_pool.HybridReqToTokenPool)
-    pool.mamba_pool = mamba_pool
-    pool.mamba_map = {layer: i for i, layer in enumerate(LAYERS)}
+    # 1.0.0 routes mamba_pool / mamba_map through StateStorage.
+    pool.state = SimpleNamespace(
+        pool=mamba_pool,
+        layer_map={layer: i for i, layer in enumerate(LAYERS)},
+    )
     pool.start_layer = 0
-    waits = []
-    pool.layer_transfer_counter = SimpleNamespace(wait_until=waits.append)
+    reads = []
+    router = SimpleNamespace(read=lambda layer_id, part: reads.append((layer_id, part)))
+    kv = SimpleNamespace(layer_router=router)
     for layer in LAYERS:
-        conv, temporal = gdn.attention_gdn._layer_states(pool, layer)
-        expected = pool.mamba2_layer_cache(layer)
+        conv, temporal = gdn.attention_gdn._layer_states(
+            pool, layer, token_to_kv_pool=kv
+        )
+        expected = pool.mamba_pool.mamba2_layer_cache(pool.mamba_map[layer])
         assert _same_view(conv, expected.conv[0])
         assert _same_view(temporal, expected.temporal)
-    assert waits == [layer for layer in LAYERS for _ in range(2)]
+    assert reads == [(layer, "state") for layer in LAYERS]
 
 
 @pytest.mark.parametrize("decode_view", [False, True], ids=["kv", "vk"])
