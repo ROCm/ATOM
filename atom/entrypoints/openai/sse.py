@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""SSE frame encoding and inspection for the streaming endpoints.
+"""JSON and SSE encoding for the endpoints, and SSE inspection.
 
 One frame is encoded per streamed chunk per request, so at high concurrency
 this is one of the fixed per-token costs that caps the API server before the
@@ -14,8 +14,8 @@ Encoding straight to ``bytes`` and letting the ASGI layer write them is another
 assembles ``list[str]`` batches -- not worth splitting them for 1.6% of the
 original cost.
 
-Unlike ``json.dumps``, msgspec rejects NaN and Infinity rather than emitting
-the non-standard literals. Any float that can reach a frame (logprobs, for
+Unlike ``json.dumps``, msgspec writes NaN and Infinity as ``null``, not as the
+non-standard literals. A float a client reads as a number (a logprob, for
 instance) has to be sanitised before it gets here.
 """
 
@@ -26,6 +26,11 @@ from typing import Any
 import msgspec
 
 _encoder = msgspec.json.Encoder()
+
+
+def encode_json(payload: Any) -> bytes:
+    """Encode one non-stream answer."""
+    return _encoder.encode(payload)
 
 
 def data_frame(payload: Any) -> str:

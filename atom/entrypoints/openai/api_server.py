@@ -211,7 +211,7 @@ from .serving_responses import (
     unsupported_responses_parameter,
 )
 from .serving_responses import stream_failure_frames as responses_stream_failure_frames
-from .sse import event_frame, iter_sse_data
+from .sse import encode_json, event_frame, iter_sse_data
 from .streaming_dispatch import (
     SYNTHETIC_TOKEN_TEXT,
     FrameWait,
@@ -1449,16 +1449,16 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
     answer (line 1 now, line 2 when the prefill ends)."""
     early = final_output.get("_early_prefill")
     if early is None:
-        return JSONResponse(content=body)
+        return Response(encode_json(body), media_type="application/json")
 
     async def lines():
         nonlocal body
         try:
-            line = json.dumps(body, separators=(",", ":")) + "\n"
+            line = encode_json(body) + b"\n"
             body = None  # it may echo the prompt's ids, and the prefill still runs
             yield line
             done = await asyncio.shield(early.task)
-            yield json.dumps({EARLY_HANDOFF_DONE_KEY: done}) + "\n"
+            yield encode_json({EARLY_HANDOFF_DONE_KEY: done}) + b"\n"
         except BaseException:
             # The router disconnected (D failed, or its client left), or the
             # drain failed: nobody will read this prefill.
