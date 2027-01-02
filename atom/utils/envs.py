@@ -1953,8 +1953,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate, the short-first prefill order, the
-    # shortest-first sort and the partial-reserve count;
-    # `BlockManager.can_allocate_memoized`).
+    # shortest-first sort, the ATOM_PREFILL_SHORTEST_FIRST_CREDIT order and the
+    # partial-reserve count; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
     "ATOM_PREFIX_WALK_MEMO": lambda: os.getenv("ATOM_PREFIX_WALK_MEMO", "1") == "1",
     # Hash the prompt block chain in the frontend and ship it to the engine.

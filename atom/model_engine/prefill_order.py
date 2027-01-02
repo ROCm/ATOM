@@ -561,7 +561,12 @@ class _Room:
             return False
         need = self._blocks.admission_need(seq)
         images = self._images if self._others else 0
-        return need >= 0 and self._blocks.admission_fits(images + self._pages + need)
+        return (
+            need >= 0
+            and self._blocks.admission_fits(images + self._pages + need)
+            # Admission would put it off: the next one gets its place.
+            and not (load and self._blocks.awaits_state_verdict(seq))
+        )
 
     def take(self, seq: Sequence, *, load: bool) -> None:
         self._others = True
