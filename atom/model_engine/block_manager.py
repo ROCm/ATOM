@@ -183,6 +183,8 @@ class AdmissionProbe:
     num_cached_blocks: int = -1
     block_hashes: list[int] = field(default_factory=list)
     num_new_blocks: int | None = None
+    # Earliest checkpoint whose read-back stays within a rebuilt draft state.
+    rebuild_floor: int = 0
 
 
 # Evicted or remapped hashes kept for `_CachedWalk` revalidation; a memo
@@ -307,6 +309,7 @@ class BlockManager:
         self.min_final_prefill_rows = getattr(config, "min_final_prefill_rows", 0)
         self.state_replay_tokens = getattr(config, "state_replay_tokens", 0)
         self.state_rebuild: StateRebuild | None = config.state_rebuild
+        self._pool_rebuild_held = envs.ATOM_POOL_REBUILD_HELD
         # How far past the prompt-end anchor a forward may run and still file
         # it (`StateRebuild.late_anchor_tokens`, `_late_anchor`): set only on a
         # P/D producer (`draft_window.state_rebuild`); 0: the prefill is cut
@@ -628,6 +631,7 @@ class BlockManager:
         # state (`JointBoundaryDecision.rebuilds_state`). Counted in
         # `joint_boundaries`, in neither of the two above.
         self.state_rebuilt_boundaries = 0
+        self.state_pool_rebuilt = 0
         # Admissions whose gated boundary neither tier could produce by the time
         # `allocate` ran. Non-zero is expected under pressure (the CPU index is
         # optimistic, and an HBM checkpoint can be unindexed inside the same
@@ -1668,6 +1672,8 @@ class BlockManager:
         # rollback set to.
         if block_hashes is not None:
             block_hashes.clear()
+        if probe is not None:
+            probe.rebuild_floor = 0
         if seq.has_per_req_cache and not self.state.has_free(
             self._num_walk_state_slots + self.state_slots_per_req
         ):
@@ -1718,6 +1724,7 @@ class BlockManager:
                 block_hashes,
                 state_gated=not self.receives_state_whole(seq),
             )
+        resumable, rebuild_floor = self._pool_rebuild(seq, compressed_hit, resumable)
         # A checkpoint far below the compressed hit loses to a bounded replay,
         # which keeps the whole hit and rebuilds the state at its end.
         num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
@@ -1762,13 +1769,19 @@ class BlockManager:
         # walking the hit again.
         if probe is not None:
             probe.num_new_blocks = num_new_blocks
+            probe.rebuild_floor = rebuild_floor
         # A direct admission commits its joint boundary here. The scheduler
         # probes first and calls record_allocation only after dependency and
         # budget checks; refused probes avoid the extra LMCache hash walk.
         if record:
             self.record_allocation(
                 seq,
-                AdmissionProbe(num_cached_blocks, block_hashes, num_new_blocks),
+                AdmissionProbe(
+                    num_cached_blocks,
+                    block_hashes,
+                    num_new_blocks,
+                    rebuild_floor=rebuild_floor,
+                ),
             )
         # After the refusal, not before it. The chain is O(prompt) xxhash plus
         # two temporaries per block, and a refused admission discards it — a
@@ -1783,6 +1796,37 @@ class BlockManager:
         # by default; Qwen GDN opts in with `ATOM_GDN_STATE_MIDSTEP=1`.
         self._extend_hash_chain(seq, block_hashes)
         return num_cached_blocks
+
+    def _pool_rebuild(
+        self, seq: Sequence, compressed_hit: int, gated: int
+    ) -> tuple[int, int]:
+        """Reuse shared-pool KV on a fresh, reconstructible draft state slot.
+
+        Leave enough prefill to overwrite the complete ring. An existing
+        checkpoint beyond this boundary still wins. The state offload path
+        keeps its own joint-boundary policy; target SWA pages and recurrent
+        states cannot be recovered by this draft-only reconstruction.
+        """
+        if not (
+            self._pool_rebuild_held
+            and self.state_rebuild is not None
+            and self.paged_state_checkpoints is not None
+            and self.state_offload is None
+            and self.swa is None
+            and not self.state_replay_tokens
+            and self.enable_prefix_caching
+            and self.kv.shares_content
+            and self.paged_state_checkpoints.applies(seq)
+            and not self.receives_state_whole(seq)
+        ):
+            return gated, 0
+        hbs = self.hash_block_size
+        rebuilt = min(
+            compressed_hit, max(0, (len(seq) - self.state_rebuild.tokens) // hbs)
+        )
+        if rebuilt <= gated:
+            return gated, 0
+        return rebuilt, rebuilt * hbs + self.state_rebuild.resume_read_tokens
 
     def _fit_joint(
         self, decision: JointBoundaryDecision, probe: AdmissionProbe
@@ -2204,6 +2248,10 @@ class BlockManager:
             ):
                 return False
             self._commit_joint_boundary(seq, decision)
+            if probe.rebuild_floor and decision.skip_reason is not None:
+                # No tier load: the remaining prefill writes the draft ring.
+                seq.offload_joint.state_floor = probe.rebuild_floor
+                self.state_pool_rebuilt += 1
         return True
 
     def _resume_hash_off_hbm(
@@ -2255,7 +2303,7 @@ class BlockManager:
         boundary whose forward writes the whole state; and a P/D receive takes
         it from its producer.
         """
-        if self.receives_state_whole(seq):
+        if self.receives_state_whole(seq) or seq.offload_joint.rebuilds_state:
             return -1
         if joint_hash != -1:
             return -1 if seq.offload_joint.rebuilds_state else joint_hash
@@ -4088,6 +4136,7 @@ class BlockManager:
             "state_hbm": self.state_hbm_boundaries,
             "state_tier": self.state_tier_boundaries,
             "state_rebuilt": self.state_rebuilt_boundaries,
+            "state_pool_rebuilt": self.state_pool_rebuilt,
             "state_gate_lost_boundary": self.state_gate_lost_boundary,
             "orphan_load_slots_reclaimed": self._orphan_load_slots_reclaimed,
             "state_slots_released_early": self.state_slots_released_early,
