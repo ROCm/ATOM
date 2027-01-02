@@ -1884,13 +1884,18 @@ def test_router_hanging_up_aborts_the_prefill(monkeypatch, api):
     async def go():
         (out,) = [o async for o in _generate(api, dict(ROUTER_ASKS))]
         response = api._nonstream_response({"x": 1}, out)
-        it = response.body_iterator
-        await it.__anext__()
-        pending = asyncio.ensure_future(it.__anext__())
-        await asyncio.sleep(0.01)
-        pending.cancel()  # Starlette cancels the body on http.disconnect
-        with pytest.raises(asyncio.CancelledError):
-            await pending
+        line1 = asyncio.Event()
+
+        async def send(message):
+            if message.get("body"):
+                line1.set()
+
+        async def receive():
+            await line1.wait()
+            await asyncio.sleep(0.01)  # the body waits for line 2
+            return {"type": "http.disconnect"}
+
+        await response({"type": "http"}, receive, send)
         await asyncio.sleep(0)
         assert 11 not in api.engine.io_processor.requests
 
