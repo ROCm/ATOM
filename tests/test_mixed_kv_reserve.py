@@ -756,9 +756,7 @@ def _startup_runners(monkeypatch, core, eager):
 
 
 @pytest.mark.parametrize("eager", [False, True])
-def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, caplog, eager):
-    # Set, the torch cap warns where no capture will apply it.
-    monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
+def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, eager):
     with atom_without_aiter() as load:
         core = load("atom.model_engine.engine_core")
         config, _, calls = _startup_runners(monkeypatch, core, eager)
@@ -770,14 +768,15 @@ def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, caplog, eage
             raise Initialized
 
         monkeypatch.setattr(core, "ask_what_runners_cannot_take", done)
-        with pytest.raises(Initialized), caplog.at_level("WARNING", logger="atom"):
+        with pytest.raises(Initialized):
             core.EngineCore(config, "unused", "unused")
-        assert any("no torch cap" in r.message for r in caplog.records) is eager
-        assert calls == [
-            "get_num_blocks",
-            "allocate_kv_cache",
-            "warmup_kv_cache" if eager else "capture_cudagraph",
-        ]
+        # The capture sets the torch cap itself.
+        last = (
+            ["warmup_kv_cache", "cap_torch_allocator"]
+            if eager
+            else ["capture_cudagraph"]
+        )
+        assert calls == ["get_num_blocks", "allocate_kv_cache", *last]
 
 
 def test_engine_startup_reports_a_weight_release_refusal(monkeypatch):
@@ -1951,3 +1950,17 @@ def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_mod
     monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
     runner._cap_torch_allocator(5 << 30)
     assert seen == [(6.0, 12 << 30, 5 << 30)]
+    # An eager server's, after its warm-up.
+    cap, early = runner_module.torch_reserved_cap, []
+    monkeypatch.setattr(cap, "give_back_early", early.append)
+    runner.primed_cache_bytes = 4 << 30
+    assert runner.cap_torch_allocator() is True
+    assert seen[1:] == [(6.0, 12 << 30, 4 << 30)]
+    # `ATOM_TORCH_CAP_GIB` in place of it.
+    monkeypatch.setattr(cap, "apply_absolute", lambda gib: gib / 288)
+    monkeypatch.setenv("ATOM_TORCH_CAP_GIB", "144")
+    assert runner._cap_torch_allocator(5 << 30) == 0.5
+    assert len(seen) == 2
+    # The eager server gives its unused cache back within a margin of the cap.
+    runner.cap_torch_allocator()
+    assert early == [None, 0.5]

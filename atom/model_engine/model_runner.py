@@ -4880,6 +4880,7 @@ class ModelRunner:
             ctx = get_forward_context().context
             ctx.target_pcp_split = bool(ctx.pcp_split) and pcp_is_enabled()
 
+    @torch_reserved_cap.gives_unused_cache_back
     @_profile_runner_stage
     @torch.inference_mode()
     @with_eplb_forward_monitor
@@ -5961,12 +5962,22 @@ class ModelRunner:
         """`ATOM_TORCH_CAP_HEADROOM_GIB` once the graphs are captured: the cap
         must leave torch room for the activation peak `get_num_blocks`
         profiled (none profiled: 0, no cap), less the primed eager cache torch
-        already holds for it."""
+        already holds for it. `ATOM_TORCH_CAP_GIB` sets the cap outright."""
+        if envs.ATOM_TORCH_CAP_GIB > 0:
+            return torch_reserved_cap.apply_absolute(envs.ATOM_TORCH_CAP_GIB)
         return torch_reserved_cap.apply(
             envs.ATOM_TORCH_CAP_HEADROOM_GIB,
             room=self.profiled_activation_bytes,
             cached=primed_cache,
         )
+
+    def cap_torch_allocator(self) -> bool:
+        """The cap of an eager server, which captures no graph to set it behind.
+        Returns True for `call_func`."""
+        torch_reserved_cap.give_back_early(
+            self._cap_torch_allocator(self.primed_cache_bytes)
+        )
+        return True
 
     def warmup_kv_cache(self) -> bool:
         """Prime allocator cache after KV binding; False is a completed no-op.
@@ -6364,6 +6375,7 @@ class RapidServeModelRunner(ModelRunner):
             return True
         return super().allocate_kv_cache(num_kvcache_blocks, barrier=barrier)
 
+    @torch_reserved_cap.gives_unused_cache_back
     @_profile_runner_stage
     @torch.inference_mode()
     def forward(self, batch: ScheduledBatch) -> ScheduledBatchOutput:
@@ -6699,6 +6711,7 @@ class RapidServeModelRunner(ModelRunner):
         )
         return True
 
+    @torch_reserved_cap.gives_unused_cache_back
     @torch.inference_mode()
     def prefill_forward(self, batch: ScheduledBatch) -> list[int]:
         """Run a prefill forward pass on a dynamically selected CU-masked stream.
