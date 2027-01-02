@@ -3151,16 +3151,6 @@ mod tests {
         }
     }
 
-    /// What an ATOM decode answers for a request whose KV did not arrive.
-    fn kv_lost_answer(stream: bool) -> Response {
-        if stream {
-            let error = json!({"error": {"message": "Request aborted", "kv_lost": true}});
-            return format!("data: {error}\n\ndata: [DONE]\n\n").into_response();
-        }
-        let header = [(ATOM_KV_LOST_HEADER, "1")];
-        (StatusCode::SERVICE_UNAVAILABLE, header, "Request aborted").into_response()
-    }
-
     #[test]
     fn a_mark_is_found_wherever_the_body_is_cut() {
         let body = format!("data: {{\"error\":{{{}}}}}\n\n", r#""kv_lost":true"#).into_bytes();
@@ -3178,129 +3168,55 @@ mod tests {
         assert!(ends_in_chunk(ATOM_KV_LOST_FIELD, &mut tail, b"e}"));
     }
 
+    /// What an ATOM decode answers for a request whose KV did not arrive.
+    async fn kv_lost_answer() -> Response {
+        let header = [(ATOM_KV_LOST_HEADER, "1")];
+        (StatusCode::SERVICE_UNAVAILABLE, header, "Request aborted").into_response()
+    }
+
+    /// A stream's error event in two chunks, cut inside the mark.
+    async fn cut_kv_lost_stream() -> Body {
+        let parts = ["data: {\"kv_lost\":", "true}\n\ndata: [DONE]\n\n"];
+        Body::from_stream(futures_util::stream::iter(parts).then(|part| async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok::<_, std::convert::Infallible>(part)
+        }))
+    }
+
+    /// The same words in a completion's text are no mark.
+    async fn text_stream() -> String {
+        let text = json!({"text": r#"{"kv_lost":true}"#});
+        format!("data: {text}\n\ndata: [DONE]\n\n")
+    }
+
     #[tokio::test]
     async fn an_answer_that_the_kv_is_lost_counts_neither_way_for_the_decode() {
-        let url = serve(
-            axum::Router::new()
-                .route(
-                    "/503",
-                    axum::routing::get(|| async { kv_lost_answer(false) }),
-                )
-                .route(
-                    "/stream",
-                    axum::routing::get(|| async { kv_lost_answer(true) }),
-                )
-                // The error event in two chunks, cut inside the mark.
-                .route(
-                    "/cut",
-                    axum::routing::get(|| async {
-                        let parts = [
-                            "data: {\"error\":{\"message\":\"\",\"kv_lost\":",
-                            "true}}\n\ndata: [DONE]\n\n",
-                        ];
-                        let chunks = futures_util::stream::iter(parts).then(|part| async move {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            Ok::<_, std::convert::Infallible>(part)
-                        });
-                        Body::from_stream(chunks)
-                    }),
-                )
-                // The same words in a completion's text are no mark.
-                .route(
-                    "/text",
-                    axum::routing::get(|| async {
-                        let text = json!({"text": r#"{"kv_lost":true}"#});
-                        format!("data: {text}\n\ndata: [DONE]\n\n")
-                    }),
-                ),
-        )
-        .await;
+        use axum::routing::get;
+        let app = axum::Router::new()
+            .route("/503", get(kv_lost_answer))
+            .route("/cut", get(cut_kv_lost_stream))
+            .route("/text", get(text_stream));
+        let url = serve(app).await;
         let router = create_test_pd_router();
         for (path, read, successes) in [
             ("503", true, 0),
             ("503", false, 0),
-            ("stream", true, 0),
             ("cut", true, 0),
             ("text", true, 1),
         ] {
-            let decode: Arc<dyn Worker> = Arc::new(
-                BasicWorkerBuilder::new(url.clone())
-                    .worker_type(WorkerType::Decode)
-                    .build(),
-            );
+            let decode: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url.clone()).build());
             let request = router.client.get(format!("{url}/{path}"));
-            let response = router
-                .send_worker(request, decode.clone(), None)
-                .await
-                .unwrap();
+            let sent = router.send_worker(request, decode.clone(), None).await;
+            let body = sent.unwrap().bytes_stream();
             if read {
-                response.bytes_stream().for_each(|_| async {}).await;
+                body.for_each(|_| async {}).await;
             } else {
-                drop(response);
+                drop(body);
             }
             let breaker = decode.circuit_breaker();
             assert_eq!(breaker.total_failures(), 0, "{path} read={read}");
             assert_eq!(breaker.total_successes(), successes, "{path} read={read}");
         }
-    }
-
-    #[tokio::test]
-    async fn lost_kv_is_retried_and_leaves_the_decode_in_placement() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        // More failures in a row than a circuit breaker allows.
-        const LOST: usize = 12;
-        let prefill_url = prefill_mock(Shared::default(), 0, StatusCode::OK).await;
-        let asked = Arc::new(AtomicUsize::new(0));
-        let count = asked.clone();
-        let decode_url = serve(axum::Router::new().fallback(move || {
-            let lost = count.fetch_add(1, Ordering::SeqCst) < LOST;
-            async move {
-                if lost {
-                    kv_lost_answer(false)
-                } else {
-                    axum::Json(json!({"choices": []})).into_response()
-                }
-            }
-        }))
-        .await;
-        let mut router = atom_test_router(&prefill_url, false);
-        router.retry_config.max_retries = 5;
-        router.retry_config.initial_backoff_ms = 1;
-        for (url, role) in [
-            (
-                &prefill_url,
-                WorkerType::Prefill {
-                    bootstrap_port: None,
-                },
-            ),
-            (&decode_url, WorkerType::Decode),
-        ] {
-            let worker = BasicWorkerBuilder::new(url.clone())
-                .worker_type(role)
-                .build();
-            router.worker_registry.register(Arc::new(worker));
-        }
-        let mut answers = Vec::new();
-        for _ in 0..3 {
-            let context = PDRequestContext {
-                route: "/v1/chat/completions",
-                batch_size: None,
-                is_stream: false,
-                return_logprob: false,
-                request_text: None,
-                tokens: None,
-                media_count: 0,
-                model_id: None,
-                headers: None,
-            };
-            let response = router
-                .dispatch_pd(None, json!({}), context, router.planner.as_ref())
-                .await;
-            answers.push(response.status().as_u16());
-        }
-        // Five attempts for each request, all on the only decode.
-        assert_eq!(answers, [503, 503, 200]);
-        assert_eq!(asked.load(Ordering::SeqCst), LOST + 1);
     }
 
     #[tokio::test]

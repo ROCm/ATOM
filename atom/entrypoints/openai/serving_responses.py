@@ -1257,5 +1257,6 @@ def stream_failure_frames(
 ):
     if not opened:
         yield from emitter.opening_frames()
-    error = {"code": "server_error", "message": str(exc), **getattr(exc, "marks", {})}
-    yield from emitter.finish_frames(error=error)
+    yield from emitter.finish_frames(
+        error={"code": "server_error", "message": str(exc)}
+    )

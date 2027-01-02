@@ -375,7 +375,7 @@ def stream_failure_frames(exc, blocks, output_tokens: int, *, opening: str | Non
         yield opening
     # Every block this stream opened has to be closed before the terminator.
     yield from blocks.close()
-    yield stream_error(str(exc), **getattr(exc, "marks", {}))
+    yield stream_error(str(exc))
     yield stream_message_delta("end_turn", output_tokens)
     yield stream_message_stop()
 
@@ -792,7 +792,7 @@ def stream_message_delta(stop_reason: str = "end_turn", output_tokens: int = 0) 
     )
 
 
-def stream_error(message: str, error_type: str = "api_error", **marks) -> str:
+def stream_error(message: str, error_type: str = "api_error") -> str:
     """Anthropic's `error` event, for a stream that cannot finish.
 
     Without one, an exception raised inside the SSE generator ended the
@@ -801,8 +801,9 @@ def stream_error(message: str, error_type: str = "api_error", **marks) -> str:
     SDK client blocks on the unterminated block until its own read timeout
     rather than surfacing the failure.
     """
-    error = {"type": error_type, "message": message, **marks}
-    return format_sse("error", {"type": "error", "error": error})
+    return format_sse(
+        "error", {"type": "error", "error": {"type": error_type, "message": message}}
+    )
 
 
 def stream_message_stop() -> str:

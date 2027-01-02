@@ -3,15 +3,15 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """A request the server ended itself (a weight cache daemon's `stop` or
-`load`), as each API's route answers it: 503 and why, and a stream an error
-event in that API's form."""
+`load`, KV that did not reach a P/D decode), as each API's route answers it:
+503 and why, and a stream an error event in that API's form."""
 
 import pytest
 
 from atom.entrypoints.openai import api_server
 from atom.entrypoints.openai.protocol import raise_for_server_abort
 from atom.entrypoints.openai.streaming_dispatch import StreamOutputCollector
-from atom.model_engine.request import SERVER_ABORT_REASON
+from atom.model_engine.request import KV_LOST, NO_KV_RECEIVER, SERVER_ABORT_REASON
 from tests.entrypoints.test_pd_messages_responses import _post, server  # noqa: F401
 
 WHY = "the server is loading other model weights, send the request again"
@@ -23,21 +23,28 @@ ROUTES = {
     "/v1/messages": ({"messages": MESSAGES, "max_tokens": 16}, "event: error"),
     "/v1/responses": ({"input": "hi"}, "event: response.failed"),
 }
+# The APIs atomesh serves on a P/D pair: it reads there that the KV was lost.
+PD_ROUTES = ("/v1/chat/completions", "/v1/completions")
+
+
+@pytest.fixture(params=[WHY, KV_LOST + WHY, NO_KV_RECEIVER])
+def why(request):
+    return request.param
 
 
 @pytest.fixture
-def cleaned(server, monkeypatch):  # noqa: F811
-    """The engine ends every request as a stop does. Returns what the streams
+def cleaned(server, monkeypatch, why):  # noqa: F811
+    """The engine ends every request for `why`. Returns what the streams
     then abort in it: [(seq id, aborted)]."""
 
     async def generate(prompt, _sampling, _request_id, **kwargs):
-        raise_for_server_abort(SERVER_ABORT_REASON + WHY)
+        raise_for_server_abort(SERVER_ABORT_REASON + why)
         yield {}
 
     async def setup(prompt, _sampling, _request_id, **kwargs):
         collector = StreamOutputCollector("r")
         ended = {"token_ids": [], "text": "", "finished": True}
-        collector.put_nowait({**ended, "finish_reason": SERVER_ABORT_REASON + WHY})
+        collector.put_nowait({**ended, "finish_reason": SERVER_ABORT_REASON + why})
         return 1, collector, len(prompt)
 
     cleaned = []
@@ -52,18 +59,22 @@ def cleaned(server, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.parametrize("path", ROUTES)
-def test_a_request_the_server_ended_is_answered_503_and_why(cleaned, path):
+def test_a_request_the_server_ended_is_answered_503_and_why(cleaned, path, why):
     reply = _post(path, {"model": "m", **ROUTES[path][0]})
-    assert reply.status_code == 503 and WHY in reply.text
-    assert "x-atom-pd-kv-lost" not in reply.headers  # its own doing
+    assert reply.status_code == 503
+    assert f"Request aborted: {why.removeprefix(KV_LOST)}" in reply.text
+    if path in PD_ROUTES:
+        assert ("x-atom-pd-kv-lost" in reply.headers) == why.startswith(KV_LOST)
 
 
 @pytest.mark.parametrize("path", ROUTES)
-def test_a_stream_the_server_ended_gets_an_error_in_its_apis_form(cleaned, path):
+def test_a_stream_the_server_ended_gets_an_error_in_its_apis_form(cleaned, path, why):
     body, error = ROUTES[path]
     reply = _post(path, {"model": "m", "stream": True, **body})
     assert reply.status_code == 200
-    assert error in reply.text and WHY in reply.text
-    assert "kv_lost" not in reply.text
+    assert error in reply.text
+    assert f"Request aborted: {why.removeprefix(KV_LOST)}" in reply.text
+    if path in PD_ROUTES:
+        assert ('"kv_lost":true' in reply.text) == why.startswith(KV_LOST)
     # The engine ended it: the stream has nothing to abort there.
     assert cleaned == [(1, False)]

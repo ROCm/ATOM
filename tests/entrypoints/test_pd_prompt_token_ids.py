@@ -1010,8 +1010,6 @@ def _image_decode_on_way_in(way_in, scheduler, seq_factory):
 def test_media_dropped_leg_is_never_prefilled_locally(
     scheduler, seq_factory, way_in, why
 ):
-    """It ends with an error that says whether its KV was lost or the server
-    receives none, which a router counts against the server."""
     seq = _image_decode_on_way_in(way_in, scheduler, seq_factory)
     assert seq.media_on_prefill_instance
 

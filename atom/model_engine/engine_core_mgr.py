@@ -80,9 +80,9 @@ from atom.model_engine.engine_utility import (
 )
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
 from atom.model_engine.request import (
-    KV_LOST,
-    NO_KV_RECEIVER,
+    AbortKind,
     RequestOutput,
+    read_abort,
     server_abort,
 )
 from atom.model_engine.sequence import Sequence
@@ -2011,7 +2011,7 @@ class CoreManager:
         # A weight stop counts the ones it ends; those a closed stop ends later,
         # as they come, are not logged. One without its KV is.
         why = server_abort(reason)
-        if why is None or why.startswith((KV_LOST, NO_KV_RECEIVER)):
+        if why is None or read_abort(why)[0] is not AbortKind.OTHER:
             logger.info(
                 "%s: seq %s returned without running: %s", self.label, seq.id, reason
             )

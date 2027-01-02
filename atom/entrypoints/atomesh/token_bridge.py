@@ -57,7 +57,7 @@ from atom.entrypoints.openai.tool_parser.registry import (
     required_call_channel,
     resolve_tool_call_parser,
 )
-from atom.model_engine.request import server_abort
+from atom.model_engine.request import read_abort, server_abort
 from atom.model_loader.weight_cache import session as weight_session
 from atom.structured_output.validation import tool_call_grammar_format
 from atom.utils import envs
@@ -271,7 +271,8 @@ class TokenBridge:
                 # Told once for the key (its siblings end the same way), and
                 # a sibling the engine had not taken in yet is stopped.
                 if self._stop(key, ended=request_output.request_id):
-                    self.sink.fail([key], why)
+                    _, message = read_abort(why)
+                    self.sink.fail([key], message)
                 return
             pending = getattr(local, "pending", None)
             if pending is None:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import enum
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +25,22 @@ def server_abort(finish_reason) -> str | None:
     if isinstance(finish_reason, str) and finish_reason.startswith(SERVER_ABORT_REASON):
         return finish_reason[len(SERVER_ABORT_REASON) :]
     return None
+
+
+class AbortKind(enum.Enum):
+    KV_LOST = enum.auto()
+    NO_KV_RECEIVER = enum.auto()
+    OTHER = enum.auto()
+
+
+def read_abort(why: str) -> tuple[AbortKind, str]:
+    """The kind of what `server_abort` returned, and the message for the client:
+    the same text without its mark."""
+    if why.startswith(KV_LOST):
+        return AbortKind.KV_LOST, why.removeprefix(KV_LOST)
+    if why == NO_KV_RECEIVER:
+        return AbortKind.NO_KV_RECEIVER, why
+    return AbortKind.OTHER, why
 
 
 @dataclass

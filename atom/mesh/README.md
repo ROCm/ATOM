@@ -608,7 +608,7 @@ docstring shows how to run them for another checkpoint.
   decode, whose answer says so: the header `x-atom-pd-kv-lost`, or
   `"kv_lost": true` in the error of a stream that has begun. The first is retried
   like any 503; the client of such a stream gets the error and sends the request
-  again
+  again.
 - **Rate limiting**: Token bucket via `--max-concurrent-requests`, optional queue (`--queue-size`, `--queue-timeout-secs`)
 - **Health checks**: Configurable interval, timeout, and failure thresholds (`--health-check-interval-secs`)
 
