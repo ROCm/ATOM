@@ -11,24 +11,26 @@ output argument silently never wrote that output. A module is reported when it i
 older than its sources (the files its build lists, and the headers they include from
 those files' directories and the folders under them; a header elsewhere, such as
 csrc/include, or one found only through the build's include folders, such as
-<op>/include/, is not compared):
-than the last commit that touched them in the AITER git checkout, or, for a source
-with uncommitted changes, than that file's mtime alone. A commit dates a source, not
-its arrival: a module built before a pull brought in a commit made earlier than the
-build is not reported (file mtimes would catch it, but would flag every module of a
-JIT dir older than a fresh clone). A clean source whose mtime is older than its commit
-(built, then committed; a shallow update that left it alone) is dated by that mtime.
+<op>/include/, is not compared), that is, than the last commit that touched them in
+the AITER git checkout, or, for a source with uncommitted changes, than that file's
+mtime alone. A change to a module's build flags alone (its optCompilerConfig.json
+entry, or the flags aiter/jit/core.py gives every module) is not compared. A commit
+dates a source, not its arrival: a module built before a pull brought in a commit
+made earlier than the build is not reported (file mtimes would catch it, but would
+flag every module of a JIT dir older than a fresh clone). A clean source whose mtime
+is older than its commit (built, then committed; a shallow update that left it alone)
+is dated by that mtime.
 In a shallow clone, the oldest commit also holds files it did not change: such a file
 is dated by its mtime where that is older than the module, and otherwise has no date.
 Read-only: only the build entries' `srcs` are evaluated, nothing is rebuilt, moved or
 changed. An AITER without a git checkout of its own (installed from a wheel, or inside
 another repository) is not checked. With AITER_JIT_DIR unset and a checkout the server
-cannot write, AITER builds into ~/.aiter/jit but loads the checkout's modules, and
-this reads ~/.aiter/jit: set AITER_JIT_DIR there. A
-module with a source git cannot date (git-ignored, in a submodule such as
-composable_kernel, or outside the checkout), or whose build runs a generator
-(``blob_gen_cmd``), whose output is not dated, is reported when a dated source shows
-it stale, and is otherwise not checked.
+cannot write, AITER builds into ~/.aiter/jit and loads its ctypes modules from there,
+but still imports its other modules from the checkout; this reads only ~/.aiter/jit:
+set AITER_JIT_DIR there. A module with a source git cannot date (git-ignored, in a
+submodule such as composable_kernel, or outside the checkout), or whose build runs a
+generator (``blob_gen_cmd``), whose output is not dated, is reported when a dated
+source shows it stale, and is otherwise not checked.
 Listing the modules' sources and the three git calls for all of them share a time
 budget; what it leaves unchecked is counted in the summary log line.
 """
@@ -242,8 +244,9 @@ def check_aiter_jit(config, rank):
     logger.info(
         "AITER JIT check of %s: %d of %d modules checked (%d not: unknown, undated or "
         "generated sources, no git checkout or the %.0f s budget), %d older than their "
-        "sources (headers outside the listed files' folders, or only on the build's "
-        "include path, not compared), %.1f s",
+        "sources (not compared: build flags, headers outside the listed files' "
+        "folders or only on the build's include path, and a change committed before "
+        "the build but pulled in after it), %.1f s",
         jit_dir,
         checked,
         total,
