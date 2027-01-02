@@ -12,7 +12,7 @@ from aiter_stub import atom_under_stubs
 
 @pytest.mark.parametrize(
     "stages, lead, waits",
-    [(4, 1, 1), (4, 3, 3), (4, 0, None), (4, 4, None), (1, 1, None)],
+    [(4, 1, 1), (4, 3, 3), (4, 0, None), (4, None, None), (4, 4, None), (1, 1, None)],
 )
 def test_a_forward_waits_until_the_one_its_lead_before_has_begun(
     monkeypatch, stages, lead, waits
@@ -29,7 +29,9 @@ def test_a_forward_waits_until_the_one_its_lead_before_has_begun(
         )
 
     now = "init"
-    monkeypatch.setenv("ATOM_PP_LAUNCH_LEAD", str(lead))
+    monkeypatch.delenv("ATOM_PP_LAUNCH_LEAD", raising=False)
+    if lead is not None:
+        monkeypatch.setenv("ATOM_PP_LAUNCH_LEAD", str(lead))
     with atom_under_stubs() as load:
         runner_module = load("atom.model_engine.model_runner")
         monkeypatch.setattr("torch.cuda.Event", event)
