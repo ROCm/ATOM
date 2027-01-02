@@ -517,7 +517,10 @@ class EngineArgs:
             "--torch-profiler-dir",
             type=str,
             default=None,
-            help="Directory to save torch profiler traces",
+            help="Trace directory (default: ATOM_TORCH_PROFILER_DIR). On supported "
+            "EP runners this also enables expert load recording. Use one profile "
+            "window per directory. For online quantization metadata alone, set "
+            "ATOM_ONLINE_QUANT_INFO_DIR.",
         )
         parser.add_argument(
             "--enable-dp-attention",

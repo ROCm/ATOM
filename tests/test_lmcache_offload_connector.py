@@ -5956,9 +5956,9 @@ def test_engine_id_splits_servers_on_one_host_and_their_replicas():
 
 
 def test_replica_world_size_counts_pp_and_tp_but_not_dp():
-    # Worker ids index the replica-local PP x TP grid. Folding DP in would push
-    # every replica but the first past lookup_server_worker_ids=[0], leaving
-    # them with no lookup server at all.
+    # Worker ids index the replica-local PP x TP grid. Every worker answers a
+    # lookup by default. An explicit subset such as [0] names ids of this grid:
+    # with DP folded in, every replica but the first would have no lookup server.
     assert offcfg.lmcache_replica_world_size(_dp_config(5, pp_size=4, tp_size=8)) == 32
     assert offcfg.lmcache_replica_world_size(_dp_config(5)) == 1
     assert offcfg.lmcache_replica_world_size(SimpleNamespace()) == 1
