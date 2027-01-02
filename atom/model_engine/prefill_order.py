@@ -457,9 +457,9 @@ class ShortestFirstAdmission(ArrivalOrder):
         startup). The count stops where
         admission's probe stops (an allocation refusal, the remote-KV slots,
         an in-flight prefix wait) and at a head past the step limit, beside
-        prompts in progress that each count for a whole step. 0 when off, when no slot is free, or when
-        the partials would be left less than one aligned chunk unit. Probes
-        without recording."""
+        prompts in progress that each count up to their longest next chunk. 0
+        when off, when no slot is free, or when the partials would be left less
+        than one aligned chunk unit. Probes without recording."""
         cap = self.reserve_tokens
         slots = sched.max_num_seqs - len(sched.running)
         if cap <= 0 or slots <= 0 or not sched.waiting:
@@ -490,7 +490,7 @@ class ShortestFirstAdmission(ArrivalOrder):
                 if seq.offload_joint.kv_prefix_tokens > resume:
                     # Phase 2 loads it from the tier first, or the step limit ends
                     # Phase 2 there, for the chunk it would compute without the load.
-                    end = resume + sched._new_prefill_tokens(seq, resume)
+                    end = _next_chunk_end(sched, seq, resume, budget)
                     if sched.step_limit.admits(sched, {}, [], *contexts, end):
                         continue
                     break
@@ -516,6 +516,12 @@ class ShortestFirstAdmission(ArrivalOrder):
         if budget - reserve < sched._chunk_alignment():
             return 0
         return reserve
+
+
+def _next_chunk_end(sched: Scheduler, seq: Sequence, start: int, budget: int) -> int:
+    """The furthest that a chunk of `seq` from `start` can end, in a step of `budget`."""
+    asks = sched._new_prefill_tokens(seq, start, max(start, seq.replay_until))
+    return start + min(asks, budget)
 
 
 class ContextCap:
@@ -563,7 +569,7 @@ class ContextCap:
             return True
         budget = sched.max_num_batched_tokens
         resumed = [
-            min(seq.num_tokens, seq.num_cached_tokens + budget)
+            _next_chunk_end(sched, seq, seq.num_cached_tokens, budget)
             for seq in sched.running
             if seq.is_partial_prefill
             and seq.id not in scheduled_seqs

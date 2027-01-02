@@ -27,7 +27,7 @@ from atom.model_engine.prefill_order import (
     choose_prefill_order,
 )
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
-from atom.model_engine.sequence import SequenceStatus
+from atom.model_engine.sequence import Replay, SequenceStatus
 
 # The real `Config` always has `parallel_config`; the test stand-in carries it.
 _ONE_RANK = types.SimpleNamespace(data_parallel_size=1)
@@ -672,7 +672,7 @@ def test_context_cap_counts_the_prompts_in_progress(
 
 @pytest.mark.parametrize(
     "length, cap, short_first",
-    [(1000, 376, False), (250, 372, True)],  # 256 or 252, and 120
+    [(1000, 376, False), (1000, 376, True), (250, 372, True)],  # 256 or 252, and 120
 )
 def test_context_cap_counts_a_prompt_in_progress_once(
     monkeypatch, seq_factory, length, cap, short_first
@@ -688,6 +688,17 @@ def test_context_cap_counts_a_prompt_in_progress_once(
     head = seq_factory(list(range(50_000, 50_120)))
     sched.add(head)
     assert set(_capped_step(sched)) == {long, head}
+
+
+def test_context_cap_counts_a_replays_rows_too(monkeypatch, seq_factory):
+    """They come on top of the long-prefill cap: a chunk from 64 ends at 256."""
+    monkeypatch.setenv(CAP, "300")
+    sched = _sched(256, long_prefill_token_threshold=128)
+    (long,) = _prompts(sched, seq_factory, 1000)
+    assert _capped_step(sched) == [long]
+    long.num_cached_tokens, long.replay = 64, Replay(128, False, (), 64)
+    fits = [sched.step_limit.admits(sched, {}, [], tokens) for tokens in (44, 48)]
+    assert fits == [True, False]
 
 
 def test_context_cap_ignores_a_prompt_that_cannot_run_yet(monkeypatch, seq_factory):
@@ -739,7 +750,17 @@ def test_no_tokens_are_kept_for_a_head_the_context_cap_leaves_out(
     hit.offload_joint.kv_prefix_tokens = 100
     sched.waiting.rotate(1)
     assert _reserve(sched, 256) == 0
-    sched.long_prefill_token_threshold = 40  # the hit's chunk ends at 80: it fits
+    # Chunks of 40: the hit's ends at 80 and the long prompt's at 296, so all fit.
+    sched.long_prefill_token_threshold = 40
+    assert _reserve(sched, 256) == 40
+    # Without that, a long hit's first chunk is a step at most: 512 + 296 + 60.
+    monkeypatch.setenv(CAP, "868")
+    sched = _sched(256, reserve=128)
+    (long,) = _prompts(sched, seq_factory, 2000)
+    assert _capped_step(sched) == [long]
+    hit, _ = _prompts(sched, seq_factory, 1000, 60)
+    sched.block_manager.can_allocate_memoized = lambda seq: 10
+    hit.offload_joint.kv_prefix_tokens = 900
     assert _reserve(sched, 256) == 20
 
 
