@@ -162,6 +162,7 @@ def test_graph_padding_has_no_kv(bridges, sglang_bound, kind, live_bs, monkeypat
     from atom import utils
     from atom.model_ops import v4_kernels
     from atom.plugin.sglang.attention_backend import deepseek_v4_backend as sgl
+    from atom.plugin.sglang.models import deepseek_v4_nextn_wrapper as nextn
 
     monkeypatch.setitem(utils.CpuGpuBuffer.__init__.__kwdefaults__, "pin_memory", False)
     for name in ("write_v4_paged_decode_indices", "write_v4_paged_prefill_indices"):
@@ -196,6 +197,9 @@ def test_graph_padding_has_no_kv(bridges, sglang_bound, kind, live_bs, monkeypat
     assert kind == "decode" or not md.kv_indices_extend[md.kv_indptr_extend[-1] :].any()
     for p in md.compress_plans.values():
         assert set(p.write_plan_gpu[: p.num_write, 1].tolist()) == set(range(live_bs))
+    if kind == "decode":  # what the draft leaves for it is not NaN
+        drafted = nextn._run_mtp(lambda: torch.full((8, 1, 1), torch.nan), md)
+        assert torch.equal(drafted.flatten() == 0, ~live)
 
 
 @pytest.fixture(params=[None, 0, 4], ids=["no-draft", "dense-draft", "csa-draft"])
