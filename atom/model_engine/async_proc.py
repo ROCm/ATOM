@@ -214,7 +214,7 @@ class AsyncIOProc:
         self._block_table_decoder = BlockTableDeltaDecoder()
 
         # Before the runner's first queue: its completion signals then interrupt.
-        maybe_set_hip_blocking_sync()
+        maybe_set_hip_blocking_sync(local_device_index(config, rank))
         setup_model_runner_process(
             master_addr=config.master_addr,
             master_port=str(config.port),

@@ -117,6 +117,7 @@ from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
+from atom.utils.host_wait import wait_event
 from atom.utils.network import get_ip
 from atom.utils.omp_threads import one_omp_thread
 from atom.utils.pci_topology import gpu_pci_bdf
@@ -186,9 +187,6 @@ KV_CACHE_READY_EVENT_TTL_S = 600.0
 # Requests whose ready event aged out are remembered up to this many, oldest
 # dropped first, so a late transfer still finds that its prefill is complete.
 KV_CACHE_READY_EXPIRED_MAX = 1 << 16
-# How often the consumer's write-request thread polls the compute-stream events
-# its queued write requests wait for (`_wait_write_fences`).
-WRITE_FENCE_POLL_S = 0.0002
 
 
 class SlotPool:
@@ -3302,12 +3300,7 @@ class MooncakeConnector(KVConnectorBase):
         launches. All events of one batch were recorded on one stream in queue
         order, so they complete in order and the poll walks them once.
         """
-        for event in events:
-            while not event.query():
-                if self._write_closed:
-                    return False
-                time.sleep(WRITE_FENCE_POLL_S)
-        return not self._write_closed
+        return all(wait_event(e, lambda: self._write_closed) for e in events)
 
     def _verify_producer(self, addr: str) -> None:
         """Refuse a producer whose state slot is not the size of ours, or whose

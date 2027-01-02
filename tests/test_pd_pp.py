@@ -918,7 +918,7 @@ def _no_device_sync(mc, monkeypatch):
         raise AssertionError("a fenced write request must not synchronize the device")
 
     monkeypatch.setattr(mc.torch.cuda, "synchronize", refuse)
-    monkeypatch.setattr(mc, "WRITE_FENCE_POLL_S", 0.0)
+    monkeypatch.setattr("atom.utils.host_wait.EVENT_POLL_S", 0.0)
 
 
 def test_fenced_write_requests_wait_for_their_event_not_the_device(monkeypatch):

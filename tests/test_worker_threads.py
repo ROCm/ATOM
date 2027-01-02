@@ -5,6 +5,7 @@
 on 4 intra-op threads unless the launcher set a thread count, and never on
 more threads than torch already gives it."""
 
+import atexit
 from types import SimpleNamespace
 
 import pytest
@@ -88,52 +89,13 @@ def test_fewer_threads_are_not_raised(threads):
     assert threads["n"] == 2
 
 
-def test_worker_start_caps_its_threads(monkeypatch):
-    """A model-runner worker hands its config to the cap at start, before it
-    builds anything (the rest of `AsyncIOProc.__init__` is cut off here)."""
-
-    class Stop(Exception):
-        pass
-
-    seen = []
-
-    def cap(config):
-        seen.append(config)
-        raise Stop
-
-    monkeypatch.setattr(atom.utils, "enable_orphan_reaping", lambda: True)
-    for name in (
-        "worker_process_name",
-        "set_process_title",
-        "tune_gc",
-        "maybe_attach_gc_debug_callback",
-        "local_device_index",
-        "numa_bind_to_node",
-    ):
-        monkeypatch.setattr(async_proc, name, lambda *a, **k: None)
-    monkeypatch.setattr(async_proc, "cap_worker_threads", cap)
-    config = _config(tp=8)
-    with pytest.raises(Stop):
-        async_proc.AsyncIOProc(
-            "w", None, 0, "x.Runner", 0, None, None, config, rpc_output_addr="ipc://x"
-        )
-    assert seen == [config]
+class _Stop(Exception):
+    pass
 
 
-def test_worker_start_sets_the_blocking_sync_flag_before_its_runner(monkeypatch):
-    """`maybe_set_hip_blocking_sync` runs before the worker's GPU setup and its
-    runner (the rest of `AsyncIOProc.__init__` is cut off at the setup)."""
-    import atexit
-
-    class Stop(Exception):
-        pass
-
-    order = []
-
-    def setup(**kwargs):
-        order.append("setup")
-        raise Stop
-
+def _start_worker(monkeypatch, **stand_ins):
+    """`AsyncIOProc.__init__` with its startup calls stood in for, until a
+    stand-in raises `_Stop`."""
     monkeypatch.setattr(atom.utils, "enable_orphan_reaping", lambda: True)
     for name in (
         "worker_process_name",
@@ -148,20 +110,46 @@ def test_worker_start_sets_the_blocking_sync_flag_before_its_runner(monkeypatch)
         "quick_reduce_int4",
         "fly_ar_pull_default",
     ):
-        monkeypatch.setattr(async_proc, name, lambda *a, **k: None)
+        stand_ins.setdefault(name, lambda *a, **k: None)
+    for name, value in stand_ins.items():
+        monkeypatch.setattr(async_proc, name, value)
     monkeypatch.setattr(atexit, "register", lambda f: None)
-    monkeypatch.setattr(async_proc.MessageQueue, "create_from_handle", lambda *a: None)
     monkeypatch.setattr(
-        async_proc, "maybe_set_hip_blocking_sync", lambda: order.append("flag")
-    )
-    monkeypatch.setattr(async_proc, "setup_model_runner_process", setup)
-    monkeypatch.setattr(
-        async_proc, "resolve_obj_by_qualname", lambda q: order.append("runner")
+        async_proc.MessageQueue, "create_from_handle", lambda *a: None, raising=False
     )
     config = _config(tp=8)
     config.master_addr, config.port, config.mono_poll_sleep_units = "x", 1, 0
-    with pytest.raises(Stop):
+    with pytest.raises(_Stop):
         async_proc.AsyncIOProc(
             "w", None, 0, "x.Runner", 0, None, None, config, rpc_output_addr="ipc://x"
         )
-    assert order == ["flag", "setup"]
+    return config
+
+
+def test_worker_start_caps_its_threads(monkeypatch):
+    """A model-runner worker hands its config to the cap at start, before it
+    builds anything."""
+    seen = []
+
+    def cap(config):
+        seen.append(config)
+        raise _Stop
+
+    assert seen == [_start_worker(monkeypatch, cap_worker_threads=cap)]
+
+
+def test_worker_start_sets_the_blocking_sync_flag_before_its_runner(monkeypatch):
+    """On the worker's own device, before its GPU setup."""
+    order = []
+
+    def setup(**kwargs):
+        order.append("setup")
+        raise _Stop
+
+    _start_worker(
+        monkeypatch,
+        local_device_index=lambda *a: 3,
+        maybe_set_hip_blocking_sync=lambda device: order.append(("flag", device)),
+        setup_model_runner_process=setup,
+    )
+    assert order == [("flag", 3), "setup"]
