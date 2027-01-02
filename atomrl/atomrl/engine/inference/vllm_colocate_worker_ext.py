@@ -697,7 +697,13 @@ class vLLMColocateWorkerExtension:
         }
 
     def reload_weights_from_safetensors(self, weight_dir: str) -> None:
-        """Load weights from safetensors on shared storage (separation mode)."""
+        """Load weights from safetensors on shared storage (separation mode).
+
+        An online-quantized model (``fp8_per_block``) holds FP8 weights and
+        block scales, which the files' BF16 tensors do not match: as
+        ``update_weights_from_ipc`` does, the load then runs inside vLLM's
+        layerwise reload, which quantizes each layer again.
+        """
         import json
         import os
 
@@ -719,6 +725,19 @@ class vLLMColocateWorkerExtension:
             )
 
         model = self.model_runner.model
+        is_online_quant = False
+        try:
+            from atomrl.engine.inference.vllm_fp8_utils import is_online_quant_model
+
+            is_online_quant = is_online_quant_model(self.model_runner.vllm_config)
+        except (ImportError, AttributeError, RuntimeError) as exc:
+            logger.warning("online-quant detection failed: %s", exc)
+        if is_online_quant:
+            self._reload_online_quantized_files(
+                model, [os.path.join(weight_dir, f) for f in files], load_file
+            )
+            return
+
         loaded_names: set[str] = set()
         external_weight_count = 0
         for fname in files:
@@ -754,4 +773,56 @@ class vLLMColocateWorkerExtension:
             len(loaded_names),
             external_weight_count,
             weight_dir,
+        )
+
+    def _reload_online_quantized_files(self, model, paths, load_file) -> None:
+        """Load BF16 safetensors files into an online-quantized model, between
+        vLLM's prepare and finalize of a layerwise reload, as the IPC path does."""
+        from atomrl.engine.inference.vllm_fp8_utils import (
+            ReloadFingerprintTracker,
+            finalize_online_quantized_weights_loading,
+            prepare_online_quantized_weights_for_loading,
+        )
+        from atomrl.engine.inference.vllm_moe_weight_sync import (
+            unstack_expert_weights,
+        )
+
+        model_config = self.model_runner.vllm_config.model_config
+        fingerprints = ReloadFingerprintTracker(model)
+        prepare_online_quantized_weights_for_loading(model)
+        count = 0
+        load_error: BaseException | None = None
+        try:
+            for path in paths:
+                # The layerwise reload may hold these tensors until a layer is
+                # complete; load_file's own their storage, so unlike the IPC
+                # path's views they need no clone.
+                weights = list(unstack_expert_weights(list(load_file(path).items())))
+                fingerprints.observe_source(weights)
+                count += len(weights)
+                model.load_weights(weights)
+        except BaseException as exc:
+            load_error = exc
+            raise
+        finally:
+            try:
+                finalize_online_quantized_weights_loading(model, model_config)
+            except BaseException as exc:
+                if load_error is None:
+                    raise
+                logger.warning(
+                    "secondary online FP8 finalize failure after reload error: %s",
+                    exc,
+                )
+        summary = fingerprints.finalize()
+        torch.cuda.synchronize(self.device)
+        logger.warning(
+            "reload_weights_from_safetensors: online FP8 reload of %d HF tensors "
+            "from %d files: first_source_snapshot=%s, exact_name_mappings=%s, "
+            "exact_name_change_checks=%s",
+            count,
+            len(paths),
+            summary.get("first_source_snapshot", "unknown"),
+            summary.get("exact_name_mappings", 0),
+            summary.get("exact_name_change_checks", 0),
         )

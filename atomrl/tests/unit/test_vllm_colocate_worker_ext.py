@@ -471,6 +471,151 @@ def test_ipc_online_load_error_still_finalizes_and_preserves_original(
     assert "secondary online FP8 finalize failure" in caplog.text
 
 
+def _file_reload_worker(monkeypatch, model):
+    fake_platforms = ModuleType("vllm.platforms")
+    fake_platforms.current_platform = SimpleNamespace(device_type="cpu")
+    fake_moe_sync = ModuleType("atomrl.engine.inference.vllm_moe_weight_sync")
+    fake_moe_sync.unstack_expert_weights = list
+    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.platforms", fake_platforms)
+    monkeypatch.setitem(
+        sys.modules,
+        "atomrl.engine.inference.vllm_moe_weight_sync",
+        fake_moe_sync,
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.local_rank = 0
+    worker.device = torch.device("cpu")
+    worker.model_runner = SimpleNamespace(
+        model=model,
+        vllm_config=SimpleNamespace(model_config=object()),
+    )
+    return worker
+
+
+class _OneParameterModel(torch.nn.Module):
+    def __init__(self, events, fail=False):
+        super().__init__()
+        self.attn = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
+        self.events = events
+        self.fail = fail
+
+    def load_weights(self, weights):
+        self.events.append("load")
+        if self.fail:
+            raise RuntimeError("load failed")
+        loaded = set()
+        for name, tensor in weights:
+            loaded.add(name)
+            self.get_parameter(name).data.copy_(tensor)
+        return loaded
+
+
+def _write_attn(directory):
+    from safetensors.torch import save_file
+
+    save_file(
+        {"attn": torch.tensor([3.0, 4.0])},
+        str(directory / "model-00001-of-00001.safetensors"),
+    )
+
+
+def test_file_reload_of_an_online_fp8_model_runs_prepare_load_finalize(
+    monkeypatch,
+    tmp_path,
+    caplog,
+):
+    events = []
+    real_tracker = fp8_utils.ReloadFingerprintTracker
+
+    class Tracker(real_tracker):
+        def __init__(self, model):
+            events.append("snapshot")
+            super().__init__(model)
+
+        def finalize(self):
+            events.append("fingerprint")
+            return super().finalize()
+
+    model = _OneParameterModel(events)
+    worker = _file_reload_worker(monkeypatch, model)
+    monkeypatch.setattr(fp8_utils, "is_online_quant_model", lambda config: True)
+    monkeypatch.setattr(fp8_utils, "ReloadFingerprintTracker", Tracker)
+    monkeypatch.setattr(
+        fp8_utils,
+        "prepare_online_quantized_weights_for_loading",
+        lambda model: events.append("prepare"),
+    )
+    monkeypatch.setattr(
+        fp8_utils,
+        "finalize_online_quantized_weights_loading",
+        lambda model, config: events.append("finalize"),
+    )
+    _write_attn(tmp_path)
+
+    with caplog.at_level(logging.WARNING):
+        worker.reload_weights_from_safetensors(str(tmp_path))
+
+    assert events == ["snapshot", "prepare", "load", "finalize", "fingerprint"]
+    assert torch.equal(model.attn.detach(), torch.tensor([3.0, 4.0]))
+    assert "online FP8 reload of 1 HF tensors from 1 files" in caplog.text
+    assert "first_source_snapshot=True" in caplog.text
+
+
+def test_file_reload_of_an_online_fp8_model_finalizes_after_a_load_error(
+    monkeypatch,
+    tmp_path,
+    caplog,
+):
+    events = []
+    worker = _file_reload_worker(monkeypatch, _OneParameterModel(events, fail=True))
+    monkeypatch.setattr(fp8_utils, "is_online_quant_model", lambda config: True)
+    monkeypatch.setattr(
+        fp8_utils,
+        "prepare_online_quantized_weights_for_loading",
+        lambda model: events.append("prepare"),
+    )
+
+    def fail_finalize(model, config):
+        events.append("finalize")
+        raise RuntimeError("finalize failed")
+
+    monkeypatch.setattr(
+        fp8_utils,
+        "finalize_online_quantized_weights_loading",
+        fail_finalize,
+    )
+    _write_attn(tmp_path)
+
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.raises(RuntimeError, match="load failed"),
+    ):
+        worker.reload_weights_from_safetensors(str(tmp_path))
+
+    assert events == ["prepare", "load", "finalize"]
+    assert "secondary online FP8 finalize failure" in caplog.text
+
+
+def test_file_reload_of_a_bf16_model_takes_no_layerwise_reload(monkeypatch, tmp_path):
+    events = []
+    model = _OneParameterModel(events)
+    worker = _file_reload_worker(monkeypatch, model)
+    monkeypatch.setattr(fp8_utils, "is_online_quant_model", lambda config: False)
+    monkeypatch.setattr(
+        fp8_utils,
+        "prepare_online_quantized_weights_for_loading",
+        lambda model: events.append("prepare"),
+    )
+    _write_attn(tmp_path)
+
+    worker.reload_weights_from_safetensors(str(tmp_path))
+
+    assert events == ["load"]
+    assert torch.equal(model.attn.detach(), torch.tensor([3.0, 4.0]))
+
+
 def test_rdma_online_orders_snapshot_prepare_load_finalize_fingerprint(
     monkeypatch,
     caplog,
