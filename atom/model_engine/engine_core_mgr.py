@@ -30,6 +30,7 @@ from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.kv_transfer.offload.tier import OffloadTierProfile, PrefixResume
 from atom.model_engine.capabilities import (
+    dp_lockstep,
     pcp_group_size_of,
     peers_share_memory,
 )
@@ -356,6 +357,8 @@ class CoreManager:
     reports_dp_rank = True
     # `drained()` is defined for single-stage serving, not the P/D pair.
     supports_drain = True
+    # One engine cannot run without the others, so a death stops them all.
+    engines_depend_on_each_other = False
 
     def _init_shared_state(
         self,
@@ -388,7 +391,19 @@ class CoreManager:
         self.label = label
         self._closed = False  # Track whether already closed
         self._engine_failed = Event()
-        self._stop_all_on_rank_death = peers_share_memory(config)
+        # Terminates engines a death left running (`_on_engine_rank_dead`).
+        self._reaper: Thread | None = None
+        # Every survivor's SHUTDOWN frame and the process watch report a death.
+        self._reaper_lock = Lock()
+        # A pipeline stage that dies leaves the head waiting on batches no
+        # stage will finish, and a lockstep DP rank leaves its peers in a
+        # collective with no partner, so either stops every engine too.
+        self._stop_all_on_rank_death = (
+            peers_share_memory(config)
+            or config.pipeline_parallel_size > 1
+            or dp_lockstep(config)
+            or self.engines_depend_on_each_other
+        )
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
             local_engine_count if global_engine_count is None else global_engine_count
@@ -777,6 +792,7 @@ class CoreManager:
                     self.async_output_queue = None
                     self._output_handler_task = None
                     self._asyncio_mode = False
+                    self._stop_worker_node_engines_after_first_exit()
                     for proc in self.engine_core_processes:
                         proc.join()
                     return
@@ -1165,9 +1181,13 @@ class CoreManager:
         return seqs
 
     def close(self):
-        if self._closed:
-            return
-        self._closed = True
+        # Under the lock: a death report either sees `_closed` and starts no
+        # reaper, or publishes its reaper before this reads it.
+        with self._reaper_lock:
+            if self._closed:
+                return
+            self._closed = True
+            reaper = self._reaper
 
         logger.info(
             f"{self.label}: Shutting down {len(self.input_sockets)} EngineCores"
@@ -1197,32 +1217,16 @@ class CoreManager:
             if thread and thread.is_alive():
                 thread.join(timeout=0.5)
 
-        # Wait for EngineCore processes to exit gracefully.
-        # Use a single deadline so all processes share the grace period
-        # instead of sequential per-process timeouts.  This prevents early
-        # process exits from destroying the NCCL TCPStore while later
-        # processes' HeartbeatMonitor threads still depend on it.
-        import time
-
         deadline = time.monotonic() + envs.ATOM_SHUTDOWN_TIMEOUT_S
-        for proc in self.engine_core_processes:
-            if proc is not None and proc.is_alive():
-                remaining = max(deadline - time.monotonic(), 0)
-                proc.join(timeout=remaining)
-
-        # Terminate any that are still alive.
-        for proc in self.engine_core_processes:
-            if proc is not None and proc.is_alive():
-                proc.terminate()
-        for proc in self.engine_core_processes:
-            if proc is not None and proc.is_alive():
-                proc.join(timeout=1)
+        if reaper is not None:
+            # It stops at its next step now that `_closed` is set; one thread at
+            # a time joins the processes, and none after close() releases them.
+            reaper.join()
+        self._stop_engine_processes(deadline)
 
         # Final join + close to release sentinel semaphores
         for proc in self.engine_core_processes:
             if proc is not None:
-                if proc.is_alive():
-                    proc.kill()
                 proc.join(timeout=1)
                 try:
                     proc.close()
@@ -2903,17 +2907,83 @@ class CoreManager:
 
     def _on_engine_rank_dead(self, dp_rank: int) -> None:
         """Mark the manager unhealthy, then stop the dead rank -- or, where the
-        engines read each other's memory (`peers_share_memory`), every rank."""
+        engines read each other's memory (`peers_share_memory`), form one
+        pipeline, step together (`dp_lockstep`) or depend on each other
+        (`engines_depend_on_each_other`), every rank."""
         self._engine_failed.set()
+        if self._closed:
+            return  # close() is already stopping every rank
         if not self._stop_all_on_rank_death:
             self._shutdown_engine_core_rank(dp_rank)
             return
+        with self._reaper_lock:
+            if self._closed or self._reaper is not None:
+                return  # close() or an earlier report already stops every engine
+            # An engine reads SHUTDOWN only between steps, and one blocked on
+            # its dead peer never gets there: terminate what still runs after
+            # the grace. Started before it is published, as close() joins it.
+            reaper = Thread(
+                target=self._stop_engine_processes,
+                args=(time.monotonic() + envs.ATOM_SHUTDOWN_TIMEOUT_S, True),
+                name=f"{self.label}-reap",
+                daemon=True,
+            )
+            reaper.start()
+            self._reaper = reaper
         logger.error(
-            f"{self.label}: DP rank {dp_rank} died; stopping every engine, as "
-            f"each reads the others' memory"
+            f"{self.label}: engine {dp_rank} died; stopping every engine, as "
+            f"none can run without it"
         )
         for rank in range(len(self.input_sockets)):
             self._shutdown_engine_core_rank(rank)
+
+    def _stop_engine_processes(
+        self, deadline: float, unless_closed: bool = False
+    ) -> None:
+        """Wait for every EngineCore until `deadline`, SIGTERM those still
+        running, then SIGKILL those still alive a second later.
+
+        One deadline for all, not one grace each, so that early exits do not
+        destroy the NCCL TCPStore while later processes' HeartbeatMonitor
+        threads still depend on it. `unless_closed` (the reaper): stop as soon
+        as close() has begun, which waits for it and then does this itself.
+        """
+        procs = [proc for proc in self.engine_core_processes if proc is not None]
+        for proc in procs:
+            if unless_closed and self._closed:
+                return
+            if proc.is_alive():
+                proc.join(timeout=max(deadline - time.monotonic(), 0))
+        if unless_closed and self._closed:
+            return
+        alive = [proc for proc in procs if proc.is_alive()]
+        for proc in alive:
+            logger.warning(
+                f"{self.label}: EngineCore pid {proc.pid} outlived the grace; terminating"
+            )
+            proc.terminate()
+        # An EngineCore's SIGTERM handler runs exit() and returns, so one blocked
+        # on a peer keeps waiting: kill what still runs a second later.
+        kill_deadline = time.monotonic() + 1  # one second for all, not each
+        for proc in alive:
+            proc.join(timeout=max(kill_deadline - time.monotonic(), 0))
+        for proc in alive:
+            if proc.is_alive():
+                logger.warning(
+                    f"{self.label}: EngineCore pid {proc.pid} survived SIGTERM; killing"
+                )
+                proc.kill()
+                proc.join(timeout=1)
+
+    def _stop_worker_node_engines_after_first_exit(self) -> None:
+        """A worker node's engines step in lockstep with every other DP rank,
+        and one blocked on a dead peer never reads the coordinator's SHUTDOWN:
+        once any of them exits (its death, or that SHUTDOWN), terminate those
+        still running after the grace, as close() does on the coordinator."""
+        multiprocessing.connection.wait(
+            [proc.sentinel for proc in self.engine_core_processes]
+        )
+        self._stop_engine_processes(time.monotonic() + envs.ATOM_SHUTDOWN_TIMEOUT_S)
 
     def _start_rank_death_watch(self) -> None:
         """Where one death stops every engine, also catch an EngineCore that
@@ -3051,6 +3121,9 @@ class DisaggCoreManager(CoreManager):
     # Its `add_request` fans out to both halves and records no DP rank.
     reports_dp_rank = False
     supports_drain = False
+    # Decode runs on prefill's weights and KV cache and waits on its
+    # PrefillDone, so neither half runs without the other.
+    engines_depend_on_each_other = True
 
     def _build_prefix_router(self, config) -> None:
         """The prefill/decode pair fans out requests; neither engine is a DP target."""
@@ -3214,6 +3287,7 @@ class DisaggCoreManager(CoreManager):
 
             if self.finished_procs():
                 raise RuntimeError("DisaggCoreManager: a process failed to start")
+            self._start_rank_death_watch()
 
         except Exception:
             self.close()

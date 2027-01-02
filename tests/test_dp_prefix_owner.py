@@ -61,6 +61,8 @@ def _config(**overrides):
         "kv_events_config": KVEventsConfig(),
         "enable_prefix_caching": True,
         "enable_dwdp": False,
+        "pipeline_parallel_size": 1,
+        "parallel_config": SimpleNamespace(data_parallel_size=1),
     }
     values.update(overrides)
     return SimpleNamespace(**values)
