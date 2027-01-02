@@ -814,7 +814,10 @@ mod tests {
         let app = app_context_with_tokenizer_registry(registry);
         let (chat, body) = chat(&json!({"thinking": {"type": "disabled"}}));
         let sent = Value::Object(body).to_string().into_bytes();
-        assert_eq!(sent_chat_body(&sent, Some("m"), &app).unwrap(), None);
+        assert_eq!(
+            sent_chat_body(&sent, Some("m"), &app, &Default::default()).unwrap(),
+            None
+        );
 
         app.chat_controls
             .write()
@@ -830,7 +833,9 @@ mod tests {
             .unwrap();
             ctx.original_text.unwrap()
         };
-        let body = sent_chat_body(&sent, Some("m"), &app).unwrap().unwrap();
+        let body = sent_chat_body(&sent, Some("m"), &app, &Default::default())
+            .unwrap()
+            .unwrap();
         assert!(prompt(Some(&body)).ends_with("<｜Assistant｜></think>"));
         assert!(prompt(None).ends_with("<｜Assistant｜><think>"));
     }

@@ -210,12 +210,16 @@ the least-loaded worker (`no_session`). Its branches:
   releases its session's pin: an engine that dies shows that way. A vLLM or
   SGLang worker fails a call by its gRPC status, SGLang also by an error
   message. A status that stands for a server error (`UNKNOWN`,
-  `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE`, `DATA_LOSS`)
-  and an error message that names no client error are failures; any other is
-  the request's own, answered 400 or with the status the message names: the
-  session stays, and of these answers only a 408 or 429 is retried, as over
-  HTTP. Of a vLLM or SGLang P/D pair, a leg whose call does not open is
-  reported, and what fails after it opened arrives in the stream. For HTTP and
+  `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE`, `DATA_LOSS`),
+  a status from a failed connection whatever its code (a GOAWAY, a reset: tonic
+  reads a GOAWAY `ENHANCE_YOUR_CALM` as `RESOURCE_EXHAUSTED`), and an error
+  message that names no client error are failures; any other is the request's
+  own, answered 400 or with the status the message names: the session stays,
+  and of these answers only a 408 or 429 is retried, as over HTTP. Of a vLLM or
+  SGLang P/D pair, a leg whose call does not open is reported, and what fails
+  after it opened arrives in the stream; a vLLM Mooncake pair (`--backend
+  vllm`) reads both legs until decode's first answer and reports a leg that
+  fails before it, by the same rule. For HTTP and
   PD routing a body that breaks after a successful status is not a failure, nor
   for gRPC a stream that breaks after its first answer; ext_proc also reports
   an upstream reset or timeout after the response started;

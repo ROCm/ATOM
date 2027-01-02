@@ -8,7 +8,7 @@ use data_connector::{
     ConversationItemStorage, ConversationStorage, MemoryConversationItemStorage,
     MemoryConversationStorage, MemoryResponseStorage, ResponseStorage,
 };
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use reqwest::Client;
 
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
         model_profile::{ModelProfile, ModelProfiles},
         prepare_pool::PrepareHandle,
         steps::WorkflowEngines,
-        BackendProfile, JobQueue, LoadMonitor, WorkerRegistry, WorkerService,
+        BackendProfile, JobQueue, LoadMonitor, Worker, WorkerRegistry, WorkerService,
     },
     kv_events::KvEventMonitor,
     kv_storage::StorageSources,
@@ -36,6 +36,20 @@ use crate::{
     tokenizer::registry::TokenizerRegistry,
     tool_parser::ParserFactory as ToolParserFactory,
 };
+
+/// See [`AppContext::set_worker_admission`].
+pub(crate) type WorkerAdmission = Arc<dyn Fn(&dyn Worker) -> Result<(), String> + Send + Sync>;
+
+/// [`AppContext::worker_admission`].
+pub(crate) struct WorkerAdmissionGuard<'a>(RwLockReadGuard<'a, Option<WorkerAdmission>>);
+
+impl WorkerAdmissionGuard<'_> {
+    /// Whether the router can serve `worker`: any worker before a router set
+    /// its check.
+    pub(crate) fn admit(&self, worker: &dyn Worker) -> Result<(), String> {
+        self.0.as_ref().map_or(Ok(()), |admit| admit(worker))
+    }
+}
 
 /// Error type for AppContext builder
 #[derive(Debug)]
@@ -65,6 +79,11 @@ pub struct AppContext {
     pub(crate) chat_controls: Arc<RwLock<HashMap<String, ChatControls>>>,
     /// Each model's profile, which registration admits and removal forgets.
     pub(crate) model_profiles: Arc<ModelProfiles>,
+    /// The router's check of a worker it can serve, set when the router is
+    /// built (`GrpcPDRouter::new`, which checks the workers registered by
+    /// then): registration refuses a later worker it rejects. Registration
+    /// holds it while it checks and inserts its workers.
+    worker_admission: Arc<RwLock<Option<WorkerAdmission>>>,
     /// `router_config`'s tokenization byte limits.
     pub(crate) tokenize_limits: TokenizeLimits,
     pub reasoning_parser_factory: Option<ReasoningParserFactory>,
@@ -145,6 +164,27 @@ impl AppContext {
         let bridge = self.atom_bridge_runtime.as_ref();
         let name = bridge.map_or(source, |b| b.served_model_name.as_str());
         Some((name, source))
+    }
+
+    /// From now on, registration refuses a worker `admit` rejects, with its
+    /// reason. It waits for a registration between its check and its insert
+    /// ([`Self::worker_admission`]): once it returns, a worker registered
+    /// beside it is either in the registry or checked by `admit`.
+    pub(crate) fn set_worker_admission(&self, admit: WorkerAdmission) {
+        *self.worker_admission.write() = Some(admit);
+    }
+
+    /// The check in force ([`Self::set_worker_admission`]), which no router
+    /// can replace until the guard drops: registration checks and inserts its
+    /// workers under it.
+    pub(crate) fn worker_admission(&self) -> WorkerAdmissionGuard<'_> {
+        WorkerAdmissionGuard(self.worker_admission.read())
+    }
+
+    /// Whether the router can serve `worker` ([`Self::set_worker_admission`]).
+    #[cfg(test)]
+    pub(crate) fn admit_worker(&self, worker: &dyn Worker) -> Result<(), String> {
+        self.worker_admission().admit(worker)
     }
 
     /// `model`'s profile, if its first worker advertised one.
@@ -358,6 +398,7 @@ impl AppContextBuilder {
                 .ok_or(AppContextBuildError("tokenizer_registry"))?,
             chat_controls: Default::default(),
             model_profiles: Default::default(),
+            worker_admission: Default::default(),
             tokenize_limits,
             reasoning_parser_factory: self.reasoning_parser_factory,
             tool_parser_factory: self.tool_parser_factory,

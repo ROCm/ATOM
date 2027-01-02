@@ -82,8 +82,10 @@ pub struct LogprobConfig {
     pub input_logprobs: bool,
 }
 
-/// PD-disaggregated bootstrap metadata. SGLang only; vLLM does not support
-/// disaggregated serving and silently ignores this field.
+/// SGLang's P/D bootstrap metadata (host, port and room), sent on both legs
+/// of an SGLang pair. A vLLM Mooncake pair carries its own transfer
+/// parameters instead (each leg's `kv_transfer_params`, `vllm_pd`) and leaves
+/// this unset.
 pub struct PdMetadata {
     pub bootstrap_host: String,
     pub bootstrap_port: i32,

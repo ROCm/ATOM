@@ -1,9 +1,12 @@
-//! gRPC engine: the only subtree that imports `mesh_grpc::*`.
+//! gRPC engine: the only subtree that imports `mesh_grpc::*` (SGLang) and
+//! the vLLM engine protocol (`vllm_engine`).
 
 pub(crate) mod atom;
 pub mod payload_to_proto;
 pub mod proto_stream_wrapper;
 pub mod proto_to_chunk;
+pub mod vllm_engine;
+mod vllm_pd;
 pub mod worker_client_cache;
 
 pub(crate) mod pd_stream_merge;
@@ -17,6 +20,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use http::HeaderMap;
 
+use crate::core::placement::backend::vllm::VllmAdapter;
 use crate::core::placement::{PlacementPlan, PolicySource};
 use crate::core::{Worker, WorkerLoadGuard, WorkerType};
 use crate::observability::route_trace;
@@ -25,6 +29,7 @@ use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateError, ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
 use crate::routers::grpc::engine::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
+use crate::routers::prepare::capabilities::Capabilities;
 use crate::routers::prepare::generation_payload::{GenerationPayload, PdMetadata};
 use crate::routers::prepare::response_context::ResponseContext;
 use crate::routers::token_handle::engine_error::EngineError;
@@ -294,10 +299,24 @@ impl Dispatcher for GrpcEngine {
     }
 }
 
+/// How the engine sends a P/D pair, decided once, when the router is built
+/// (`GrpcPDRouter::new`), which also admits only workers the mode can pair.
+#[derive(Clone, Default)]
+pub(crate) enum PairMode {
+    /// SGLang pairs by bootstrap dual dispatch; an ATOM pair fails (the
+    /// single-worker router's engine).
+    #[default]
+    SglangBootstrap,
+    /// ATOM pairs through `AtomPairs`, SGLang pairs by bootstrap dual dispatch.
+    AtomPairs(Arc<atom::pair::AtomPairs>),
+    /// vLLM Mooncake pairs (`--backend vllm`), as `vllm_pd` sends them, with
+    /// the pair context of the HTTP path's adapter.
+    VllmMooncake(Arc<VllmAdapter>),
+}
+
 #[derive(Clone, Default)]
 pub struct GrpcEngine {
-    /// Runs ATOM pairs; without it, an ATOM pair fails.
-    atom_pairs: Option<Arc<atom::pair::AtomPairs>>,
+    pairs: PairMode,
     /// How each ATOM request is sent, alone or as a pair's leg.
     atom_calls: atom::AtomCalls,
 }
@@ -307,12 +326,33 @@ impl GrpcEngine {
         Self::default()
     }
 
-    /// Runs ATOM pairs through `pairs`, SGLang and vLLM pairs through the dual dispatch.
-    pub(crate) fn with_atom_pairs(pairs: atom::pair::AtomPairs) -> Self {
+    /// Sends P/D pairs as `pairs` says.
+    pub(crate) fn with_pairs(pairs: PairMode) -> Self {
         Self {
-            atom_pairs: Some(Arc::new(pairs)),
+            pairs,
             ..Self::default()
         }
+    }
+
+    /// What a request routed through it may carry, beyond what its model's
+    /// workers take (`Capabilities::of`): a vLLM Mooncake pair's legs carry no
+    /// media and no sampling seed, so a request with either is refused before
+    /// either leg is sent.
+    pub(crate) fn route_capabilities(&self) -> Capabilities {
+        match self.pairs {
+            PairMode::VllmMooncake(_) => Capabilities {
+                media: false,
+                sampling_seed: false,
+                ..Capabilities::default()
+            },
+            _ => Capabilities::default(),
+        }
+    }
+
+    /// Runs ATOM pairs through `pairs`, SGLang pairs through the dual dispatch.
+    #[cfg(test)]
+    pub(crate) fn with_atom_pairs(pairs: atom::pair::AtomPairs) -> Self {
+        Self::with_pairs(PairMode::AtomPairs(Arc::new(pairs)))
     }
 
     /// With `workers`, an ATOM request goes over its instance's Session rather than a
@@ -340,9 +380,9 @@ impl GrpcEngine {
         ctx: DispatchContext<'_>,
     ) -> Result<TokenHandle, EngineError> {
         let atom_pair = atom::pair::atom_pair(placement);
-        let loads = match (&self.atom_pairs, atom_pair, loads) {
+        let loads = match (&self.pairs, atom_pair, loads) {
             (
-                Some(pairs),
+                PairMode::AtomPairs(pairs),
                 Some([prefill, decode]),
                 PlanLoads::Pair {
                     prefill: p,
@@ -356,14 +396,33 @@ impl GrpcEngine {
             (_, _, loads) => loads,
         };
         let (prefill_load, loads) = loads.take_prefill();
-        let handle = match placement {
-            PlacementPlan::Single { worker, .. } => {
+        let handle = match (placement, &self.pairs) {
+            (PlacementPlan::Single { worker, .. }, _) => {
                 self.dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx)
                     .await
             }
-            PlacementPlan::Pair {
-                prefill, decode, ..
-            } => {
+            (
+                PlacementPlan::Pair {
+                    prefill, decode, ..
+                },
+                PairMode::VllmMooncake(adapter),
+            ) => {
+                vllm_pd::dispatch_vllm_mooncake(
+                    adapter,
+                    prefill,
+                    decode,
+                    payload,
+                    prefill_load,
+                    ctx,
+                )
+                .await
+            }
+            (
+                PlacementPlan::Pair {
+                    prefill, decode, ..
+                },
+                _,
+            ) => {
                 // ATOM pairs run through `AtomPairs`; here both legs would run one request whole.
                 if prefill.is_atom() || decode.is_atom() {
                     let runtime = |worker: &Arc<dyn Worker>| worker.metadata().runtime_type.clone();
@@ -431,6 +490,7 @@ impl GrpcEngine {
                 ProtoGenerateRequest::Sglang(Box::new(payload_to_proto::to_sglang_proto(payload)))
             }
             GrpcClient::Vllm(_) => {
+                vllm_pd::require_one_completion(payload)?;
                 ProtoGenerateRequest::Vllm(Box::new(payload_to_proto::to_vllm_proto(payload)))
             }
             GrpcClient::Atom(atom_client) => {
@@ -475,7 +535,9 @@ impl GrpcEngine {
 }
 
 /// Whether a gRPC status stands for a server error: the codes that gRPC's HTTP mapping
-/// answers with a 5xx. Any other is the request's own, as a 4xx is over HTTP.
+/// answers with a 5xx. Any other status the worker answered with is the request's own, as
+/// a 4xx is over HTTP; `call_error` also counts one from a failed connection, whatever its
+/// code, as the worker's ([`is_transport_failure`]).
 fn is_server_status(code: tonic::Code) -> bool {
     use tonic::Code;
     matches!(
@@ -489,11 +551,22 @@ fn is_server_status(code: tonic::Code) -> bool {
     )
 }
 
+/// Whether `status` is a failure of the connection under the call (a GOAWAY, a reset, an
+/// I/O error), not an answer the worker gave. tonic builds such a status from the
+/// transport's error and keeps it as the status's source (hyper's error over h2's, or
+/// tonic's transport error); a status the worker answered with, read from its trailers,
+/// has none. The code cannot tell them apart: tonic reads `ENHANCE_YOUR_CALM` as
+/// `RESOURCE_EXHAUSTED`.
+fn is_transport_failure(status: &tonic::Status) -> bool {
+    std::error::Error::source(status).is_some()
+}
+
 /// The status a vLLM or SGLang call ended with before its first answer, as the error of
 /// its `role`: the worker's failure where the status is a server's (the worker cannot be
-/// reached, refuses for now, failed), else a request that could not be built, a 400.
+/// reached, refuses for now, failed) or came from a failed connection, whatever its code
+/// ([`is_transport_failure`]); else the request's own, a 400 its policy is not told of.
 fn call_error(role: ProtoErrorRole, status: tonic::Status) -> EngineError {
-    if !is_server_status(status.code()) {
+    if !is_server_status(status.code()) && !is_transport_failure(&status) {
         return EngineError::RequestBuildFailed(status.to_string());
     }
     match role {
@@ -515,11 +588,11 @@ fn open_error(
     }
 }
 
-/// Labels a call's failure by whose it is: a server's status where the call does not
-/// open or, for one worker, ends before its first answer (`call_error`), and a proto
-/// `Error` on its stream (`classify_proto_error`). One worker's is `Transport`, or
-/// `Http` where its `Error` names a client error; the PD merger needs `Prefill` /
-/// `DecodeError` so the spec's typed-error contract holds.
+/// Labels a call's failure by whose it is: a server's status, or a status from a failed
+/// connection, where the call does not open or, for one worker, ends before its first
+/// answer (`call_error`), and a proto `Error` on its stream (`classify_proto_error`). One
+/// worker's is `Transport`, or `Http` where its `Error` names a client error; the PD
+/// merger needs `Prefill` / `DecodeError` so the spec's typed-error contract holds.
 #[derive(Copy, Clone)]
 pub(crate) enum ProtoErrorRole {
     Worker,

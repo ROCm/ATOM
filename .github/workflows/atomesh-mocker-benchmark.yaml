@@ -169,6 +169,18 @@ jobs:
             --target-dir atom/mesh/mocker/target/mesh \
             --profile ci --test routing_tests
 
+      # The vLLM gRPC client's integration tests: its proto's bytes against
+      # smg-grpc-client 1.0.0's schema, and ATOMESH_VLLM_GRPC_CONNECTIONS
+      # through its constructor (a test binary of its own, since the width is
+      # read once per process).
+      - name: Run atomesh vLLM gRPC client tests
+        run: |
+          set -euo pipefail
+          cargo test \
+            --manifest-path atom/mesh/Cargo.toml \
+            --target-dir atom/mesh/mocker/target/mesh \
+            --profile ci --test grpc_proto_snapshot --test vllm_grpc_connections
+
       # The token parity test compares the router's tokens with the ones ATOM's
       # own endpoints give, here on CPU, for a DeepSeek-V4.1-Flash revision whose
       # tokenizer files and chat encoder the script downloads from HuggingFace.

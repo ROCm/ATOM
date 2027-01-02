@@ -68,18 +68,20 @@ pub fn prepare_chat(
 
 /// A chat's body as the client `sent` it (JSON bytes), for `prepare_chat_with`,
 /// where `model` renders with an encoder of its own (`chat_render`) or its workers' read
-/// it as sent (`Capabilities::reads_chat_as_sent`): the typed request drops or rewrites
-/// the fields these read (`thinking`, `tool_choice`, a message's `tools`). Any other chat
-/// is not parsed again.
-pub fn sent_chat_body(
+/// it as sent (`Capabilities::reads_chat_as_sent`), as do its `route`'s checks: the
+/// typed request drops or rewrites the fields these read (`thinking`, `tool_choice`, a
+/// message's `tools`, the deprecated `seed`). Any other chat is not parsed again.
+pub(crate) fn sent_chat_body(
     sent: &[u8],
     model: Option<&str>,
     components: &AppContext,
+    route: &Capabilities,
 ) -> Result<Option<Arc<serde_json::Map<String, Value>>>, Response> {
-    let kept = model.is_some_and(|model| {
-        components.chat_controls_of(model).is_some()
-            || Capabilities::of(components, Some(model)).reads_chat_as_sent()
-    });
+    let kept = route.reads_chat_as_sent()
+        || model.is_some_and(|model| {
+            components.chat_controls_of(model).is_some()
+                || Capabilities::of(components, Some(model)).reads_chat_as_sent()
+        });
     if !kept {
         return Ok(None);
     }

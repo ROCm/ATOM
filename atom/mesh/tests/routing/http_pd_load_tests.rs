@@ -1,7 +1,14 @@
 //! PD load accounting and credential forwarding to prefill and decode workers.
 use super::*;
 use crate::{
-    core::{BasicWorkerBuilder, DPAwareWorkerBuilder, WorkerType},
+    config::VllmKvConnector,
+    core::{
+        placement::backend::{
+            vllm::MOONCAKE_PAIR_POLICY, vllm_moriio::VllmMoriioAdapter,
+            vllm_moriio_write::VllmMoriioWriteAdapter,
+        },
+        BasicWorkerBuilder, DPAwareWorkerBuilder, WorkerType,
+    },
     policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy},
 };
 use axum::{routing::post, Router};
@@ -21,7 +28,10 @@ enum DispatchKind {
     AtomChunked,
     /// ATOM with `--atom-pd-concurrent`: decode is sent while prefill runs.
     AtomConcurrent,
+    /// vLLM Mooncake's push dispatch under its default pair policy.
     Vllm,
+    /// The push dispatch under `policy`.
+    VllmWith(PushPairPolicy),
     Sglang,
 }
 
@@ -246,7 +256,11 @@ fn dispatch_with_policy(
                     )
                     .await
             }
-            DispatchKind::Vllm => {
+            DispatchKind::Vllm | DispatchKind::VllmWith(_) => {
+                let policy = match kind {
+                    DispatchKind::VllmWith(policy) => policy,
+                    _ => MOONCAKE_PAIR_POLICY,
+                };
                 router
                     .dispatch_vllm_push_internal(
                         headers.as_ref(),
@@ -256,6 +270,7 @@ fn dispatch_with_policy(
                         placement,
                         Instant::now(),
                         None,
+                        policy,
                     )
                     .await
             }
@@ -1462,7 +1477,7 @@ async fn a_prefill_server_error_releases_only_the_prefill_binding() {
             Arc::new(SessionAffinityPolicy::dp_sticky());
         let decode_policy: Arc<dyn LoadBalancingPolicy> =
             Arc::new(SessionAffinityPolicy::dp_sticky());
-        let (mut p, mut d) = servers().await;
+        let (mut p, d) = servers().await;
         let other_prefill = GatedServer::start(WorkerType::Prefill {
             bootstrap_port: None,
         })
@@ -1623,6 +1638,182 @@ async fn vllm_detached_prefill_retains_load_until_it_finishes() {
     p.respond(prefill_response());
     wait_load(&p.worker, 0).await;
     drop(tx);
+}
+
+/// Once the pair no longer needs a P that still runs, vLLM Mooncake's default
+/// pair policy releases it: P finishes its one token (aborting a P whose KV
+/// decode may be pulling parks a Mooncake sender task on the producer). Under
+/// a policy that aborts, the router hangs up on P. The pair ends so when
+/// decode fails, streamed or not, and when the client leaves after D's
+/// headers, D's stream still open (as over gRPC). A decode the router could
+/// not connect to never got the request, so nothing will pull P's KV: P is
+/// aborted at once under either policy.
+#[tokio::test]
+async fn vllm_prefill_the_pair_no_longer_needs_is_released_unless_aborted() {
+    let aborting = PushPairPolicy {
+        abort_released_prefill: true,
+        ..MOONCAKE_PAIR_POLICY
+    };
+    let (fails, leaves, unreachable) = ("decode fails", "client leaves", "D unreachable");
+    let ends = [
+        (fails, false),
+        (fails, true),
+        (leaves, true),
+        (unreachable, false),
+        (unreachable, true),
+    ];
+    for (end, streaming) in ends {
+        for kind in [DispatchKind::Vllm, DispatchKind::VllmWith(aborting)] {
+            let case = format!("{end}, streaming {streaming}, {kind:?}");
+            let (mut p, mut d) = servers().await;
+            if end == unreachable {
+                // D no longer listens: connecting to it is refused.
+                d.task.abort();
+                let _ = (&mut d.task).await;
+                let response = result(dispatch(kind, &p, &d, streaming)).await;
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{case}");
+                // Released, P would hold its load until it answers: it never does.
+                wait_load(&p.worker, 0).await;
+                assert_eq!(d.worker.load(), 0, "{case}");
+                continue;
+            }
+            let task = dispatch(kind, &p, &d, streaming);
+            p.wait_entered().await;
+            d.wait_entered().await;
+            if end == fails {
+                d.respond((StatusCode::SERVICE_UNAVAILABLE, "decode failed").into_response());
+                let status = result(task).await.status();
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            } else {
+                let (response, tx) = stream_response(StatusCode::OK);
+                d.respond(response);
+                let response = result(task).await;
+                assert_eq!(response.status(), StatusCode::OK, "{case}");
+                // The client goes away after D's headers.
+                drop(response);
+                let closed = timeout(Duration::from_secs(5), tx.closed()).await;
+                closed.expect("the decode stream was not dropped");
+                wait_load(&d.worker, 0).await;
+            }
+            if let DispatchKind::VllmWith(_) = kind {
+                p.wait_handler_dropped().await;
+                wait_load(&p.worker, 0).await;
+                continue;
+            }
+            let dropped = timeout(Duration::from_millis(300), p.handler_dropped.notified());
+            assert!(dropped.await.is_err(), "{case}: the released P was aborted");
+            assert_eq!(p.worker.load(), 1, "{case}: the released P still runs");
+            p.respond(prefill_response());
+            wait_load(&p.worker, 0).await;
+        }
+    }
+}
+
+/// A released prefill whose worker never answers is dropped once its release
+/// deadline passes (`RELEASED_PREFILL_DEADLINE` in production, a short one
+/// here): its work, and so P's load, ends then.
+#[tokio::test]
+async fn released_vllm_prefill_is_dropped_at_its_deadline() {
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://p:8000")
+            .worker_type(WorkerType::Prefill {
+                bootstrap_port: None,
+            })
+            .build(),
+    );
+    let guard = WorkerLoadGuard::new(worker.clone(), None);
+    let work = async move {
+        let _guard = guard;
+        std::future::pending::<()>().await;
+        Ok(())
+    };
+    let (_cancel, canceled) = tokio::sync::watch::channel(false);
+    let deadline = Duration::from_millis(400);
+    let task = PrefillTask::spawn(work, canceled, MOONCAKE_PAIR_POLICY, deadline);
+    // Released: P keeps running, and keeps its load, until the deadline.
+    drop(task);
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(worker.load(), 1, "released before the deadline");
+    wait_load(&worker, 0).await;
+}
+
+/// A vLLM pair under a KV wait limit of `kv_wait` ms, P answered and D's call
+/// entered: P, D and the dispatch.
+async fn limited_pair(kv_wait: u64) -> (GatedServer, GatedServer, JoinHandle<Response>) {
+    let kv_wait = Some(Duration::from_millis(kv_wait));
+    let policy = PushPairPolicy {
+        kv_wait,
+        ..MOONCAKE_PAIR_POLICY
+    };
+    let (mut p, d) = servers().await;
+    let task = dispatch(DispatchKind::VllmWith(policy), &p, &d, true);
+    p.wait_entered().await;
+    d.wait_entered().await;
+    p.respond(prefill_response());
+    (p, d, task)
+}
+
+/// The body of `response`, within 5 s.
+async fn body_of(response: Response) -> String {
+    let body = timeout(Duration::from_secs(5), response.into_body().collect()).await;
+    let bytes = body.expect("the body never ended").unwrap().to_bytes();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The KV wait limit is one deadline from P's success to D's first bytes, D's
+/// response headers included. A streamed decode still holding its headers at
+/// the limit gets a 504 before any downstream headers; one that sent them but
+/// no bytes ends with a 504 error frame; either way D is dropped. One that
+/// sends its headers late has only the rest of the limit for its first bytes.
+/// Once D answered, its later bytes are not limited.
+#[tokio::test]
+async fn vllm_kv_wait_limit_runs_from_prefill_s_success_to_decode_s_first_bytes() {
+    // D holds its headers past the limit.
+    let (_p, d, task) = limited_pair(100).await;
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(body_of(response).await.contains("decode_kv_wait_timeout"));
+    d.wait_handler_dropped().await;
+    wait_load(&d.worker, 0).await;
+
+    // D sends its headers, then nothing.
+    let (_p, mut d, task) = limited_pair(100).await;
+    let (response, tx) = stream_response(StatusCode::OK);
+    d.respond(response);
+    let body = body_of(result(task).await).await;
+    assert!(body.contains("decode_kv_wait_timeout"), "{body}");
+    let closed = timeout(Duration::from_secs(5), tx.closed()).await;
+    closed.expect("the decode stream was not dropped");
+    wait_load(&d.worker, 0).await;
+
+    // D's headers come 350 ms into a 500 ms limit: its first bytes have the
+    // remaining 150 ms, not a fresh 500 ms.
+    let (_p, mut d, task) = limited_pair(500).await;
+    sleep(Duration::from_millis(350)).await;
+    let (response, tx) = stream_response(StatusCode::OK);
+    d.respond(response);
+    let response = result(task).await;
+    let answered = Instant::now();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_of(response).await;
+    assert!(body.contains("decode_kv_wait_timeout"), "{body}");
+    let waited = answered.elapsed();
+    assert!(waited.as_millis() < 400, "a fresh limit: {waited:?}");
+    let closed = timeout(Duration::from_secs(5), tx.closed()).await;
+    closed.expect("the decode stream was not dropped");
+
+    // D answered in time: its later bytes are not limited.
+    let (_p, mut d, task) = limited_pair(100).await;
+    let (response, tx) = stream_response(StatusCode::OK);
+    d.respond(response);
+    let response = result(task).await;
+    tx.send(Ok(Bytes::from_static(b"data: first\n\n"))).unwrap();
+    sleep(Duration::from_millis(300)).await;
+    let done = Bytes::from_static(b"data: [DONE]\n\n");
+    tx.send(Ok(done)).unwrap();
+    drop(tx);
+    let body = body_of(response).await;
+    assert_eq!(body, "data: first\n\ndata: [DONE]\n\n");
 }
 
 async fn check_vllm_prefill_failure_before_decode_headers(streaming: bool) {
@@ -1942,7 +2133,7 @@ async fn atom_chunked_http_error_cancels_the_pending_peer() {
 /// client then gets P's status and body.
 #[tokio::test]
 async fn atom_chunked_prefill_error_drops_decode_before_reading_the_body() {
-    let (mut p, mut d) = servers().await;
+    let (mut p, d) = servers().await;
     let task = dispatch(DispatchKind::AtomChunked, &p, &d, false);
     p.wait_entered().await;
     d.wait_entered().await;
@@ -2345,6 +2536,11 @@ async fn dispatch_dp_sticky_vllm(
             model_id: None,
             headers: Some(Arc::new(headers.clone())),
         };
+        // A pair policy that aborts: a cancelled request's prefill leg ends with it.
+        let aborting = PushPairPolicy {
+            abort_released_prefill: true,
+            ..MOONCAKE_PAIR_POLICY
+        };
         router
             .dispatch_vllm_push_internal(
                 Some(&headers),
@@ -2354,6 +2550,7 @@ async fn dispatch_dp_sticky_vllm(
                 placement,
                 Instant::now(),
                 None,
+                aborting,
             )
             .await
     });
@@ -2415,7 +2612,8 @@ async fn dp_sticky_places_new_sessions_by_in_flight_vllm_prefill() {
     let (rank, d_task) = place("d").await;
     assert_eq!(rank, 0);
 
-    // A cancelled request aborts its prefill leg and releases rank 0.
+    // A cancelled request aborts its prefill leg (the pair policy aborts) and
+    // releases rank 0.
     let (_, _d_prefill) = p0.next_request().await;
     d_task.abort();
     assert!(d_task.await.unwrap_err().is_cancelled());
@@ -2481,6 +2679,34 @@ async fn moriio_write_dispatches_decode_before_prefill_returns_without_read_meta
         wait_load(&p.worker, 0).await;
         wait_load(&d.worker, 0).await;
     }
+}
+
+/// MoRI-IO WRITE pairs follow [`PushPairPolicy::ABORT`]: a streamed reply
+/// owns its prefill, so the client leaving after decode's headers aborts a P
+/// still running, as D's stream is dropped at the same point.
+#[tokio::test]
+async fn moriio_write_streamed_reply_dropped_after_decode_answered_aborts_prefill() {
+    let prefill_type = WorkerType::Prefill {
+        bootstrap_port: None,
+    };
+    let mut p = IngressBackend::start(prefill_type).await;
+    let mut d = IngressBackend::start(WorkerType::Decode).await;
+    let (body, route) = (json!({"stream": true}), "/v1/chat/completions");
+    let task = dispatch_moriio_mode(&p, &d, body, route, true);
+    let (_, mut p_reply) = p.next_request().await;
+    let (_, d_reply) = d.next_request().await;
+    let (response, tx) = stream_response(StatusCode::OK);
+    d_reply.send(response).unwrap();
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // The client goes away after D's headers, P still running.
+    drop(response);
+    let closed = timeout(Duration::from_secs(5), tx.closed()).await;
+    closed.expect("the decode stream was not dropped");
+    let aborted = timeout(Duration::from_secs(5), p_reply.closed()).await;
+    aborted.expect("the prefill request was not aborted");
+    wait_load(&p.worker, 0).await;
+    wait_load(&d.worker, 0).await;
 }
 
 #[tokio::test]
