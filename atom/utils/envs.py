@@ -858,10 +858,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # allocator frees its unused blocks and retries, instead of growing its
     # cache to the device's end. 0 (default): no cap. Changes the memory
     # policy (atom/utils/torch_reserved_cap.py). Applied after ATOM's CUDA-graph
-    # capture only: not in plugin mode or under --enforce-eager.
+    # capture, or after an eager server's cache warm-up: not in plugin mode.
     "ATOM_TORCH_CAP_HEADROOM_GIB": lambda: float(
         os.getenv("ATOM_TORCH_CAP_HEADROOM_GIB", "0")
     ),
+    # That cap as a number of GiB, in place of the headroom. 0 (default): off.
+    "ATOM_TORCH_CAP_GIB": lambda: float(os.getenv("ATOM_TORCH_CAP_GIB", "0")),
     # DeepSeek-V4 prefill indexer under plain TP: each TP rank scores and
     # top-ks only every TP-th query row (each against the full key set) and the
     # [rows, topk] results are all-gathered back over TP. The indexer is
