@@ -21,7 +21,6 @@ import queue
 import threading
 import time
 import weakref
-from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import Thread
 from typing import ClassVar
@@ -32,6 +31,12 @@ from aiter.dist.shm_broadcast import MessageQueue
 
 from atom.config import fly_ar_pull_default, local_device_index, quick_reduce_int4
 from atom.kv_transfer.disaggregation import KVConnectorOutput, KVOutputAggregator
+from atom.kv_transfer.offload.side_channel import (
+    FORWARD_RPCS,
+    EngineSideChannel,
+    NoSideChannel,
+    WorkerSideChannel,
+)
 from atom.model_engine.block_table_codec import (
     FORWARD_RPC,
     BlockTableDeltaDecoder,
@@ -70,10 +75,8 @@ from atom.utils.zmq_push import PushSender
 
 logger = logging.getLogger("atom")
 
-# What `AsyncIOProcManager.wake` queues among the forward's replies, and the
-# RPCs whose wait it interrupts.
+# What `AsyncIOProcManager.wake` queues among the forward's replies.
 _WAKE = object()
-_FORWARD_RPCS = frozenset({FORWARD_RPC, "dummy_execution"})
 
 
 @dataclass
@@ -126,21 +129,13 @@ class AsyncIOProc:
         is_remote: This rank runs on another node than the engine
             (tp_multinode.py) and reads the broadcast queue over TCP.
         side_kv_addr: Optional ZMQ endpoint for KV connector metadata the
-            engine sends beside the RPC stream (`recv_side_kv`).
+            engine sends beside the RPC stream (`WorkerSideChannel`).
     """
 
     # Function names whose output goes to the KV channel instead of primary
     _KV_FUNC_NAMES = frozenset(["async_proc_aggregation"])
-    # Whether it has a side channel, and the forwards it has run for it
-    # (`recv_side_kv`).
-    _side_kv = False
-    _num_forwards = 0
-    # With a side channel: a lock that keeps its `process_kvconnector_output`
-    # apart from the RPC loop's, and the failure the RPC loop raises for it.
-    _kv_meta_lock = nullcontext()
-    _side_kv_error: BaseException | None = None
-    # Set by the "exit" RPC: no load runs once the runners start closing.
-    _side_kv_closed = False
+    # Its end of the side channel (`side_kv_addr`), told of every RPC.
+    side_channel = NoSideChannel()
 
     def __init__(
         self,
@@ -230,11 +225,7 @@ class AsyncIOProc:
         self.runners: list[object] = []
         self.runners = [runner_class(rank, *args, **kwargs)]
         if side_kv_addr is not None:
-            self._side_kv = True
-            self._kv_meta_lock = threading.Lock()
-            threading.Thread(
-                target=self.recv_side_kv, args=(side_kv_addr,), daemon=True
-            ).start()
+            self.side_channel = WorkerSideChannel(self, side_kv_addr)
         self.busy_loop()
 
     def exit(self):
@@ -264,47 +255,6 @@ class AsyncIOProc:
                     # silent pass hides genuine leaks from anyone debugging one.
                     logger.debug(f"{self.label}: shm close failed: {e}")
 
-    def _side_kv_stopped(self) -> bool:
-        """Whether the side channel takes no more loads: "exit" came, or the process
-        or a runner is exiting. SIGTERM runs the runner's `exit` alone, as the runner
-        installs its handler after the process's (`init_exit_handler`)."""
-        return self._side_kv_closed or not all(
-            obj.still_running for obj in (self, *self.runners)
-        )
-
-    def recv_side_kv(self, addr: str) -> None:
-        """Run, on this thread, the KV connector metadata the engine sends
-        beside the RPC stream: loads it starts while this worker is inside a
-        forward. Submitting a load only queues copy jobs. A failure ends the
-        channel and is raised by the RPC loop at its next call.
-
-        With rank 0's reply a forward is launched for the engine, and a load it
-        sends then may go into what that forward uses. A TP rank still launching
-        it finishes first, so that what orders the load behind it (the forward's
-        stream, or a fence recorded as the load starts) covers all of it."""
-        with (
-            zmq.Context() as ctx,
-            make_zmq_socket(ctx, addr, zmq.PULL, bind=False, linger=0) as socket,
-        ):
-            while getattr(self, "still_running", True):
-                if not socket.poll(timeout=1000):
-                    continue
-                num_forwards, meta = pickle.loads(socket.recv())
-                while self._num_forwards < num_forwards:
-                    if self._side_kv_stopped():
-                        return
-                    time.sleep(1e-4)
-                try:
-                    with self._kv_meta_lock:
-                        # Under the lock: a stop may arrive while this waits for it.
-                        if self._side_kv_stopped():
-                            return
-                        for runner in self.runners:
-                            runner.process_kvconnector_output(meta)
-                except BaseException as exc:  # noqa: BLE001 - raised by busy_loop
-                    self._side_kv_error = exc
-                    return
-
     @staticmethod
     def _serialize_rpc_result(result: RpcResult) -> list[bytes]:
         """Serialize once, request id apart so a corrupt body stays
@@ -326,16 +276,7 @@ class AsyncIOProc:
         """Main event loop: dequeue RPCs and dispatch to runners."""
         while True:
             func_name, args = self.get_func()
-            if self._side_kv_error is not None:
-                raise RuntimeError(
-                    f"{self.label}: KV connector metadata sent beside a forward failed"
-                ) from self._side_kv_error
-            if func_name == "exit":
-                # Closed before the wait: the lock is unfair, and the receiver
-                # could take it again for a queued load before this thread does.
-                self._side_kv_closed = True
-                with self._kv_meta_lock:  # waits for a load that is running
-                    pass
+            self.side_channel.before_rpc(func_name)
             payload = (
                 args[0] if len(args) == 1 and isinstance(args[0], RpcPayload) else None
             )
@@ -356,13 +297,8 @@ class AsyncIOProc:
                     func = getattr(runner, func_name, None)
                     if func is None:
                         continue
-                    if func_name == "process_kvconnector_output":
-                        with self._kv_meta_lock:
-                            out = func(*call_args)
-                    else:
+                    with self.side_channel.around_rpc(func_name):
                         out = func(*call_args)
-                    if self._side_kv:
-                        self._num_forwards += func_name in _FORWARD_RPCS
                 if need_barrier and self.all_ranks_barrier is not None:
                     try:
                         self.all_ranks_barrier.wait()
@@ -493,14 +429,12 @@ class AsyncIOProcManager:
 
     # The TP ranks on other nodes (tp_multinode.RemoteRanks), if any.
     remote_ranks = None
-    # One PUSH socket per worker's side channel (`send_side_kv`), if any.
-    side_kv_sockets: tuple = ()
+    # Its end of the workers' side channel, told of every reply.
+    side_channel = NoSideChannel()
     # Called on the calling thread by a `call_func` that waits for a forward,
     # each time `wake` is called meanwhile.
     while_forward = None
     _wake_queued = False
-    # Forwards `call_func` has a reply for, for `send_side_kv`.
-    _num_forwards = 0
 
     # The public collective_rpc runs only these.
     _PUBLIC_RPC_METHODS: ClassVar[frozenset[str]] = COLLECTIVE_RPC_METHODS
@@ -618,16 +552,8 @@ class AsyncIOProcManager:
             self.procs.append(process)
 
         self.zmq_ctx = zmq.Context(io_threads=2)
-        self.side_kv_sockets = tuple(
-            make_zmq_socket(self.zmq_ctx, addr, zmq.PUSH, bind=True, linger=0)
-            for addr in side_kv_addrs
-            if addr is not None
-        )
-        for sock in self.side_kv_sockets:
-            # Every worker connects at startup: one that does not take a send
-            # is broken, and `zmq.Again` then fails the engine instead of
-            # hanging it.
-            sock.setsockopt(zmq.SNDTIMEO, 2000)
+        if any(side_kv_addrs):
+            self.side_channel = EngineSideChannel(self.zmq_ctx, side_kv_addrs)
 
         # Primary output queue (rank 0 only)
         self.outputs_queue: queue.Queue = queue.Queue()
@@ -709,8 +635,7 @@ class AsyncIOProcManager:
         for thread in self.rpc_output_threads:
             thread.join(timeout=0.5)
         logger.info(f"{self.label}: All runners are shutdown.")
-        for sock in self.side_kv_sockets:
-            sock.close(linger=0)
+        self.side_channel.close()
         self.outputs_queue.put_nowait(SystemExit())
 
         self.parent_finalizer()
@@ -1065,13 +990,12 @@ class AsyncIOProcManager:
             ret = self.outputs_queue.get()
             while ret is _WAKE:
                 self._wake_queued = False
-                if func_name in _FORWARD_RPCS and self.while_forward is not None:
+                if func_name in FORWARD_RPCS and self.while_forward is not None:
                     self.while_forward()
                 ret = self.outputs_queue.get()
             if isinstance(ret, SystemExit):
                 raise ret
-            if self.side_kv_sockets:
-                self._num_forwards += func_name in _FORWARD_RPCS
+            self.side_channel.after_reply(func_name)
             return ret
 
     def wake(self) -> None:
@@ -1087,15 +1011,6 @@ class AsyncIOProcManager:
         queued wake is none)."""
         with self.outputs_queue.mutex:
             return any(out is not _WAKE for out in self.outputs_queue.queue)
-
-    def send_side_kv(self, meta) -> None:
-        """Hand KV connector metadata to every worker's side channel, which a
-        worker reads while it runs a forward. It carries the number of forwards
-        replied to, which a worker runs before it takes the metadata
-        (`AsyncIOProc.recv_side_kv`)."""
-        payload = pickle.dumps((self._num_forwards, meta))
-        for sock in self.side_kv_sockets:
-            sock.send(payload)
 
     def _start_kv_aggregation(
         self, func_name: str, args: tuple[object, ...]

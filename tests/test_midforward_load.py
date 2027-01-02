@@ -9,15 +9,15 @@ A tier lookup that answers wakes the engine thread out of its wait for the
 forward (`AsyncIOProcManager.wake`); the pass it runs
 (`OffloadLoadWait._midforward_pass`) takes the arrived requests, starts their
 tier loads and sends those alone (`build_load_meta`) to the workers' side
-channel (`AsyncIOProc.recv_side_kv`).
+channel (`side_channel.WorkerSideChannel`).
 """
 
 import logging
-import pickle
 import queue
 import signal
 import threading
 import time
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -53,11 +53,16 @@ from atom.kv_transfer.disaggregation.multi.multi_connector import (
     MultiConnectorMetadata,
     MultiConnectorScheduler,
 )
-from atom.kv_transfer.offload import load_wait
+from atom.kv_transfer.offload import load_wait, side_channel
 from atom.kv_transfer.offload.mooncake_store import async_lookup
+from atom.kv_transfer.offload.side_channel import (
+    EngineSideChannel,
+    NoSideChannel,
+    WorkerSideChannel,
+)
 from atom.model_engine.sequence import Sequence, SequenceStatus, get_exit_sequence
 from atom.sampling_params import SamplingParams
-from atom.utils import get_open_zmq_ipc_path, init_exit_handler, make_zmq_socket
+from atom.utils import get_open_zmq_ipc_path, init_exit_handler
 
 with stubbed_aiter():
     from atom.model_engine import async_proc
@@ -102,12 +107,12 @@ def _midforward_engine(module, sched, sim, arrivals=(), *, on=True, **mgr_kwargs
             return "fwd"
         return rpc(name, *args, **kwargs)
 
-    def send_side_kv(meta):
+    def send(meta):
         rpc("process_kvconnector_output", meta)
         mgr.calls[-1] = "side"
 
-    mgr.call_func, mgr.send_side_kv, mgr.wake = call_func, send_side_kv, Mock()
-    mgr.side_kv_sockets, mgr.while_forward = ("rank 0",), None
+    mgr.call_func, mgr.wake, mgr.while_forward = call_func, Mock(), None
+    mgr.side_channel = SimpleNamespace(sockets=("rank 0",), send=send)
     mgr.reply_arrived = lambda: False
     sched.kv_connector.build_load_meta = sched.kv_connector.build_connector_meta
     if on:
@@ -300,7 +305,11 @@ def test_it_is_installed_only_where_it_can_act(engine_core, monkeypatch, caplog,
         enable_dwdp=False,
     )
     mgr = SimpleNamespace(
-        side_kv_sockets=() if what == "no side channel" else ("rank 0",),
+        side_channel=(
+            NoSideChannel()
+            if what == "no side channel"
+            else SimpleNamespace(sockets=("rank 0",))
+        ),
         while_forward=None,
         wake=Mock(),
     )
@@ -389,7 +398,8 @@ def test_a_pass_sends_the_real_store_load_and_leaves_the_save_to_the_step(
     engine = SimpleNamespace(
         scheduler=sched,
         runner_mgr=SimpleNamespace(
-            send_side_kv=sent.append, reply_arrived=lambda: False
+            side_channel=SimpleNamespace(send=sent.append),
+            reply_arrived=lambda: False,
         ),
         input_queue=queue.Queue(),
         pull_and_process_input_queue=lambda: sched.add(late),
@@ -498,160 +508,53 @@ def test_a_wake_runs_a_pass_while_a_forward_is_awaited_and_only_then():
     assert passes == [0, 1, 2]
 
 
-def _runner(**methods):
-    """A runner stand-in, with the flag the receiver reads."""
-    return SimpleNamespace(still_running=True, **methods)
+def _worker(**methods):
+    """A worker past its constructor, whose runner has `methods`."""
+    worker = object.__new__(AsyncIOProc)
+    worker.label, worker.still_running, worker.all_ranks_barrier = "rank 1", True, None
+    worker.runners = [SimpleNamespace(still_running=True, **methods)]
+    return worker
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(fail):
-    proc = object.__new__(AsyncIOProc)
-    proc.label, proc.still_running = "test-worker", True
-    proc._kv_meta_lock = threading.Lock()
-    seen = queue.Queue()
+@pytest.fixture
+def connect():
+    """`connect(worker)` opens its side channel; returns the engine's end and the
+    thread of the worker's."""
+    ctx, opened = zmq.Context(), []
 
-    def process_kvconnector_output(meta):
-        seen.put((meta, threading.current_thread().name, proc._kv_meta_lock.locked()))
-        if fail:
-            raise ValueError("submit failed")
+    def connect(worker):
+        addr, before = get_open_zmq_ipc_path(), set(threading.enumerate())
+        engine = EngineSideChannel(ctx, [addr])
+        opened.append((worker, engine))
+        worker.side_channel = WorkerSideChannel(worker, addr)
+        (receiver,) = set(threading.enumerate()) - before
+        return engine, receiver
 
-    proc.runners = [_runner(process_kvconnector_output=process_kvconnector_output)]
-    addr = get_open_zmq_ipc_path()
-    thread = threading.Thread(target=proc.recv_side_kv, args=(addr,), name="side-kv")
-    thread.start()
-    mgr = _manager()
-    ctx = zmq.Context()
-    mgr.side_kv_sockets = (make_zmq_socket(ctx, addr, zmq.PUSH, bind=True, linger=0),)
-    try:
-        mgr.send_side_kv({"load": 1})
-        assert seen.get(timeout=5) == ({"load": 1}, "side-kv", True)
-        # The RPC loop's own call takes the same lock; after a failure of the
-        # side channel it raises instead.
-        proc.all_ranks_barrier = None
-        proc.get_func = Mock(
-            side_effect=[("process_kvconnector_output", ["meta"]), ("exit", [])]
-        )
-        if fail:
-            thread.join(timeout=5)
-            with pytest.raises(RuntimeError, match="beside a forward") as err:
-                proc.busy_loop()
-            assert isinstance(err.value.__cause__, ValueError)
-        else:
-            proc.busy_loop()
-            assert seen.get(timeout=5) == ("meta", "MainThread", True)
-    finally:
-        proc.still_running = False
-        thread.join(timeout=5)
-        mgr.side_kv_sockets[0].close(linger=0)
-        ctx.term()
+    yield connect
+    for worker, engine in opened:
+        worker.still_running = False
+        engine.close()
+    ctx.term()
 
 
-class _WatchedProc(AsyncIOProc):
-    """Tells when its side channel thread waits for the rank to get further."""
+@pytest.fixture
+def waits(monkeypatch):
+    """Set by a load that waits for a forward; one that does not never sleeps."""
+    waits = threading.Event()
 
-    def __init__(self, label):
-        self.label, self.all_ranks_barrier = label, None
-        self.receiver, self.waiting, self.looks = None, threading.Event(), 0
-        self._side_kv, self.still_running = True, True
+    def sleep(seconds):
+        waits.set()
+        time.sleep(seconds)
 
-    @property
-    def _num_forwards(self):
-        if threading.current_thread() is self.receiver:
-            self.looks += 1
-            if self.looks == 2:  # a load that takes no wait reads it once
-                self.waiting.set()
-        return self.__dict__.get("forwards", 0)
-
-    @_num_forwards.setter
-    def _num_forwards(self, value):
-        self.__dict__["forwards"] = value
-
-
-def _side_channel(proc):
-    """``proc``'s receiver thread, and a manager that sends to it."""
-    addr = get_open_zmq_ipc_path()
-    # daemon: a receiver that fails to leave must fail the test, not hang the run
-    proc.receiver = threading.Thread(
-        target=proc.recv_side_kv, args=(addr,), daemon=True
-    )
-    mgr, ctx = _manager(), zmq.Context()
-    mgr.side_kv_sockets = (make_zmq_socket(ctx, addr, zmq.PUSH, bind=True, linger=0),)
-    return mgr, ctx
-
-
-def test_a_rank_ends_the_forward_that_rank_0_has_replied_for_first():
-    """Rank 0 replies for its TP group. A load sent then may go into a block or a slot
-    that the forward uses, and on a rank that still launches it nothing says so yet."""
-    done, inside, go_on = [], threading.Event(), threading.Event()
-
-    def forward(_batch):
-        inside.set()
-        assert go_on.wait(5)
-        done.append("forward")
-
-    proc = _WatchedProc("rank 1")
-    proc.runners = [_runner(forward=forward, process_kvconnector_output=done.append)]
-    calls = iter([("forward", ["batch"]), ("exit", [])])
-
-    def get_func():
-        call = next(calls)
-        if call[0] == "exit":  # told to exit only once the load has run
-            deadline = time.monotonic() + 5
-            while len(done) < 2 and time.monotonic() < deadline:
-                time.sleep(0.001)
-        return call
-
-    proc.get_func = get_func
-    mgr, ctx = _side_channel(proc)
-    loop = threading.Thread(target=proc.busy_loop)
-    try:
-        proc.receiver.start()
-        loop.start()
-        assert inside.wait(5)
-        mgr.outputs_queue.put_nowait("rank 0's reply")
-        mgr.call_func("forward", "batch", wait_out=True)
-        mgr.send_side_kv("load")
-        assert proc.waiting.wait(5)
-        assert done == []
-        go_on.set()
-        deadline = time.monotonic() + 5
-        while len(done) < 2 and time.monotonic() < deadline:
-            time.sleep(0.001)
-        assert done == ["forward", "load"]
-    finally:
-        go_on.set()
-        proc.still_running = False
-        loop.join(timeout=5)
-        proc.receiver.join(timeout=5)
-        mgr.side_kv_sockets[0].close(linger=0)
-        ctx.term()
-
-
-def test_a_receiver_waiting_for_a_forward_leaves_at_shutdown():
-    done = []
-    proc = _WatchedProc("rank 1")
-    proc.runners = [_runner(process_kvconnector_output=done.append)]
-    mgr, ctx = _side_channel(proc)
-    mgr.outputs_queue.put_nowait("rank 0's reply")
-    mgr.call_func("forward", "batch", wait_out=True)  # replied for, never run here
-    try:
-        proc.receiver.start()
-        mgr.send_side_kv("load")
-        assert proc.waiting.wait(5)
-        proc.still_running = False
-        proc.receiver.join(timeout=5)
-        assert not proc.receiver.is_alive() and done == []
-    finally:
-        proc.still_running = False
-        mgr.side_kv_sockets[0].close(linger=0)
-        ctx.term()
+    monkeypatch.setattr(side_channel, "time", SimpleNamespace(sleep=sleep))
+    return waits
 
 
 class _WatchedLock:
-    """Tells when a thread comes to take it."""
+    """Tells when a thread comes to take `lock`."""
 
-    def __init__(self):
-        self.lock, self.wanted = threading.Lock(), threading.Event()
+    def __init__(self, lock):
+        self.lock, self.wanted = lock, threading.Event()
 
     def __enter__(self):
         self.wanted.set()
@@ -661,126 +564,84 @@ class _WatchedLock:
         self.lock.release()
 
 
-def test_a_load_waiting_for_the_lock_is_dropped_at_shutdown():
-    done = []
-    proc = _WatchedProc("rank 1")
-    proc.runners = [_runner(process_kvconnector_output=done.append)]
-    proc._kv_meta_lock = lock = _WatchedLock()
-    mgr, ctx = _side_channel(proc)
-    try:
-        with lock.lock:  # as the RPC loop holds it
-            proc.receiver.start()
-            mgr.send_side_kv("load")
-            assert lock.wanted.wait(5)
-            proc.still_running = False
-        proc.receiver.join(timeout=5)
-        assert not proc.receiver.is_alive() and done == []
-    finally:
-        proc.still_running = False
-        mgr.side_kv_sockets[0].close(linger=0)
-        ctx.term()
+@pytest.mark.parametrize("fail", [False, True])
+def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(connect, fail):
+    seen = queue.Queue()
 
+    def process_kvconnector_output(meta):
+        locked = worker.side_channel._lock.locked()
+        seen.put((meta, threading.current_thread(), locked))
+        if fail:
+            raise ValueError("submit failed")
 
-def test_a_load_sent_while_a_forward_is_awaited_does_not_wait_for_it():
-    mgr, sent = _manager(), []
-    mgr.side_kv_sockets = (SimpleNamespace(send=sent.append),)
-    for func_name in ("get_num_blocks", "dummy_execution", "forward"):
-        mgr.outputs_queue.put_nowait("an earlier reply")
-        mgr.call_func(func_name, "batch", wait_out=True)
-    mgr.while_forward = lambda: mgr.send_side_kv("load")
-    mgr.wake()  # runs the pass before the third reply is read
-    mgr.outputs_queue.put_nowait("third reply")
-    mgr.call_func("forward", "batch", wait_out=True)
-    assert [pickle.loads(payload) for payload in sent] == [(2, "load")]
-
-
-def test_a_rank_counts_every_forward_it_runs():
-    """A forward is counted before its reply leaves, and no other call is."""
-    proc, counted = object.__new__(AsyncIOProc), []
-    proc.label, proc.all_ranks_barrier = "rank 0", None
-    proc._side_kv = True
-    proc.primary_output = SimpleNamespace(
-        send=lambda _reply: counted.append(proc._num_forwards)
+    worker = _worker(process_kvconnector_output=process_kvconnector_output)
+    engine, receiver = connect(worker)
+    engine.send({"load": 1})
+    assert seen.get(timeout=5) == ({"load": 1}, receiver, True)
+    # The RPC loop's own call takes the same lock; after a failure of the
+    # side channel it raises instead.
+    worker.get_func = Mock(
+        side_effect=[("process_kvconnector_output", ["meta"]), ("exit", [])]
     )
-    proc.kv_output = None
-    calls = ("freeze_gc_heap", "dummy_execution", "forward")
-    proc.runners = [SimpleNamespace(**dict.fromkeys(calls, lambda: "reply"))]
-    proc.get_func = Mock(side_effect=[(call, []) for call in (*calls, "exit")])
-    proc.busy_loop()
+    if fail:
+        receiver.join(timeout=5)
+        with pytest.raises(RuntimeError, match="beside a forward") as err:
+            worker.busy_loop()
+        assert isinstance(err.value.__cause__, ValueError)
+    else:
+        worker.busy_loop()
+        assert seen.get(timeout=5) == ("meta", threading.main_thread(), True)
+
+
+def test_a_rank_counts_every_forward_it_runs(connect):
+    """A forward is counted before its reply leaves, and no other call is."""
+    calls, counted = ("freeze_gc_heap", "dummy_execution", "forward"), []
+    worker = _worker(**dict.fromkeys(calls, lambda: "reply"))
+    connect(worker)
+    worker.primary_output = SimpleNamespace(
+        send=lambda _reply: counted.append(worker.side_channel._num_forwards)
+    )
+    worker.kv_output = None
+    worker.get_func = Mock(side_effect=[(call, []) for call in (*calls, "exit")])
+    worker.busy_loop()
     assert counted == [0, 1, 2]
 
 
-@pytest.mark.parametrize("side_kv_addr", [None, "ipc://side"])
-def test_a_worker_built_with_a_side_channel_counts_and_reads_it(
-    monkeypatch, side_kv_addr
-):
-    """Counter, lock and receiver follow the constructor's `side_kv_addr`."""
-    for name in (
-        "MessageQueue",
-        "PushSender",
-        "cap_worker_threads",
-        "init_exit_handler",
-        "local_device_index",
-        "maybe_attach_gc_debug_callback",
-        "numa_bind_to_node",
-        "quick_reduce_int4",
-        "fly_ar_pull_default",
-        "resolve_obj_by_qualname",
-        "set_process_title",
-        "setup_model_runner_process",
-        "tune_gc",
-    ):
-        monkeypatch.setattr(async_proc, name, Mock())
-    monkeypatch.setattr("atom.utils.enable_orphan_reaping", Mock())
-    monkeypatch.setattr("atexit.register", Mock())
-    monkeypatch.setattr(async_proc.threading, "Thread", thread := Mock())
-    monkeypatch.setattr(AsyncIOProc, "busy_loop", Mock())
-    config = SimpleNamespace(master_addr="", port=0, mono_poll_sleep_units=None)
-    proc = AsyncIOProc(
-        "rank 0",
-        None,
-        0,
-        "Runner",
-        0,
-        None,
-        None,
-        config,
-        rpc_output_addr="",
-        side_kv_addr=side_kv_addr,
-    )
-    assert proc._side_kv is bool(side_kv_addr)
-    assert isinstance(proc._kv_meta_lock, type(threading.Lock())) is bool(side_kv_addr)
-    assert [c.kwargs["target"] for c in thread.call_args_list] == (
-        [proc.recv_side_kv] if side_kv_addr else []
-    )
-
-
-def test_a_load_is_not_run_once_the_exit_rpc_closes_the_runners():
+@pytest.mark.parametrize(
+    "stop, sent", [("process", "before"), ("exit RPC", "before"), ("exit RPC", "after")]
+)
+def test_no_load_starts_once_the_worker_stops(connect, waits, stop, sent):
     done = []
-    proc = _WatchedProc("rank 1")
-    proc.runners = [
-        _runner(
-            process_kvconnector_output=done.append, exit=lambda: done.append("exit")
-        )
-    ]
-    proc.get_func = Mock(return_value=("exit", []))
-    mgr, ctx = _side_channel(proc)
-    mgr.outputs_queue.put_nowait("rank 0's reply")
-    mgr.call_func("forward", "batch", wait_out=True)  # replied for, never run here
-    try:
-        proc.receiver.start()
-        mgr.send_side_kv("load")
-        assert proc.waiting.wait(5)
-        proc.busy_loop()
-        proc.receiver.join(timeout=5)
-        assert not proc.receiver.is_alive() and done == ["exit"]
-    finally:
-        proc.still_running = False
-        mgr.side_kv_sockets[0].close(linger=0)
-        ctx.term()
+    worker = _worker(process_kvconnector_output=done.append)
+    engine, receiver = connect(worker)
+    if sent == "before":
+        engine.after_reply("forward")  # which this rank never runs
+        engine.send("load")
+        assert waits.wait(5)
+    if stop == "process":
+        worker.still_running = False
+    else:
+        worker.side_channel.before_rpc("exit")
+    if sent == "after":
+        engine.send("load")
+    receiver.join(timeout=5)
+    assert not receiver.is_alive() and done == []
 
 
-def test_the_exit_rpc_waits_for_a_running_load():
+def test_a_load_waiting_for_the_lock_is_dropped_at_shutdown(connect):
+    done = []
+    worker = _worker(process_kvconnector_output=done.append)
+    engine, receiver = connect(worker)
+    lock = worker.side_channel._lock = _WatchedLock(worker.side_channel._lock)
+    with lock.lock:  # as the RPC loop holds it
+        engine.send("load")
+        assert lock.wanted.wait(5)
+        worker.still_running = False
+    receiver.join(timeout=5)
+    assert not receiver.is_alive() and done == []
+
+
+def test_the_exit_rpc_waits_for_a_running_load(connect):
     order, started, release = [], threading.Event(), threading.Event()
 
     def load(meta):
@@ -788,53 +649,25 @@ def test_the_exit_rpc_waits_for_a_running_load():
         release.wait(5)
         order.append(meta)
 
-    proc = _WatchedProc("rank 1")
-    proc.runners = [
-        _runner(process_kvconnector_output=load, exit=lambda: order.append("exit"))
-    ]
-    proc._kv_meta_lock = lock = _WatchedLock()
-    proc.get_func = Mock(return_value=("exit", []))
-    mgr, ctx = _side_channel(proc)
-    loop = threading.Thread(target=proc.busy_loop, daemon=True)
-    try:
-        proc.receiver.start()
-        mgr.send_side_kv("load")
-        assert started.wait(5)
-        mgr.send_side_kv("a queued load")
-        lock.wanted.clear()
-        loop.start()
-        assert lock.wanted.wait(5)  # the exit request, behind the running load
-        assert proc._side_kv_closed and order == []  # so no next load can start
-        release.set()
-        loop.join(timeout=5)
-        proc.receiver.join(timeout=5)
-        assert order == ["load", "exit"]
-    finally:
-        release.set()
-        proc.still_running = False
-        mgr.side_kv_sockets[0].close(linger=0)
-        ctx.term()
+    worker = _worker(process_kvconnector_output=load, exit=lambda: order.append("exit"))
+    worker.get_func = Mock(return_value=("exit", []))
+    engine, receiver = connect(worker)
+    lock = worker.side_channel._lock = _WatchedLock(worker.side_channel._lock)
+    engine.send("load")
+    assert started.wait(5)
+    engine.send("a queued load")
+    lock.wanted.clear()
+    loop = threading.Thread(target=worker.busy_loop, daemon=True)
+    loop.start()
+    assert lock.wanted.wait(5)  # the exit request, behind the running load
+    assert worker.side_channel._closed and order == []  # so no next load can start
+    release.set()
+    loop.join(timeout=5)
+    receiver.join(timeout=5)
+    assert order == ["load", "exit"]
 
 
-def test_a_load_that_arrives_after_the_exit_rpc_is_dropped():
-    done = []
-    proc = _WatchedProc("rank 1")
-    proc.runners = [_runner(process_kvconnector_output=done.append, exit=lambda: None)]
-    proc.get_func = Mock(return_value=("exit", []))
-    mgr, ctx = _side_channel(proc)
-    try:
-        proc.receiver.start()
-        proc.busy_loop()
-        mgr.send_side_kv("load")
-        proc.receiver.join(timeout=5)
-        assert not proc.receiver.is_alive() and done == []
-    finally:
-        proc.still_running = False
-        mgr.side_kv_sockets[0].close(linger=0)
-        ctx.term()
-
-
-def test_a_load_is_not_run_on_a_runner_that_sigterm_closed(monkeypatch):
+def test_a_load_is_not_run_on_a_runner_that_sigterm_closed(connect, waits, monkeypatch):
     """SIGTERM calls the runner's `exit` alone; the forward it lands in still returns."""
     with atom_without_aiter() as load:
         mr = load("atom.model_engine.model_runner")
@@ -848,45 +681,135 @@ def test_a_load_is_not_run_on_a_runner_that_sigterm_closed(monkeypatch):
     class Runner:
         label, exit = "rank 1", mr.ModelRunner.exit
         vision_embeddings, structured_compile_executor = {}, None
+        process_kvconnector_output = staticmethod(done.append)
 
-        def forward(self, _batch):
+        def forward(self):
             assert signal.getsignal(signal.SIGTERM) != handlers[signal.SIGTERM]
             signal.raise_signal(signal.SIGTERM)
 
-        def process_kvconnector_output(self, meta):
-            done.append(meta)
-
-    proc = _WatchedProc("rank 1")
-    proc.runners = [Runner()]
+    worker = _worker()
+    worker.runners = [Runner()]
     # The loop ends on the second request, without the exit RPC.
-    proc.get_func = Mock(side_effect=[("forward", ["batch"]), EOFError])
-    mgr, ctx = _side_channel(proc)
-    mgr.outputs_queue.put_nowait("rank 0's reply")
-    mgr.call_func("forward", "batch", wait_out=True)
+    worker.get_func = Mock(side_effect=[("forward", []), EOFError])
     try:
-        init_exit_handler(proc.runners[0])
-        proc.receiver.start()
-        mgr.send_side_kv("load")
-        assert proc.waiting.wait(5)
+        init_exit_handler(worker.runners[0])
+        engine, receiver = connect(worker)
+        engine.after_reply("forward")
+        engine.send("load")
+        assert waits.wait(5)
         with pytest.raises(EOFError):
-            proc.busy_loop()
-        proc.receiver.join(timeout=5)
-        assert not proc.receiver.is_alive() and done == []
+            worker.busy_loop()
     finally:
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
-        proc.still_running = False
-        mgr.side_kv_sockets[0].close(linger=0)
-        ctx.term()
+    receiver.join(timeout=5)
+    assert not receiver.is_alive() and done == []
 
 
-def test_without_a_side_channel_no_forward_is_counted():
-    mgr = _manager()
-    mgr.outputs_queue.put_nowait("reply")
-    mgr.call_func("forward", "batch", wait_out=True)
-    proc = object.__new__(AsyncIOProc)
-    proc.label, proc.all_ranks_barrier = "rank 1", None
-    proc.runners = [SimpleNamespace(forward=lambda: None)]
-    proc.get_func = Mock(side_effect=[("forward", []), ("exit", [])])
-    proc.busy_loop()
-    assert (mgr._num_forwards, proc._num_forwards) == (0, 0)
+# -- a manager and its workers together ----------------------------------------
+
+
+@pytest.fixture
+def start_engine(monkeypatch):
+    """`start_engine(runner)`: a manager and its two workers, each from its own
+    constructor. A worker is a thread here, without what sets its process up, and
+    only the side channel has sockets."""
+    rpcs, replies, sides = (queue.Queue(), queue.Queue()), queue.Queue(), []
+
+    def started(side):
+        side.still_running = True
+        sides.append(side)
+
+    context = Mock(Process=partial(threading.Thread, daemon=True))
+    stubs = {
+        "MessageQueue": Mock(
+            return_value=Mock(enqueue=lambda msg: [rpc.put(msg) for rpc in rpcs]),
+            create_from_handle=lambda _, rank: Mock(dequeue=rpcs[rank].get),
+        ),
+        "PushSender": lambda _addr: Mock(send=replies.put),
+        "cap_worker_threads": Mock(),
+        "get_mp_context": lambda: context,
+        "init_exit_handler": started,
+        "local_device_index": Mock(),
+        "numa_bind_to_node": Mock(),
+        "quick_reduce_int4": Mock(),
+        "set_process_title": Mock(),
+        "setup_model_runner_process": Mock(),
+        "shutdown_all_processes": Mock(),
+    }
+    for name, stub in stubs.items():
+        monkeypatch.setattr(async_proc, name, stub)
+    for name in ("output", "kv_output", "rpc_output"):
+        monkeypatch.setattr(AsyncIOProcManager, f"process_{name}_sockets", Mock())
+    monkeypatch.setattr(AsyncIOProcManager, "monitor_procs", Mock())
+    monkeypatch.setattr("atom.utils.enable_orphan_reaping", Mock())
+    monkeypatch.setattr("atexit.register", Mock())
+    monkeypatch.setenv("ATOM_OFFLOAD_MIDFORWARD_LOAD", "1")
+
+    def start(runner):
+        monkeypatch.setattr(async_proc, "resolve_obj_by_qualname", lambda _: runner)
+        config = Mock(enable_dwdp=False, parallel_config=None)
+        AsyncIOProcManager(Mock(), 2, "Runner", config).outputs_queue = replies
+        return sides
+
+    yield start
+    mgr, *workers = sides
+    mgr.call_func("exit")
+    mgr.exit()
+    for worker in workers:
+        worker.still_running = False
+    mgr.zmq_ctx.destroy(linger=0)
+
+
+def test_a_rank_ends_the_forward_that_rank_0_has_replied_for_first(start_engine, waits):
+    """Rank 0 replies for its TP group. A load sent then may go into a block or a slot
+    that the forward uses, and on a rank that still launches it nothing says so yet."""
+    ran, go_on = (queue.Queue(), queue.Queue()), threading.Event()
+
+    def runner(rank, _config):
+        def forward():
+            assert rank == 0 or go_on.wait(5)
+            ran[rank].put("forward")
+            return "reply"
+
+        return SimpleNamespace(
+            still_running=True,
+            get_num_blocks=lambda: "reply",
+            dummy_execution=lambda: "reply",
+            forward=forward,
+            process_kvconnector_output=ran[rank].put,
+        )
+
+    mgr = start_engine(runner)[0]
+    for rpc in ("get_num_blocks", "dummy_execution", "forward"):  # two forwards
+        mgr.call_func(rpc, wait_out=True)
+    mgr.side_channel.send("load")
+    assert [ran[0].get(timeout=5) for _ in range(2)] == ["forward", "load"]
+    assert waits.wait(5) and ran[1].empty()
+    go_on.set()
+    assert [ran[1].get(timeout=5) for _ in range(2)] == ["forward", "load"]
+    mgr.call_func("exit")
+    mgr.exit()
+    assert all(sock.closed for sock in mgr.side_channel.sockets)
+
+
+def test_a_load_sent_while_a_forward_is_awaited_does_not_wait_for_it(start_engine):
+    def runner(_rank, _config):
+        loaded = threading.Event()
+        return SimpleNamespace(
+            still_running=True,
+            forward=lambda: loaded.wait(5),
+            process_kvconnector_output=lambda _meta: loaded.set(),
+        )
+
+    mgr = start_engine(runner)[0]
+    mgr.while_forward = lambda: mgr.side_channel.send("load")
+    mgr.wake()  # runs the pass before the reply is read
+    assert mgr.call_func("forward", wait_out=True)
+
+
+def test_without_the_switch_there_is_no_side_channel(start_engine, monkeypatch):
+    monkeypatch.delenv("ATOM_OFFLOAD_MIDFORWARD_LOAD")
+    sides = start_engine(lambda *_: SimpleNamespace(forward=lambda: "reply"))
+    assert sides[0].call_func("forward", wait_out=True) == "reply"
+    assert {type(side.side_channel) for side in sides} == {NoSideChannel}
