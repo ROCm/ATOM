@@ -21,7 +21,18 @@ def _supports_selection(rows, width):
 
 @pytest.fixture(scope="module")
 def modules():
-    with atom_without_aiter() as load:
+    with atom_without_aiter() as load, pytest.MonkeyPatch.context() as patch:
+        # Model an AITER with the existing launch/selection APIs but no optional
+        # shape query. Importing either model module must not resolve that name.
+        qsa = load("aiter.ops.qsa")
+        for name in (
+            "qsa_sparse_prefill",
+            "qsa_sparse_prefill_supports_selection",
+            "qsa_sparse_prefill_widths",
+        ):
+            patch.setattr(qsa, name, getattr(qsa, name))
+        patch.delattr(qsa, "__getattr__", raising=False)
+        patch.delattr(qsa, "qsa_sparse_prefill_supports_shape", raising=False)
         yield SimpleNamespace(
             qsa_attention=load("atom.model_ops.qwen4_exp.qsa_attention"),
             attn=load("atom.model_ops.attentions.qwen4_exp_attn"),
@@ -96,6 +107,12 @@ def flydsl(modules, monkeypatch):
     monkeypatch.setattr(
         qa, "qsa_sparse_prefill_supports_selection", _supports_selection
     )
+    monkeypatch.setattr(
+        qa.aiter_qsa,
+        "qsa_sparse_prefill_supports_shape",
+        lambda *shape: True,
+        raising=False,
+    )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(
         qa,
@@ -143,6 +160,70 @@ def test_unsupported_layer_falls_back(modules, flydsl, overrides):
     qsa = _qsa(modules)
     assert _attend(modules, _layer(**overrides), qsa) is None
     assert flydsl == [] and qsa.flydsl_prefill.indices is None
+
+
+@pytest.mark.parametrize("heads, kv_heads", [(16, 2), (8, 1)])
+def test_aiter_shape_refusal_keeps_native_without_layout(
+    modules, monkeypatch, caplog, heads, kv_heads
+):
+    """AITER's False is authoritative even for an otherwise eligible layer.
+
+    Check the consumer's decision, reason and allocations, not the kernel's
+    geometry rules. Distinct arguments make an accidental permutation fail.
+    """
+    qa = modules.qsa_attention
+    monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "1")
+    monkeypatch.setattr(qa, "qsa_sparse_prefill_widths", lambda: WIDTHS)
+
+    def refuse(num_heads, num_kv_heads, head_dim):
+        assert (num_heads, num_kv_heads, head_dim) == (heads, kv_heads, 256)
+        return False
+
+    def unexpected_layout(*args, **kwargs):
+        pytest.fail("a rejected shape must not construct a FlyDSL selection layout")
+
+    monkeypatch.setattr(
+        qa.aiter_qsa, "qsa_sparse_prefill_supports_shape", refuse, raising=False
+    )
+    monkeypatch.setattr(qa, "qsa_selection_widths", unexpected_layout)
+    qa.log_flydsl_fallback.cache_clear()
+    layer, qsa = _layer(num_heads=heads, num_kv_heads=kv_heads), _qsa(modules)
+    query = torch.zeros(TOKENS, heads, 256, dtype=torch.bfloat16)
+    with caplog.at_level("WARNING"):
+        for _ in range(2):
+            assert _attend(modules, layer, qsa, query) is None
+    plan = qsa.flydsl_prefill
+    reason = (
+        f"per-rank head shape {heads} q / {kv_heads} kv heads "
+        "x 256 is not supported by aiter"
+    )
+    assert plan.laid_out and not plan.ready and plan.reason == reason
+    assert plan.indices is plan.width is plan.query_lens is plan.prefix_lens is None
+    assert qsa.context_slots is None
+    assert len(_warnings(caplog)) == 1 and reason in _warnings(caplog)[0]
+
+
+@pytest.mark.parametrize("native, flag", [(True, "1"), (False, "0")])
+def test_unused_prefill_needs_no_shape_api(modules, monkeypatch, native, flag):
+    """The module fixture has no shape query, as in a pre-feature AITER build."""
+    monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", flag)
+    qsa = _qsa(modules)
+    if native:
+        qsa.host_lens = None
+    assert _attend(modules, _layer(), qsa) is None
+    plan = qsa.flydsl_prefill
+    assert not plan.ready and not plan.laid_out
+    assert plan.indices is plan.width is None
+
+
+def test_enabled_prefill_requires_shape_api(modules, monkeypatch):
+    """Using the feature with an older dependency fails, rather than hiding it."""
+    monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "1")
+    monkeypatch.setattr(
+        modules.qsa_attention, "qsa_sparse_prefill_widths", lambda: WIDTHS
+    )
+    with pytest.raises(AttributeError, match="qsa_sparse_prefill_supports_shape"):
+        _attend(modules, _layer(), _qsa(modules))
 
 
 def test_selection_over_aiter_byte_limit_falls_back(modules, flydsl):

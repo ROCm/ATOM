@@ -41,6 +41,7 @@ from types import SimpleNamespace
 
 import aiter
 import torch
+from aiter.ops import qsa as aiter_qsa
 from aiter.ops.qsa import (
     qsa_sparse_prefill,
     qsa_sparse_prefill_supports_selection,
@@ -155,10 +156,12 @@ def flydsl_fallback_reason(
         return "aiter's FlyDSL QSA prefill does not run on this GPU"
     if compress_ratio != 4 or token_topk + 3 not in widths:
         return f"indexer compress ratio {compress_ratio} / budget {token_topk}"
-    if num_kv_heads != 1 or num_heads not in (12, 6, 3) or head_dim != 256:
+    if not aiter_qsa.qsa_sparse_prefill_supports_shape(
+        num_heads, num_kv_heads, head_dim
+    ):
         return (
             f"per-rank head shape {num_heads} q / {num_kv_heads} kv heads "
-            f"x {head_dim} (needs 12, 6 or 3 q / 1 kv x 256)"
+            f"x {head_dim} is not supported by aiter"
         )
     return None
 
@@ -228,16 +231,13 @@ class _FlyDSLPrefill:
         self.laid_out = False
         self.reason = self.width = self.query_lens = self.prefix_lens = None
         self.indices = None
-        if not envs.ATOM_QSA_FLYDSL_ATTN:
+        if not envs.ATOM_QSA_FLYDSL_ATTN or qsa.host_lens is None:
+            # Native serving, verify and warmup do not use this optional API.
             return
         # The prefixed path reads raw cache rows; the kernel takes BF16 only.
         reason = flydsl_fallback_reason(
             ratio, topk, heads, kv_heads, head_dim, kv_bf16=kv_bf16
         )
-        if reason is None and qsa.host_lens is None:
-            # Not laid out for FlyDSL (target verify, warmup, ATOM's own
-            # runner); the SGLang bridge logs its own reasons for skipping.
-            return
         self.laid_out = True
         if reason is None:
             selection_width = qsa_selection_widths(

@@ -1395,8 +1395,11 @@ def test_flydsl_prefill_layout_falls_back_unless_tokens_are_the_extends(
 
 
 def _flydsl_gate_env(monkeypatch, tp=4, arch=True):
-    """Flag on, `tp` ranks, `arch` for a GPU aiter's FlyDSL QSA prefill runs
-    on; returns the layer module."""
+    """Simulate availability independently of the live GPU for Flash layouts.
+
+    The shape verdict covers only this fixture's TP1/2/4/8 inputs; unsupported
+    34Q/2KV remains rejected for the fallback-log test.
+    """
     qsa_attention = pytest.importorskip(
         "atom.model_ops.qwen4_exp.qsa_attention", exc_type=ImportError
     )
@@ -1405,6 +1408,13 @@ def _flydsl_gate_env(monkeypatch, tp=4, arch=True):
     monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "1")
     widths = (1027, 2051, 3075, 4099) if arch else ()
     monkeypatch.setattr(qsa_attention, "qsa_sparse_prefill_widths", lambda: widths)
+    monkeypatch.setattr(
+        qsa_attention.aiter_qsa,
+        "qsa_sparse_prefill_supports_shape",
+        lambda heads, kv_heads, head_dim: arch
+        and (heads, kv_heads, head_dim)
+        in {(24, 2, 256), (12, 1, 256), (6, 1, 256), (3, 1, 256)},
+    )
     monkeypatch.setattr(
         parallel_state, "get_tensor_model_parallel_world_size", lambda: tp
     )
@@ -1426,7 +1436,7 @@ _FLASH_CONFIG = SimpleNamespace(
         ("1", True, torch.bfloat16, 4, 2048, 4, True),
         ("1", True, torch.bfloat16, 4, 2048, 2, True),  # 12 q heads per rank
         ("1", True, torch.bfloat16, 4, 2048, 8, True),  # 3 q heads per rank
-        ("1", True, torch.bfloat16, 4, 2048, 1, False),  # 24 q / 2 kv heads
+        ("1", True, torch.bfloat16, 4, 2048, 1, True),  # 24 q / 2 kv heads (GQA=12)
         ("1", True, None, 4, 4096, 4, False),  # dtype unreadable: native
         ("0", True, torch.bfloat16, 4, 2048, 4, False),  # flag off
         ("1", False, torch.bfloat16, 4, 2048, 4, False),  # aiter: not this GPU
@@ -1451,12 +1461,17 @@ def test_flydsl_layout_built_only_when_the_kernel_can_run(
 def test_flydsl_layout_logs_each_fallback_reason_once(monkeypatch, caplog):
     """With the flag on, a fallback names its reason in the log, once."""
     _flydsl_gate_env(monkeypatch, tp=1)
+    unsupported = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            num_attention_heads=34, num_key_value_heads=2, head_dim=256
+        )
+    )
     batch = SimpleNamespace(token_to_kv_pool=SimpleNamespace(dtype=torch.bfloat16))
     with caplog.at_level("WARNING"):
         for _ in range(3):
-            assert not _flydsl_layout_needed(batch, _FLASH_CONFIG, 4, 2048)
+            assert not _flydsl_layout_needed(batch, unsupported, 4, 2048)
     reasons = [r.getMessage() for r in caplog.records if "native kernel" in r.message]
-    assert len(reasons) == 1 and "24 q / 2 kv heads" in reasons[0]
+    assert len(reasons) == 1 and "34 q / 2 kv heads" in reasons[0]
 
 
 @pytest.mark.parametrize(

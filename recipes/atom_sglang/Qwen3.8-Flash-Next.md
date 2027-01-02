@@ -10,8 +10,17 @@ pins SGLang v0.5.23. The plugin's full-attention backend imports the 0.5.23
 kernel layout (`sglang.kernels.ops.attention.kv_indices` and friends), so this
 integration requires SGLang 0.5.23; upstream recognizes `qwen4_exp`, and the recognition patch adds only
 the MTP draft-arch and HC-width adapters.
-The bundled AITER must include [ROCm/aiter#8083](https://github.com/ROCm/aiter/pull/8083)
-(`db870a851` or later), which provides the QSA support queries used by ATOM.
+Using the default FlyDSL QSA prefill requires AITER's shape capability query
+[`qsa_sparse_prefill_supports_shape(num_heads, num_kv_heads, head_dim)`](https://github.com/ROCm/aiter/pull/10351),
+in addition to the selection queries from
+[ROCm/aiter#8083](https://github.com/ROCm/aiter/pull/8083).
+`db870a851` alone does not provide the shape query. The query is resolved only
+when evaluating FlyDSL prefill eligibility; native ATOM serving and
+`ATOM_QSA_FLYDSL_ATTN=0` do not require it. Enabling the feature with a dependency
+that lacks this API raises an error, not a silent fallback. AITER decides
+supported head geometry; this includes Flash TP1 (24 Q / 2 KV heads, D256)
+for BF16 eager prefill. The KV-format, budget, compression-ratio, host-layout
+and runtime gates still apply.
 
 `Qwen4ExpForConditionalGeneration` is 48 layers: 36 Gated-DeltaNet and 12 QSA
 (query-sparse, 2048-token budget) attention layers, 4-stream
