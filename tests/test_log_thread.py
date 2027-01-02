@@ -132,6 +132,27 @@ def test_no_line_overtakes_a_queued_one_at_exit(log):
     assert time.monotonic() - start < 4
 
 
+def test_a_line_another_thread_is_queueing_at_exit_is_written(log):
+    logger, handler, stream = log
+    logger.info("zero")
+    assert stream.writing.wait(10)
+    queueing, enqueue = threading.Event(), handler.enqueue
+
+    def slowly(record):
+        queueing.set()
+        stream.open.set()
+        time.sleep(0.3)  # meanwhile the exit ends the writer
+        enqueue(record)
+
+    handler.enqueue = slowly
+    other = threading.Thread(target=logger.info, args=("late",))
+    other.start()
+    assert queueing.wait(10)
+    handler._at_exit()
+    other.join()
+    assert stream.text == "zero\nlate\n"
+
+
 def _child(path):
     logger = logging.getLogger("child")
     logger.setLevel("INFO")
@@ -160,7 +181,12 @@ def test_the_switch_and_the_last_lines_of_a_process():
     for flag, kind in (("1", "ThreadedConsoleHandler"), ("", "StreamHandler")):
         out = subprocess.check_output(
             [sys.executable, "-c", code],
-            env={**os.environ, "ATOM_LOG_THREAD": flag},
+            env={
+                **os.environ,
+                "ATOM_LOG_THREAD": flag,
+                "ATOM_LOG_LEVEL": "INFO",
+                "ATOM_LOG_MORE": "0",
+            },
             stderr=subprocess.STDOUT,
             text=True,
         )
