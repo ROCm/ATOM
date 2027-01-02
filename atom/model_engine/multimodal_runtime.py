@@ -18,12 +18,26 @@ def multimodal_cache_seed(data):
 
     Include layout as well as values: an identical patch buffer arranged into
     different image grids need not produce the same language embeddings.
+
+    Only the image spans' slice of ``token_types`` enters the digest. The
+    entries outside the spans are the text around the images, which the
+    prompt's own tokens already key; hashing them too gave every longer prompt
+    over the same images a new seed, so each turn of a conversation that
+    holds an image missed its own cached prefix.
     """
     digest = hashlib.blake2b(digest_size=8, person=b"ATOM-media-v1")
+    spans = data.get("embedding_spans", ())
     for name in ("pixel_values", "image_grid_thw", "token_types"):
         value = data.get(name)
         if value is None:
             continue
+        if name == "token_types" and spans:
+            parts = [value[start : start + length] for start, length in spans]
+            value = (
+                torch.cat(parts)
+                if isinstance(value, torch.Tensor)
+                else np.concatenate(parts)
+            )
         if hasattr(value, "detach"):
             value = value.detach().cpu().contiguous()
             digest.update(str((value.dtype, tuple(value.shape))).encode())
