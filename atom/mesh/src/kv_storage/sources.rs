@@ -53,7 +53,7 @@ impl OffloadReport {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageSourceConfig {
-    /// The source's name in `/kv_storage/sources` and in the metrics.
+    /// The source's name in `/kv_storage/sources`.
     pub id: String,
     /// The model whose workers read the store.
     pub model: String,
@@ -96,10 +96,15 @@ fn without_userinfo(admin: &str) -> String {
 /// Why the lookup cannot ask the admin service at `admin`, if it cannot. It asks
 /// `{admin}/batch_query_keys?keys=...` with no credentials: the URL is parsed whole, and
 /// one with a user or password, a query or a fragment is refused. An http(s) URL that
-/// names no host does not parse. The reason never repeats the URL.
+/// names no host does not parse. The request is built from the URL as declared: one
+/// with a space or a control character, which the parser drops and the request keeps,
+/// is refused. The reason never repeats the URL.
 fn check_admin(admin: &str) -> Result<(), &'static str> {
     if !(admin.starts_with("http://") || admin.starts_with("https://")) {
         return Err("must be an http(s) URL");
+    }
+    if admin.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err("must not hold a space or a control character");
     }
     let url = url::Url::parse(admin).map_err(|_| "is not a URL")?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -650,6 +655,24 @@ mod tests {
         }
     }
 
+    /// A worker that serves another model now reads no store of the model it served
+    /// before. A store the workers report stays for its other readers, and goes with
+    /// its last one.
+    #[test]
+    fn a_worker_that_serves_another_model_leaves_the_store_it_reported() {
+        let sources = StorageSources::new(9003, Duration::from_millis(3), Default::default());
+        let own = store("atomkv1-0123456789abcdef01234567", &["10.0.0.1:50051"]);
+        sources.add("http://a:8000", "m", &own);
+        sources.add("http://b:8000", "m", &own);
+        let readers = || listed(&sources).first().map(|read| read.2.join(" "));
+        sources.leave_other_models("http://a:8000", "m");
+        assert_eq!(readers().unwrap(), "http://a:8000 http://b:8000");
+        sources.leave_other_models("http://a:8000", "n");
+        assert_eq!(readers().unwrap(), "http://b:8000");
+        sources.leave_other_models("http://b:8000", "n");
+        assert_eq!(readers(), None);
+    }
+
     /// vLLM's connector's keys of blocks of 16 under `key_prefix`.
     fn block_rule(key_prefix: &str) -> VllmBlockRule {
         VllmBlockRule::try_from(VllmBlockRuleConfig {
@@ -775,6 +798,7 @@ mod tests {
             (admins(65), Some("must list 1 to 64")),
             (one("10.0.0.9:9003"), Some("must be an http(s) URL")),
             (one("http://:9003"), Some("is not a URL")),
+            (one("http://10.0.0.9:9003 "), Some("hold a space")),
             (one(secret), Some("carry a user")),
             (one("http://10.0.0.9:9003?keys=a"), Some("carry a query")),
             (one("http://10.0.0.9:9003/#top"), Some("carry a query")),

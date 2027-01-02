@@ -619,6 +619,8 @@ async fn a_worker_registered_again_reads_only_the_store_it_reports_now() {
 async fn a_declared_store_is_read_by_the_vllm_worker_it_names() {
     let admin_port = mooncake_admin(Arc::default(), Arc::default(), Duration::ZERO).await;
     let admin = format!("http://127.0.0.1:{admin_port}");
+    // Declared with a trailing slash, which the path the router appends would double.
+    let declared = format!("{admin}/");
     let mut publisher = PubSocket::new();
     let bound = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
     let port = bound.to_string().rsplit_once(':').unwrap().1.to_string();
@@ -642,7 +644,7 @@ async fn a_declared_store_is_read_by_the_vllm_worker_it_names() {
     let rule = json!({"key_prefix": "mock-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4",
         "seed": "0", "hash_block_size": 8, "block_size": 128});
     let store = json!({"id": "p-store", "model": "mock-model",
-        "backend": {"mooncake_admin": [admin]}, "key_rule": {"vllm_block": rule},
+        "backend": {"mooncake_admin": [declared]}, "key_rule": {"vllm_block": rule},
         "readers": ["http://127.0.0.1:*"]});
     let mut config = TestRouterConfig::random(3997);
     config.backend = BackendType::Vllm;
@@ -659,9 +661,9 @@ async fn a_declared_store_is_read_by_the_vllm_worker_it_names() {
     let read = |stores: &Value| stores[0]["readers"] == json!([url]);
     let stores = storage_once(&app, read).await;
     let want = json!({"id": "p-store", "model_id": "mock-model",
-        "backend": {"mooncake_admin": [admin]}, "reader_patterns": ["http://127.0.0.1:*"],
+        "backend": {"mooncake_admin": [declared]}, "reader_patterns": ["http://127.0.0.1:*"],
         "breaker_open": false,
-        "pools": [{"master": admin, "admin": admin, "tainted": false, "error": null}]});
+        "pools": [{"master": declared, "admin": admin, "tainted": false, "error": null}]});
     for (key, value) in want.as_object().unwrap() {
         assert_eq!(&stores[0][key], value, "{key}");
     }
@@ -678,7 +680,9 @@ async fn a_declared_store_is_read_by_the_vllm_worker_it_names() {
 
 /// A DP-aware worker registered again under another model reads the declared store of
 /// the model it served before no longer, also when its KV event sources cannot be read
-/// then; under the same model it keeps it. The store names its URL: its ranks read it.
+/// then; under the same model it keeps it. The store names its URL: its ranks read it
+/// from their first registration on, with KV events that are not followed as well,
+/// and beside a store they report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_registered_again_under_another_model_leaves_its_declared_store() {
     let admin_port = mooncake_admin(Arc::default(), Arc::default(), Duration::ZERO).await;
@@ -693,6 +697,9 @@ async fn a_worker_registered_again_under_another_model_leaves_its_declared_store
     worker.set_dp_size(2).await;
     let source = json!({"endpoint": "tcp://127.0.0.1:1", "topic": "", "block_size": 4});
     let ranks = json!({"0": source, "1": source});
+    let mut reporting = source.clone();
+    reporting["offload"] = json!({"backend": "mooncake_store", "masters": ["127.0.0.1:50051"],
+        "namespace": "atomkv1-0123456789abcdef01234567", "chunk_tokens": 64, "world": 1});
     let rule = json!({"key_prefix": "mock-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
         "seed": "0", "hash_block_size": 8, "block_size": 128});
     let store = json!({"id": "p-store", "model": "mock-model",
@@ -709,11 +716,13 @@ async fn a_worker_registered_again_under_another_model_leaves_its_declared_store
         move |stores: &Value| stores[0]["readers"].as_array().map(Vec::len) == Some(readers)
     };
     for (model, sources, readers) in [
-        ("mock-model", ranks.clone(), 2),
+        // Not followed: sources that cannot be read, and an engine with KV events off.
         ("mock-model", json!("unreadable"), 2),
+        ("mock-model", ranks.clone(), 2),
+        ("mock-model", json!({}), 2),
         ("another-model", json!("unreadable"), 0),
         ("another-model", ranks.clone(), 0),
-        ("mock-model", ranks.clone(), 2),
+        ("mock-model", json!({"0": reporting, "1": reporting}), 2),
     ] {
         worker.set_kv_event_sources(sources).await;
         let body = json!({"url": url, "model_id": model});

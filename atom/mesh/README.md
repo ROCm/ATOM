@@ -536,9 +536,11 @@ hash blocks of 128 tokens, and `group:0` in its keys. `num_lookahead_tokens`, 0 
 default, is vLLM's `num_hash_lookahead_tokens`, where the revision has one. `readers`
 lists the workers that read the store, by URL, `*` standing for any run of characters; a
 rank of a DP-aware worker is named by
-the worker's URL or by its own, `<url>@<rank>`. An admin URL carries no user, password,
-query or fragment, and `key_prefix` no comma: the admin service is asked for
-`keys=k1,k2`, without credentials, and a source that has either is refused at startup.
+the worker's URL or by its own, `<url>@<rank>`. A worker they name reads the store from
+its registration on, whether its KV events are followed or not. An admin URL carries no
+space, user, password, query or fragment, and `key_prefix` no comma: the admin service
+is asked for `keys=k1,k2`, without credentials, and a source that has one of them is
+refused at startup.
 `/kv_storage/sources` shows a declared store, the workers that read it and what its
 admin services answer. The router does not look a prompt up in a declared store: it
 counts for nothing in routing.
