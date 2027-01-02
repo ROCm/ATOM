@@ -1848,6 +1848,7 @@ class Scheduler:
         starts copying in, and the connector's admission gate (registered at
         arrival, or by the walk's gate check) can notice an expired
         admission. It does not foresee what Phase 2 learns only by admitting:
+        a lookup nobody sent yet (`_awaits_tier_lookup` sends it and passes on),
         a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
         `pd_admission`'s check, an allocation that fails, a tier load (only
         the connector's match can tell; such a request counts as a local
@@ -2901,7 +2902,8 @@ class Scheduler:
           pages (`admission_ready`, as Phase 2 checks it);
         - a waiting request Phase 2 would pass over for its in-flight tier
           lookup (`_head_waits_on_tier_lookup`), for at most
-          `OFFLOAD_LOOKUP_DEFER_S` from when it was first seen here.
+          `OFFLOAD_LOOKUP_DEFER_S` from when it was first seen here, or as long
+          as Phase 2 does where it never waits (`sends_lookup_at_admission`).
         Sends this rank's waiting lookups first (`prefetch_lookups`, as
         `_schedule` does), so a fresh request blocks on its lookup instead of
         costing a pass, and starts the connector's defer window when it first
@@ -2962,7 +2964,10 @@ class Scheduler:
                     first = blocked_since[seq.id] = now
                     conn.lookup_pending(seq)
                 live.add(seq.id)
-                if now - first <= envs.OFFLOAD_LOOKUP_DEFER_S:
+                if now - first <= envs.OFFLOAD_LOOKUP_DEFER_S or (
+                    self._connector_flag("sends_lookup_at_admission")
+                    and not conn.lookup_ready(seq)
+                ):
                     continue
             return True
         for sid in list(blocked_since):

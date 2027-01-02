@@ -2160,13 +2160,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Per-transfer offload profiling logs.
     "OFFLOAD_PROFILE": lambda: _flag_env("OFFLOAD_PROFILE"),
     # lmcache_mp sends tier lookups for the head of the waiting queue ahead of
-    # admission; this is how many waiting requests per scheduling pass.
+    # admission; this is how many waiting requests per scheduling pass. With DP
+    # ranks admission sends the lookups past it, one for each request it reaches.
     "OFFLOAD_ASYNC_LOOKUP_DEPTH": lambda: _nonnegative_int_env(
         "OFFLOAD_ASYNC_LOOKUP_DEPTH", 16
     ),
     # How long admission may pass over a request whose async lookup has not
-    # answered; after it `lmcache_mp` waits for the answer and the Mooncake
-    # Store admits the request without one.
+    # answered; after it `lmcache_mp` waits for the answer (never with DP ranks:
+    # it passes on for `lmcache.mp.lookup_timeout`) and the Mooncake Store admits
+    # the request without one.
     "OFFLOAD_LOOKUP_DEFER_S": lambda: _finite_float_env(
         "OFFLOAD_LOOKUP_DEFER_S", 2.0, allow_zero=True
     ),

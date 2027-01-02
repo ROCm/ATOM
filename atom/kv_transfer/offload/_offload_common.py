@@ -960,7 +960,8 @@ class OffloadSchedulerMixin(ABC):
         that can last: `OFFLOAD_LOOKUP_MEMO_STEPS` caps the replays of an
         answer, and `OFFLOAD_LOOKUP_RETRY_STEPS` caps how long a non-answer (a
         tier timeout, which costs `lmcache.mp.lookup_timeout` seconds of
-        scheduler thread each time it is retried) suppresses the next attempt.
+        scheduler thread each time it is retried, but for DP ranks that step
+        together) suppresses the next attempt.
         """
 
         # sid -> (weak ref to the sequence asked about, hit or None, budget).
@@ -1043,8 +1044,9 @@ class OffloadSchedulerMixin(ABC):
         not need one -- the request is only waiting, and nothing reads the tier.
         A transfer does: it must not read an entry that nothing is holding. So
         the step that turns a load spec into a dispatched retrieve asks the tier
-        for real, and the load stands only if the tier still holds at least what
-        the spec promised. If it holds less -- evicted in the steps since -- this
+        for real (`lmcache_mp` with DP ranks that step together does not: None),
+        and the load stands only if the tier still holds at least what the spec
+        promised. If it holds less -- evicted in the steps since -- this
         answers False, and None if the lookup did not answer (a timeout or an
         RPC error); the caller drops the load either way, and reopens its saves
         only on False, when the tier has lost what the request recomputes. The

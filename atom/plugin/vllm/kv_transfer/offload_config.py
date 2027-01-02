@@ -144,6 +144,7 @@ class OffloadConfigShim:
 
     def __init__(self, vllm_config: Any) -> None:
         self._vllm_config = vllm_config
+        self.enable_dwdp = False  # no vLLM engine steps without its DP peers
         cache_config = getattr(vllm_config, "cache_config", None)
         model_config = getattr(vllm_config, "model_config", None)
         parallel_config = getattr(vllm_config, "parallel_config", None)

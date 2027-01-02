@@ -49,6 +49,7 @@ from atom.kv_transfer.offload.mp.transfer import (
     _enforce_transfer_deadline,
     _transfer_deadline_s,
 )
+from atom.model_engine.capabilities import dp_lockstep
 from atom.model_engine.sequence import SequenceStatus
 from atom.utils import envs
 
@@ -106,11 +107,7 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
             # thread stops them all, for as long as the server is silent. Its
             # request waits in the queue instead, up to the lookup's timeout,
             # and runs without the tier if no answer came.
-            parallel = getattr(config, "parallel_config", None)
-            never_wait = (
-                getattr(parallel, "data_parallel_size", 1) > 1
-                and envs.OFFLOAD_ASYNC_LOOKUP_DEPTH > 0
-            )
+            never_wait = dp_lockstep(config) and envs.OFFLOAD_ASYNC_LOOKUP_DEPTH > 0
             self.sends_lookup_at_admission = never_wait
             if never_wait:
                 self._min_lookup_defer_s = timeout
