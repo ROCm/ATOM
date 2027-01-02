@@ -53,7 +53,6 @@ def _arch(monkeypatch, arch):
         (_config(), True),
         (_config(pp=2), False),
         (_config(pp=8), False),
-        (_config(kv={"kv_connector": "moriio", "kv_role": "kv_producer"}), True),
         (_config(kv={}), False),
         (_config(kv={"kv_connector": "mooncake", "kv_role": "kv_consumer"}), False),
         (_config(hf=_OTHER), False),

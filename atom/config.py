@@ -1612,6 +1612,11 @@ class SpeculativeConfig:
     # attention, the calibration identity, the compile hash) reads this one.
     draft_kv_dtype: str | None = field(default=None, init=False)
 
+    #: The draft architectures whose model is a `SampledMTPDraft`: requests are
+    #: admitted by it, in a process that builds no model.
+    _SAMPLED_MTP_ARCHS: ClassVar[frozenset[str]] = frozenset(
+        {"DeepSeekMTPModel", "Glm5NextMTPModel"}
+    )
     # model_type → mtp_model_type mapping
     _MTP_TYPE_MAP: ClassVar[dict[str, str]] = {
         "deepseek_v3": "deepseek_mtp",
@@ -1687,18 +1692,26 @@ class SpeculativeConfig:
 
         It does wherever the draft is greedy: the forced verify then emits the
         target argmax at a rejection, whatever the request's sampling. A DSpark
-        draft that samples (``ATOM_SPEC_LOSSLESS_SAMPLING``) keeps each
+        or MTP draft that samples (``ATOM_SPEC_LOSSLESS_SAMPLING``) keeps each
         request's sampling instead, as vLLM's and SGLang's forced acceptance
         do: the draft samples from it and the probability-ratio verify runs in
         full, only its accept decision following the configured rates
         (`chain_speculative_sampling_from_renorm`'s ``synthetic_rates``). A
-        drafter that cannot arm the sampled draft refuses to start under
-        forced acceptance (`DSparkLossless.arm`; a P/D producer, which verifies
+        DSpark draft, or an MTP one that samples, that cannot arm refuses to start
+        under forced acceptance (`DSparkLossless.arm`; a P/D producer, which verifies
         nothing, still starts): unset the flag to force the greedy pair.
         """
         if self.synthetic_acceptance_rates is None:
             return False
-        return not (envs.ATOM_SPEC_LOSSLESS_SAMPLING and self.use_dspark())
+        return not (
+            envs.ATOM_SPEC_LOSSLESS_SAMPLING
+            and (self.use_dspark() or self._use_sampled_mtp())
+        )
+
+    def _use_sampled_mtp(self) -> bool:
+        """An MTP draft whose model samples (`_SAMPLED_MTP_ARCHS`)."""
+        archs = self.draft_model_hf_config.architectures or ()
+        return not self._SAMPLED_MTP_ARCHS.isdisjoint(archs)
 
     def _resolve_synthetic_acceptance(self) -> None:
         """Validate the forced-acceptance knobs and resolve to per-position rates.
@@ -4631,6 +4644,18 @@ class Config:
 
         factors.append(vllm_factors)
         factors.append(self.tensor_parallel_size)
+        # A PP stage traces only its own layers (`make_layers` over
+        # `get_pp_indices`), and the cache dir is keyed per local device: another
+        # split over the same source would load a graph traced for other layers
+        # (unpack / assert_size_stride errors). PP1 keys stay as they were. A
+        # vLLM standalone draft is not split, and the target's
+        # VLLM_PP_LAYER_PARTITION does not fit its own layer count.
+        from atom.models.utils import pp_stage_layer_spans, pp_world_size
+
+        if pp_world_size(self) > 1 and not (
+            self.plugin_config is not None and self.plugin_config.vllm_standalone_draft
+        ):
+            factors.append(("pp_layers", pp_stage_layer_spans(self)))
         # PCP changes the compiled graph: when pcp>1 the indexer runs through the
         # opaque `sparse_attn_indexer_pcp` op and takes the round-robin all-gather
         # / separate-rope path. A pcp1 vs pcp2 run over the same model+source otherwise hashes

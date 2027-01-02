@@ -165,7 +165,8 @@ class BlockPool(KVBlockPool):
     Eviction is lazy: a freed block keeps its hash and contents until its slot
     is handed out for something else, so a later request can still claim a
     freed-but-not-overwritten block. `allocate` — not `free` — is therefore the
-    eviction event, and `on_evict` fires there.
+    eviction event, and `on_evict` fires there. `take_fresh` evicts too, but
+    returns the hashes to its caller instead of calling `on_evict`.
 
     Free blocks sit in one of two containers, by whether they still hold
     reusable content:
@@ -254,9 +255,11 @@ class BlockPool(KVBlockPool):
         # `_vacant` may hold ids that were re-claimed straight off the free
         # list (`claim`) or retired, so membership in the set — not presence
         # in a container — is what makes an id free; `pop` skips the stale
-        # entries. `_cached` and `_protected` hold only free ids: every path
-        # that takes a free id unlinks it, and `free` relies on that to link
-        # without a membership check. `pop` still checks each id it takes.
+        # entries. `_cached` and `_protected` hold only free ids with a hash,
+        # so nothing that reads them checks: every path that takes a free id
+        # unlinks it (`_take_named`, `claim_many`, `_take_free`, `take_fresh`),
+        # and so does every one that drops a free block's hash (`_discard_free`,
+        # `clear_index`).
         self._vacant: list[int] = list(range(self._first_block, num_blocks))
         self._cached = ReleaseOrder(self.max_blocks)
         self._free: set[int] = set(self._vacant)
@@ -344,18 +347,11 @@ class BlockPool(KVBlockPool):
         """Release time of the cached block `_take_free` spends next, or None.
 
         Vacant blocks go before it, so this is what the first allocation past
-        the vacant ones destroys. Stale entries are skipped, as `_take_free`
-        skips them.
+        the vacant ones destroys.
         """
-        cached = self._cached
-        if cached:  # the usual answer: the front entry is live
-            block_id = cached.first()
-            if block_id in self._free and self.blocks[block_id].hash != -1:
-                return cached.released(block_id)
-        for container in (cached, self._protected):
-            for block_id, released in container.items():
-                if block_id in self._free and self.blocks[block_id].hash != -1:
-                    return released
+        for order in (self._cached, self._protected):
+            if order:
+                return order.released(order.first())
         return None
 
     def eviction_stats(self) -> dict[str, int]:
@@ -501,39 +497,31 @@ class BlockPool(KVBlockPool):
     def _take_free(self) -> int:
         """Next free block id, or -1. Vacant before cached; see the class doc.
 
-        An entry is stale when the block has since been taken, or when it has
-        gained or lost a hash and so belongs in the other container — an id can
-        sit in both at once, and testing only that it is free would hand a
-        cached block out of the vacant half. Both conditions are the ones that
-        decide which half it belongs to anyway, so the test is the definition
-        rather than a guard bolted on top.
+        An entry of the vacant heap is stale when the block has since been
+        taken, or has gained a hash and so belongs in the other container.
         """
         while self._vacant:
             block_id = heappop(self._vacant)
             if block_id in self._free and self.blocks[block_id].hash == -1:
                 self._free.discard(block_id)
                 return block_id
-        # `self._cached.popleft()`, inlined: past the vacant blocks every
-        # allocation comes through here.
+        # `self._cached.popleft()`, inlined: past the vacant blocks every block
+        # taken by itself comes through here (`take_fresh` takes a run).
         cached = self._cached
         nxt, prev, end = cached.next, cached.prev, cached.end
         block_id = nxt[end]
-        while block_id != end:
+        if block_id != end:
             after = nxt[block_id]
             nxt[end] = after
             prev[after] = end
             prev[block_id] = -1
             cached.size -= 1
-            if block_id in self._free and self.blocks[block_id].hash != -1:
-                self._free.discard(block_id)
-                return block_id
-            block_id = after
-        while self._protected:
+        elif self._protected:
             block_id, _ = self._protected.popleft()
-            if block_id in self._free and self.blocks[block_id].hash != -1:
-                self._free.discard(block_id)
-                return block_id
-        return -1
+        else:
+            return -1
+        self._free.discard(block_id)
+        return block_id
 
     def pop(self) -> int:
         block_id = self._take_free()
@@ -578,6 +566,50 @@ class BlockPool(KVBlockPool):
         self._used.add(block_id)
         self.blocks_allocated += 1
         return block
+
+    def take_fresh(self, count: int) -> tuple[list[int], list[int]] | None:
+        """`pop` and `allocate` of `count` blocks in one pass over the free
+        list. Plain LRU only: SLRU chooses each block it spends by more than
+        its place in it."""
+        if self.cache_policy != "lru":
+            return None
+        blocks, free = self.blocks, self._free
+        taken: list[int] = []
+        vacant = self._vacant
+        while vacant and len(taken) < count:
+            block_id = heappop(vacant)
+            if block_id in free and blocks[block_id].hash == -1:
+                free.discard(block_id)
+                taken.append(block_id)
+        evicted: list[int] = []
+        index = self._hash_to_block_id
+        # Then the front of `_cached`, taken off as one piece: it links free
+        # blocks with a hash only (see where `__init__` makes it).
+        cached = self._cached
+        nxt, prev, end = cached.next, cached.prev, cached.end
+        num_vacant = len(taken)
+        block_id = nxt[end]
+        while block_id != end and len(taken) < count:
+            prev[block_id] = -1
+            taken.append(block_id)
+            h = blocks[block_id].hash
+            if index.get(h) == block_id:
+                del index[h]
+                evicted.append(h)
+            block_id = nxt[block_id]
+        nxt[end] = block_id
+        prev[block_id] = end
+        cached.size -= len(taken) - num_vacant
+        free.difference_update(taken)
+        for block_id in taken:
+            block = blocks[block_id]
+            assert block.ref_count == 0
+            block.reset()
+        self._used.update(taken)
+        self.blocks_allocated += len(taken)
+        self.blocks_evicted += len(evicted)
+        self.index_version += len(evicted)
+        return taken, evicted
 
     def claim(self, block_id: int) -> Block:
         """Take a share of `block_id` for the content it already holds.
@@ -942,11 +974,7 @@ class RetainingBlockPool(BlockPool):
         cached = self._cached
         if cached:
             front = cached.first()
-            if (
-                front in self._free
-                and self.blocks[front].hash != -1
-                and self._moved_front.get(front) == cached.times[front]
-            ):
+            if self._moved_front.get(front) == cached.times[front]:
                 return 0.0
         released = super().next_reusable_release()
         if released is None and self._retained:
@@ -1014,23 +1042,22 @@ class RetainingBlockPool(BlockPool):
             prev[after] = end
             prev[block_id] = -1
             cached.size -= 1
-            if block_id in self._free and self.blocks[block_id].hash != -1:
-                if self._retain_rank and self._set_aside(
-                    block_id, cached.times[block_id]
-                ):
-                    block_id = after
-                    continue
-                self._free.discard(block_id)
-                return block_id
-            block_id = after
+            if self._retain_rank and self._set_aside(block_id, cached.times[block_id]):
+                block_id = after
+                continue
+            self._free.discard(block_id)
+            return block_id
         while self._protected:
             block_id, released = self._protected.popleft()
-            if block_id in self._free and self.blocks[block_id].hash != -1:
-                if self._retain_rank and self._set_aside(block_id, released):
-                    continue
-                self._free.discard(block_id)
-                return block_id
+            if self._retain_rank and self._set_aside(block_id, released):
+                continue
+            self._free.discard(block_id)
+            return block_id
         return self._take_retained()
+
+    def take_fresh(self, count: int) -> tuple[list[int], list[int]] | None:
+        """No runs: a claimed block is set aside as eviction reaches it."""
+        return None
 
     def free(self, block_id: int) -> None:
         """`BlockPool.free`, except that the last share of a block a waiting
@@ -1187,8 +1214,7 @@ class RetainingBlockPool(BlockPool):
         for _, block_id, released in back:
             del key_of[block_id]
             self._unlist_aside(block_id)
-            if block_id in self._free and blocks[block_id].hash != -1:
-                self._put_front(block_id, released)
+            self._put_front(block_id, released)
 
     def next_reusable_rank(self) -> float | None:
         """Claim key of the block `next_reusable_release` describes: None
@@ -1201,13 +1227,12 @@ class RetainingBlockPool(BlockPool):
         return max(self._retained)
 
     def _set_aside_front(self) -> None:
-        """Set aside the claimed blocks at the front of both cached halves, and
-        drop the stale entries there, up to the first unclaimed live block."""
+        """Set aside the claimed blocks at the front of both cached halves, up
+        to the first unclaimed block."""
         for container in (self._cached, self._protected):
             while container:
                 block_id = container.first()
-                live = block_id in self._free and self.blocks[block_id].hash != -1
-                if live and not self._set_aside(block_id, container.released(block_id)):
+                if not self._set_aside(block_id, container.released(block_id)):
                     break
                 container.discard(block_id)
 
@@ -1256,13 +1281,12 @@ class RetainingBlockPool(BlockPool):
     def _take_retained(self) -> int:
         """The last resort: the block of the request served last, set aside
         first within that claim."""
-        while self._retained:
-            block_id = next(iter(self._retained[max(self._retained)]))
-            self._drop_retained(block_id)
-            if block_id in self._free and self.blocks[block_id].hash != -1:
-                self._free.discard(block_id)
-                return block_id
-        return -1
+        if not self._retained:
+            return -1
+        block_id = next(iter(self._retained[max(self._retained)]))
+        self._drop_retained(block_id)
+        self._free.discard(block_id)
+        return block_id
 
     def _put_front(self, block_id: int, released: float) -> None:
         """Link `block_id` at the front of `_cached`, moving it there if
