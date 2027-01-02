@@ -2307,6 +2307,7 @@ def test_the_head_stops_at_the_tokens_in_flight_too(
     monkeypatch, size, prefill, bound, batches
 ):
     monkeypatch.setenv("ATOM_PP_INFLIGHT_TOKENS", str(bound))
+    monkeypatch.setenv("ATOM_PP_INFLIGHT_BATCH_TOKENS", "2400")
     chunk = SimpleNamespace(
         req_ids=["r1"],
         connector_meta_output=None,

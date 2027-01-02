@@ -36,9 +36,6 @@ logger = logging.getLogger("atom")
 # Collect poll timeout when the step made no other progress: bounds both
 # new-request admission latency and busy-spinning while batches are in flight.
 _PP_IDLE_POLL_MS = 1
-# What a prefill batch costs a stage whatever its size, in tokens: it reads the stage's
-# weights once. As measured on twelve layers of Kimi-K3.1.
-PP_BATCH_TOKENS = 2400
 
 
 def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
@@ -56,8 +53,9 @@ def pipeline_has_room(head) -> bool:
     limit = envs.ATOM_PP_INFLIGHT_TOKENS
     if not limit or count < head.pp_size:
         return True
+    each = envs.ATOM_PP_INFLIGHT_BATCH_TOKENS
     held = sum(
-        batch.total_tokens_num + PP_BATCH_TOKENS * (batch.total_tokens_num_prefill > 0)
+        batch.total_tokens_num + each * (batch.total_tokens_num_prefill > 0)
         for batch, _, _ in head._in_flight
     )
     return held < limit
