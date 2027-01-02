@@ -677,7 +677,12 @@ class TestPoolMatchesTheOrderedDictPool:
                     p.stamp_release = True
             op = rng.random()
             new, ref = pools
-            if op < 0.30 and new.num_free:
+            if op < 0.15 and stamp_from == "pins" and (run := new.take_fresh(3)):
+                for block_id in run[0]:  # plain LRU hands them out at once
+                    assert ref.pop() == block_id
+                    ref.allocate(block_id)
+                held.extend(run[0])
+            elif op < 0.30 and new.num_free:
                 outs = [p.pop() for p in pools]
                 assert outs[0] == outs[1]
                 block_id = outs[0]

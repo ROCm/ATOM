@@ -32,8 +32,6 @@ make_worker = offload.make_worker
 
 SIZE = CHUNK // BLOCK  # blocks of a chunk
 PROMPT = list(range(4 * CHUNK))
-DENSE = "glm_moe_dsa"
-m3_too = pytest.mark.parametrize("lazy", [DENSE, "minimax_m3"], indirect=True)
 
 
 def _make(monkeypatch, config):
@@ -48,14 +46,16 @@ def _engine(monkeypatch, scheduler, **config):
     return offload.Scheduler(offload.MockConfig(**config))
 
 
-@pytest.fixture
+# Plain LRU hands an admission its blocks in one call (`take_fresh`), SLRU does not.
+@pytest.fixture(params=[("glm_moe_dsa", "lru"), ("minimax_m3", "slru")])
 def lazy(cluster, monkeypatch, request):
     """The engine's scheduler, its Store scheduler and its block pool."""
+    model, policy = request.param
     monkeypatch.setattr(offload.store_client, "READ_LEASE_S", 60.0)
-    monkeypatch.setenv("ATOM_PREFIX_CACHE_POLICY", "slru")
+    monkeypatch.setenv("ATOM_PREFIX_CACHE_POLICY", policy)
     monkeypatch.setenv("ATOM_STORE_LAZY_SAVE_HORIZON", "8")
     config = _config()
-    config.hf_config.model_type = getattr(request, "param", DENSE)
+    config.hf_config.model_type = model
     scheduler = _make(monkeypatch, config)
     scheduler._min_load_tokens = 0
     engine = _engine(monkeypatch, scheduler)
@@ -132,7 +132,6 @@ def test_a_request_stores_its_own_prompt_only_without_the_switch(lazy, monkeypat
     eager.close()
 
 
-@m3_too
 def test_chunks_near_eviction_are_stored_under_their_prompts_keys(
     lazy, cluster, make_worker
 ):
@@ -372,7 +371,6 @@ def test_blocks_some_rank_may_still_read_are_held_for_the_abandon_window(
     assert _step(scheduler)
 
 
-@m3_too
 def test_a_hit_starts_where_hbms_ends(lazy):
     _, scheduler, pool = lazy
     _, table = _released(lazy)
@@ -412,7 +410,6 @@ def _waiting(lazy):
     return table, waiting, str(waiting.id)
 
 
-@m3_too
 def test_a_prefix_evicted_while_its_request_queues_is_asked_for_again(
     lazy, make_worker, monkeypatch
 ):
