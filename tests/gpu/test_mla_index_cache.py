@@ -482,9 +482,11 @@ class _FakePool:
         return _FakeCacheSlice((name, layer))
 
     def region_tensors(self):
-        # `(role, tensor)`, as the real pool answers: the role is what a P/D
-        # peer matches on instead of the list position.
-        return [(f"fake.{i}", t) for i, t in enumerate(self._regions)]
+        # `(name, tensor)` named as the real pool names them: `layers` KV rows,
+        # then the index rows. The builder maps each field name to its role.
+        kv = [f"kv.layer_{i}" for i in range(self.layers)]
+        index = [f"index.layer_{i}" for i in range(len(self._regions) - self.layers)]
+        return list(zip(kv + index, self._regions))
 
 
 class _FakeCacheSlice:
