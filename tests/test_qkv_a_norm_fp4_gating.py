@@ -82,7 +82,7 @@ def _source(node):
 
 
 def test_only_the_default_fused_path_takes_it():
-    """`__init__` arms it only with a Q/K norm fusion on, and `forward` calls it
+    """`__init__` arms it only with a Q/K norm fusion on, and `project_qkv` calls it
     only for a bf16 q_c feeding a 32x4-scale MXFP4 q_b_proj, ahead of the
     default fused norm."""
     init = _source(_function("__init__", "DeepseekV2MLAAttention"))
@@ -90,10 +90,10 @@ def test_only_the_default_fused_path_takes_it():
         "self.qkv_a_norm_fp4 = (self.fuse_qknorm_quant or self.fuse_qknorm) "
         "and _qkv_a_norm_fp4_supported(self)" in init
     )
-    forward = _function("forward", "DeepseekV2MLAAttention")
+    project_qkv = _function("project_qkv", "DeepseekV2MLAAttention")
     calls = [
         n
-        for n in ast.walk(forward)
+        for n in ast.walk(project_qkv)
         if isinstance(n, ast.If) and "_qkv_a_rmsnorm_fp4(" in _source(n.body[0])
     ]
     assert len(calls) == 1, "one call site"

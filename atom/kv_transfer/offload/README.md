@@ -203,10 +203,11 @@ SLOT.
 
 The PAGE-only path covers both sparse MLA and MHA/GQA layouts. GLM-5.2's MLA KV
 and index cache are byte-identical across TP, so automatic rank collapse stores
-one copy while every rank retrieves it. MiniMax-M3 publishes its GQA KV, scale,
-and NSA index-cache planes as zero-copy PAGE views and deliberately stores one
-shard per TP rank. Both use chunk-completion events to release source PAGE
-blocks before the remote store becomes terminal.
+one copy while every rank retrieves it. GLM-5.4 does the same with every row of
+its pool, two for a layer that runs twice. MiniMax-M3 publishes its GQA KV,
+scale, and NSA index-cache planes as zero-copy PAGE views and deliberately
+stores one shard per TP rank. All three use chunk-completion events to release
+source PAGE blocks before the remote store becomes terminal.
 
 GLM-5.3 and K3.1 Pro also support the OPUS FP4 indexer cache
 (`--index-cache-layout mfma`, `--index-cache-dtype fp4`, `--block-size 64`) with

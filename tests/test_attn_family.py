@@ -28,10 +28,11 @@ import pytest
 
 from atom.utils.selector import Family, attn_family, has_mla_indexer
 
-CSA2, GDN, KIMI_MLA, MHA, MLA, QSA_GDN, V4 = (
+CSA2, GDN, KIMI_MLA, LOOP_MLA, MHA, MLA, QSA_GDN, V4 = (
     Family.CSA2,
     Family.GDN,
     Family.KIMI_MLA,
+    Family.LOOP_MLA,
     Family.MHA,
     Family.MLA,
     Family.QSA_GDN,
@@ -173,6 +174,8 @@ class TestWhatKeepsAnAccumulatingState:
             (GDN, True),
             (V4, False),
             (MLA, False),
+            # A looped layer's second cycle writes a paged row of its own.
+            (LOOP_MLA, False),
             (MHA, False),
             # CSA2's window write alone would be idempotent, but its STATE
             # slot also carries a cursor, compressor rings and Engram history
@@ -187,4 +190,13 @@ class TestWhatKeepsAnAccumulatingState:
     def test_every_family_is_covered(self):
         """A new family must state its answer rather than inherit False, the
         one that fails silently: a state pool nobody knows about."""
-        assert set(Family) == {KIMI_MLA, QSA_GDN, GDN, V4, MLA, MHA, CSA2}
+        assert set(Family) == {
+            KIMI_MLA,
+            QSA_GDN,
+            GDN,
+            V4,
+            MLA,
+            LOOP_MLA,
+            MHA,
+            CSA2,
+        }

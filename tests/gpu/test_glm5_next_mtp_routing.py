@@ -14,14 +14,14 @@ import pytest
 import torch
 
 
-def _mtp_symbols():
-    from atom.models.glm5_next_mtp import Glm5NextMTP, _add_mtp_quant_excludes
+def _mtp_class():
+    from atom.models.glm5_next_mtp import Glm5NextMTP
 
-    return Glm5NextMTP, _add_mtp_quant_excludes
+    return Glm5NextMTP
 
 
 def test_glm5_next_mtp_remaps_language_model_checkpoint_layer():
-    Glm5NextMTP, _ = _mtp_symbols()
+    Glm5NextMTP = _mtp_class()
     model = object.__new__(Glm5NextMTP)
     model.config = SimpleNamespace(
         num_hidden_layers=45,
@@ -56,7 +56,8 @@ def test_glm5_next_mtp_remaps_language_model_checkpoint_layer():
 
 
 def test_glm5_next_mtp_mirrors_block_quant_excludes():
-    _, _add_mtp_quant_excludes = _mtp_symbols()
+    from atom.models.deepseek_mtp import mirror_mtp_quant_excludes
+
     quant_config = SimpleNamespace(
         exclude_layers=[
             "model.layers.45.self_attn.q_a_proj",
@@ -66,12 +67,8 @@ def test_glm5_next_mtp_mirrors_block_quant_excludes():
         ],
         online_exclude_layers=["model.layers.45.mlp.gate"],
     )
-    atom_config = SimpleNamespace(
-        hf_config=SimpleNamespace(num_hidden_layers=45),
-        quant_config=quant_config,
-    )
 
-    _add_mtp_quant_excludes(atom_config)
+    mirror_mtp_quant_excludes(quant_config, 45)
 
     assert "model.layers.45.mtp_block.self_attn.q_a_proj" in (
         quant_config.exclude_layers
@@ -96,8 +93,7 @@ def test_mtp_graph_stages_actual_residual_shape(architecture, expected, reuse_bu
     if architecture != "DeepSeekMTPModel":
         hf.hc_mult = 4
     if architecture == "Glm5NextMTPModel":
-        model_class, _ = _mtp_symbols()
-        model = object.__new__(model_class)
+        model = object.__new__(_mtp_class())
     elif architecture == "DeepSeekMTPModel":
         from atom.models.deepseek_mtp import DeepSeekMTP
 

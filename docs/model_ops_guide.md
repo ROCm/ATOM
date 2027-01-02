@@ -18,6 +18,7 @@ ATOM (AiTer Optimized Model) wraps AITER kernels with model-level abstractions f
 | DSA FP4 index cache | `sparse_indexer_fp4.py` | `indexer_qk_rope_quant_and_cache` | FP4 (E2M1 + e8m0) index-cache geometry and the DSA FP4 predicate |
 | `Fp4MqaRaggedMetadata` | `fp4_mqa_ragged_metadata.py` | `make_fp4_mqa_plan` | FP4 MQA scoring's ragged rows (DeepSeek-V4, V4.1, V3.2 decode and its DCP shard): rows grouped into sequences (`query_start_loc`, `max_qlen`, block tables, `pages_per_block`), each row's bound, and their shape-only launch plan |
 | `pack_row_selections` | `attentions/selection_pack.py` | Triton `_pack_selections_kernel` | Sparse MLA's MTP draft steps 1+ reuse step 0's top-k: chosen rows' selections packed in place to the front of the sparse index buffer, one program a sequence, each waiting on its predecessors' published lengths (an epoch-tagged flag, so eager-only) |
+| `append_window_slots` | `attentions/window_append.py` | Triton `_append_window_slots_kernel` | GLM-5.4's second cycle: each query row's saved DSA selection followed by the slots of its last window tokens, offset into the second KV row, as one slot list for a single sparse MLA call |
 | `FusedMoE` | `moe.py` | `aiter.fused_moe.fused_moe`, `asm_moe` | Mixture of experts |
 | `RMSNorm` | `layernorm.py` | `rmsnorm2d_fwd`, `rmsnorm2d_fwd_with_add`, `fused_add_rmsnorm_pad` | RMS normalization |
 | `LayerNorm` | `layernorm.py` | `layernorm2d_fwd`, `layernorm2d_fwd_with_add` | Layer normalization |

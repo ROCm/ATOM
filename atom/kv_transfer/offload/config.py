@@ -25,6 +25,7 @@ from typing import Any
 import torch
 
 from atom.model_engine.muse_admission_policy import is_muse_spark
+from atom.model_ops.attentions.loop_layout import loop_page_rows
 from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_page_segments
 from atom.utils import envs, get_hf_text_config
 from atom.utils.selector import Family, attn_family
@@ -460,8 +461,11 @@ def build_page_namespace(
     index_layout = getattr(config, "index_cache_layout", None)
     if index_layout is not None:
         document["index_cache_layout"] = index_layout
-    if attn_family(get_hf_text_config(hf)) is Family.QSA_GDN:
+    family = attn_family(get_hf_text_config(hf))
+    if family is Family.QSA_GDN:
         document.update(qsa_page_segments(config))
+    elif family is Family.LOOP_MLA:
+        document.update(loop_page_rows(get_hf_text_config(hf)))
     canonical = json.dumps(
         document,
         sort_keys=True,
