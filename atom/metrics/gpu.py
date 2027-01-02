@@ -2,6 +2,7 @@
 
 import logging
 import math
+import time
 from collections import OrderedDict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from functools import wraps
 from prometheus_client import Histogram
 
 from atom.metrics.histogram import LATENCY_BUCKETS
-from atom.utils import RANK_LABELS
+from atom.utils import RANK_LABELS, envs
 
 logger = logging.getLogger("atom")
 
@@ -23,6 +24,67 @@ class _RequestTiming:
     final: bool = False
     valid: bool = True
     total: float = 0.0
+
+
+@dataclass
+class _ForwardLaunch:
+    """What `ForwardLaunchLog` keeps of a launch until its GPU time is known."""
+
+    number: int
+    began_at: float  # wall clock, s
+    host_ms: float
+    cpu_ms: float
+    done_at_return: bool
+    num_tokens: int
+    num_reqs: int
+
+
+class ForwardLaunchLog:
+    """`ATOM_FORWARD_LAUNCH_LOG`: one log line per timed target forward, written
+    once its device events complete."""
+
+    def __init__(self, engine_role, dp_rank, pp_rank, tp_rank):
+        self.rank_name = f"{engine_role} dp{dp_rank} pp{pp_rank} tp{tp_rank}"
+        # Dummy forwards count too: under DP lockstep the same number is the same
+        # pass on every rank of one engine role.
+        self.num_forwards = 0
+        self.launches = deque()  # one per `GPUForwardMetrics.pending` entry
+
+    @staticmethod
+    def clocks():
+        return time.time(), time.perf_counter(), time.thread_time()
+
+    def launched(self, begin, batch, end):
+        """The launch that began at the `clocks` ``begin`` has returned; ``end``
+        is the event recorded behind it."""
+        began_at, host_began, cpu_began = begin
+        _, host, cpu = self.clocks()
+        self.launches.append(
+            _ForwardLaunch(
+                number=self.num_forwards,
+                began_at=began_at,
+                host_ms=(host - host_began) * 1e3,
+                cpu_ms=(cpu - cpu_began) * 1e3,
+                done_at_return=end.query(),
+                num_tokens=batch.total_tokens_num,
+                num_reqs=len(batch.req_ids),
+            )
+        )
+
+    def write(self, launch, gpu_ms):
+        logger.info(
+            "fwd launch: %s n=%d t0=%.6f host=%.1f cpu=%.1f gpu=%.1f "
+            "done_at_return=%d tokens=%d reqs=%d",
+            self.rank_name,
+            launch.number,
+            launch.began_at,
+            launch.host_ms,
+            launch.cpu_ms,
+            gpu_ms,
+            launch.done_at_return,
+            launch.num_tokens,
+            launch.num_reqs,
+        )
 
 
 class GPUForwardMetrics:
@@ -56,6 +118,11 @@ class GPUForwardMetrics:
         ).labels(**labels)
         self.max_requests = max_requests
         self.requests = OrderedDict()
+        self.launch_log = (
+            ForwardLaunchLog(**labels)
+            if envs.ATOM_FORWARD_LAUNCH_LOG
+            else None
+        )
 
     def _discard_request(self, req_id):
         state = self.requests.pop(req_id, None)
@@ -93,6 +160,8 @@ class GPUForwardMetrics:
             if not end.query():
                 break
             self.pending.popleft()
+            log = self.launch_log
+            launch = None if log is None else log.launches.popleft()
             seconds = start.elapsed_time(end) / 1000
             if not math.isfinite(seconds) or seconds < 0:
                 logger.warning(
@@ -106,6 +175,8 @@ class GPUForwardMetrics:
                 self.free.append((start, end))
                 continue
             self.steps.observe(seconds)
+            if launch is not None:
+                log.write(launch, seconds * 1e3)
             for state in requests:
                 state.pending -= 1
                 if not state.valid:
@@ -120,6 +191,9 @@ class GPUForwardMetrics:
     @contextmanager
     def measure(self, batch):
         self.poll()
+        log = self.launch_log
+        if log is not None:
+            log.num_forwards += 1
         if batch is None or batch.is_dummy_run or not batch.req_ids:
             yield
             return
@@ -134,10 +208,13 @@ class GPUForwardMetrics:
             if self.free
             else (self.event_factory(), self.event_factory())
         )
+        begin = None if log is None else log.clocks()
         start.record()
         try:
             yield
             end.record()
+            if log is not None:
+                log.launched(begin, batch, end)
         except BaseException:
             for state in requests:
                 self._discard_request(state.req_id)

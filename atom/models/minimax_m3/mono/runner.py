@@ -40,6 +40,7 @@ import atom.model_ops.topK as topk_meta
 from atom.distributed.indexer_cp import indexer_cp_enabled
 from atom.model_ops.communication_op import tensor_model_parallel_all_reduce
 from atom.model_ops.minimax_m3.sparse_attn import to_page16_shuffle
+from atom.models.minimax_m3.mono import runner_aot
 from atom.models.minimax_m3.mono.build_plan import M3Plan
 from atom.models.minimax_m3.mono.config import (
     HEAD_DIM,
@@ -322,9 +323,14 @@ class MonoDecodeRunner:
             debug=self.debug,
         )
         # per decode batch size (every graph captures its own) the plan's
-        # builds, compiled on its first step
+        # builds, compiled on its first step: built in the background from
+        # here (``runner_aot``), taken at its prepare
         self.kernels = StepKernels(
-            self.plan.kernels, group, "MiniMax-M3 mono", COMPILED_CODE
+            self.plan.kernels,
+            group,
+            "MiniMax-M3 mono",
+            COMPILED_CODE,
+            runner_aot.start(self.plan),
         )
 
     def _allocate(self) -> None:

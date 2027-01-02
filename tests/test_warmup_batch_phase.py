@@ -58,6 +58,8 @@ def test_warmup_batch_is_a_prefill(
     batch, decode = seen
     assert batch.has_prefill
     assert batch.total_tokens_num == sum(batch.num_scheduled_tokens)
+    # The rows the KV budget scales the prefill graphs' pool from.
+    assert runner.warmup_tokens == batch.total_tokens_num
     assert not decode.has_prefill
     assert decode.total_seqs_num_decode == 256
 

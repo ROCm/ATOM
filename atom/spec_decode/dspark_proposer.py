@@ -82,6 +82,8 @@ def flat_token_positions(positions: torch.Tensor) -> torch.Tensor:
     by plain position, and for text every plane carries it, so the first plane
     is the token position.
     """
+    if positions.dim() == 1:
+        return positions
     if positions.dim() == 2 and positions.shape[0] == 3:
         return positions[0]
     return positions.reshape(-1)
@@ -249,12 +251,11 @@ class DSparkProposer(Drafter):
         ``block_greedy`` is the same pass with the greedy head, which a step
         no row of which samples a q replays instead (`_block_pass`). A second
         pass rather than a term in the graph key: replay is decided by
-        `DraftGraph.is_captured` on the DP-agreed batch alone, while which
-        head a step needs is a per-rank fact. So ``block_greedy`` is declared
-        only without DP, where every rank stages the same batch.
+        `DraftGraph.is_captured` on the DP-agreed batch alone. Under DP it is
+        not declared (`DSparkLossless.declares_greedy`).
         """
         self.block = self._declare_block(self._block_head)
-        if self.lossless is None or self.config.parallel_config.data_parallel_size > 1:
+        if self.lossless is None or not self.lossless.declares_greedy:
             return (self.block,)
         self.block_greedy = self._declare_block(
             self._block_head_greedy, variant="greedy"
@@ -277,9 +278,8 @@ class DSparkProposer(Drafter):
         )
 
     def _block_pass(self) -> DraftGraph:
-        """The pass this step replays: ``block_greedy`` when it is declared
-        and no row of the staged step samples a q, else ``block``."""
-        if self.block_greedy is not None and not self.lossless.staging.samples_q:
+        """The pass this step replays (`DSparkLossless.drafts_greedy`)."""
+        if self.lossless is not None and self.lossless.drafts_greedy:
             return self.block_greedy
         return self.block
 

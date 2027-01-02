@@ -36,10 +36,9 @@ from atom.distributed.group_agreement import group_agree
 from atom.model_ops.deepseek_v41.candidate_table import candidate_block_table
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState, initial_pre_mix
-from atom.model_ops.embed_head import VocabParallelEmbedding
 from atom.model_ops.eplb import add_eplb_commit_listener
 from atom.model_ops.moe import MegaMxfp4MoEMethod
-from atom.model_ops.peer_embedding import shared_peer_embedding
+from atom.model_ops.peer_embedding import peer_embedding_fits, shared_peer_embedding
 from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.deepseek_v41.dspark import DeepseekV41DSpark
 from atom.models.deepseek_v41.mono import build_plan
@@ -203,6 +202,7 @@ class V41MonoDecodeRunner:
     def __init__(
         self, model, drafter, plan: build_plan.StepPlan, outputs, verify_inputs,
         draft_context: bool = True, derived=None, *, index_workspace=None,
+        preloader=None,
     ) -> None:  # fmt: skip
         # the deployment's plan (``target_plan``); the forward's output buffer;
         # the step's staged (temperatures, top-p, input ids) the mono LM head
@@ -217,6 +217,8 @@ class V41MonoDecodeRunner:
         # the standalone indexer's buffers (``indexer_workspace``), whose
         # logits this runner's steps use too (None: its own)
         self.index_workspace = index_workspace
+        # the background build of the plan's keys (``runner_aot``), or None
+        self.preloader = preloader
         # a refused bind leaves nothing registered (its EPLB gates')
         with nullcontext() if derived is None else derived.scoped():
             self._bind_agreed(lambda: self._bind(model, drafter))
@@ -296,7 +298,9 @@ class V41MonoDecodeRunner:
             *self._launch_scratch(),
             debug=self.debug,
         )
-        self.kernels = StepKernels(self.plan.kernels, group, "V4.1 mono", COMPILED_CODE)
+        self.kernels = StepKernels(
+            self.plan.kernels, group, "V4.1 mono", COMPILED_CODE, self.preloader
+        )
         self._audit_bound()
 
     def _audit_bound(self) -> None:
@@ -584,20 +588,14 @@ class V41MonoDecodeRunner:
 
     def _bind_embedding(self, group) -> None:
         """The model's embedding as one gather from every rank's vocab shard
-        (``PeerEmbedding``) where it is vocab-parallel over this runner's
-        group (TP > 1, no DP attention) with bf16 rows; else, or where the
-        ranks refuse the exchange, the module's own. Collective: every rank
-        reaches it alike."""
-        embed = getattr(self.model, "embed", None)
-        if not (
-            isinstance(embed, VocabParallelEmbedding)
-            and embed.tp_size == self.tp > 1
-            and self.dp == 1
-            and embed.weight.dtype == torch.bfloat16
-        ):
+        (``PeerEmbedding``) where this runner's group can read it so
+        (``peer_embedding_fits``); else, or where the ranks refuse the
+        exchange, the module's own. Collective: every rank reaches it
+        alike."""
+        if not peer_embedding_fits(self.model, self.tp, self.dp):
             return
         try:
-            peer = shared_peer_embedding(embed, group)
+            peer = shared_peer_embedding(self.model.embed, group)
         except MonoUnsupported as why:
             # every rank sees the same refusal (``PeerView`` gathers each
             # rank's): every rank keeps the module's embedding, mono serves on
@@ -871,9 +869,10 @@ class V41MonoDecodeRunner:
         self.mailboxes.begin_step(*self._step_clear(rows))
         hidden = self._embed(model.embed, input_ids).view(1, rows, -1)
         model.begin_forward(hidden, None)
-        # Engram staging's side-stream all-gather spins on CUs until every
-        # rank joins it: beside a kernel that needs every CU resident it
-        # deadlocks, so it ends before the first one
+        # close Engram staging's side-stream fork (only the lookup runs
+        # there; the private all-gather is the compute stream's, at the first
+        # Engram layer's consume) before the first kernel that needs every CU
+        # resident
         rows_staged = metadata.engram_embeddings
         if getattr(rows_staged, "stage", None) is not None:
             rows_staged.join()

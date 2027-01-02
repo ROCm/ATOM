@@ -164,6 +164,7 @@ def _drafter(model, *, draft_tokens_per_seq=MTP_K + 1, mtp_k=MTP_K):
         uses_confidence_schedule=False,
         device=torch.device("cpu"),
         model=model,
+        is_block_drafter=True,
         metadata_buffers={},
         runner=SimpleNamespace(rank=0),
     )

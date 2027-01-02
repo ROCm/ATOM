@@ -44,6 +44,7 @@ from atom.plugin.sglang.deepseek_v41_bridge import (
     V41_DSPARK_STAGES,
     is_deepseek_v41_config,
     is_v41_dspark_atom_config,
+    mark_v41_moe_compaction_readers,
     v41_dspark_capability_error,
 )
 from atom.plugin.sglang.deepseek_v41_dspark import (
@@ -220,6 +221,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             # MoE runs without one.
             with draft_model_build():
                 self.model = DeepseekV41DSpark(draft_atom_config)
+        mark_v41_moe_compaction_readers(self.model)
 
         if int(self.model.block_size) != V41_DSPARK_DRAFT_TOKENS:
             raise RuntimeError(

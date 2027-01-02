@@ -132,7 +132,7 @@ Four rules carry the module:
 | `kv_store/pool.py` | `TransferSlotPool`: the registered save/load slots in HBM, with quarantine. |
 | `kv_store/save_pipeline.py` | Opt-in save pipeline (`ATOM_STORE_SAVE_BATCH_CHUNKS`, default 0): one sender thread per worker makes a save's lookups and puts, so the save thread packs the next batch while the previous one is put. |
 | `kv_store/scheduler.py`, `kv_store/worker.py` | The scheduler (digest-carrying requests, paced save retries, lookup helpers) and worker (windowed put/get through the pool, completion protocol) every KV-store backend extends. |
-| `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
+| `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks, worker metrics ports with prefill context parallelism or past 65535), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
 | `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV). |
 | `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over pinned host lanes for TCP or HBM lanes for RDMA), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
 | `mooncake_store/superseded_images.py` | `SupersededImages`: which state images the engine retires from the Store because a newer one of the same conversation is in it. |
@@ -498,9 +498,11 @@ reverse).
   chunks -- at most a quarter of a region, so a transfer whose slots are
   quarantined (below) leaves the rest working. A save packs a window (highest chunks
   first, like the dense tail-to-head order), then puts it; a load gets a
-  window (lowest first), then unpacks it.
-  With `ATOM_STORE_SAVE_BATCH_CHUNKS` set (1-64), a sender thread puts each
-  batch while the save packs the next. A non-integer or a value outside
+  window (lowest first), then unpacks it. With the dense codec, slots in pinned
+  host memory (TCP) and `ATOM_STORE_SAVE_BATCH_CHUNKS` unset, a save packs up to
+  four windows ahead of their puts, fewer when it needs the slots of the oldest
+  for the next one. With `ATOM_STORE_SAVE_BATCH_CHUNKS` set (1-64), a sender
+  thread puts each batch while the save packs the next. A non-integer or a value outside
   0-64 raises at connector init, and so, with the flag at 1-64, does
   `OFFLOAD_COPY_WORKERS` > 1: the sender's one preparing flag serves a
   single save thread.
@@ -771,6 +773,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
 | `mooncake_store.session_migrate_margin` | unset | With DP session affinity, lets a session move off its owner once the owner holds `max(1, margin × mean)` requests above the per-rank mean and another rank is as far below it; the new rank may then reuse the session's saved chunks from the Store, as much of the history its new prompt still starts with (by prompt hash chain), past the new rank's own cached prefix, as clears the load floor (`OFFLOAD_MIN_LOAD_TOKENS`) in whole chunks and, for a model whose per-request state resumes only at a checkpoint or replays below the hit, up to where the load can restore that state; routing charges it the rest as prefill. Unset keeps sessions pinned. Needs one shared pool (refused with `pools` on distinct masters) and a role that both saves and loads (`offload` / `kv_both`; otherwise ignored, with a warning). With DP across nodes, every rank must reach that same Store: each node checks only its own config. Must be >= 0. |
+| `mooncake_store.worker_metrics_port_base` | unset | Every worker serves its Mooncake client's own metrics over HTTP (`/metrics`), on port `base + dp_rank * W + rank`, where `W` is the workers of one DP replica (pipeline stages × TP) and `rank` the worker's place among them. Servers that share a host need ranges that do not overlap: Mooncake goes on without the endpoint when its port is taken, and says so only in its own log. The lookup clients serve none. The endpoint has no authentication, and Mooncake has to be new enough to offer it (v0.3.14 is). Refused with prefill context parallelism, whose workers share a Store rank. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
 
 `OFFLOAD_COPY_WORKERS`, `OFFLOAD_LOAD_WORKERS`, `OFFLOAD_MIN_LOAD_TOKENS`,
@@ -941,7 +944,7 @@ flowchart LR
 
     subgraph WORK["WORKER · one per TP rank"]
         direction TB
-        LK["LookupServer<br/>(rank 0 authoritative)"]
+        LK["LookupServer<br/>(the shortest hit of all ranks counts)"]
         SL["start_load_kv() — enqueue work<br/>DSV4 snapshots SLOT before return"]
         CE["CacheEngine.retrieve() / .store()<br/>BlockGPUConnector + DenseKVByteCodec"]
         SL --> CE
@@ -1059,7 +1062,7 @@ Active SLOT directly and later native checkpoints again use PAGE units.
 Runs in the EngineCore process. It decides **what** to load/save; it never
 touches GPU memory.
 
-- **`get_num_new_matched_tokens(seq)`** — on a new request, queries the worker's
+- **`get_num_new_matched_tokens(seq)`** — on a new request, queries every rank's
   `LookupServer` over ZMQ for how many prompt tokens LMCache holds. The query is
   the expensive part (prompt copy, chunk hashing, blocking round trip on the
   scheduler thread) and the call runs *before* allocation, so a request that
@@ -1101,7 +1104,7 @@ Runs in each TP-rank worker. It does the actual byte movement.
 
 - **`register_kv_caches`** — builds `DenseKVByteCodec` for dense KV or one
   `DSV4PageSlotCodec` for DSV4 PAGE and SLOT regions, then creates the LMCache
-  engine and (on rank 0) the `LookupServer`. Stateful PAGE registration also
+  engine and this rank's `LookupServer`. Stateful PAGE registration also
   requires complete SLOT geometry and creates its checkpoint codec/store,
   admission pool, and fingerprint; partial initialization fails startup.
 - **`start_load_kv(metadata)`** — enqueues each load on `_load_executor` and each
@@ -1128,12 +1131,12 @@ Runs in each TP-rank worker. It does the actual byte movement.
 Following one request end to end ties the pieces together:
 
 1. **Lookup.** A new request arrives; the scheduler's
-   `get_num_new_matched_tokens` asks the rank-0 `LookupServer` over ZMQ how many
-   prompt tokens LMCache holds — once per request, not once per step: if
-   allocation fails the request comes back at the same frontier and the
-   remembered hit answers it (see the scheduler-side description above). If that
-   hit exceeds the HBM prefix cache, it records a `LoadSpec` and **parks** the
-   sequence in `WAITING_FOR_REMOTE_KVS`.
+   `get_num_new_matched_tokens` asks every rank's `LookupServer` over ZMQ how many
+   prompt tokens LMCache holds, and takes the shortest answer — once per request,
+   not once per step: if allocation fails the request comes back at the same
+   frontier and the remembered hit answers it (see the scheduler-side description
+   above). If that hit exceeds the HBM prefix cache, it records a `LoadSpec` and
+   **parks** the sequence in `WAITING_FOR_REMOTE_KVS`.
 2. **Decide.** After blocks are allocated, `_decide_load_after_alloc` re-checks the
    *real* HBM floor and chooses load vs. recompute (see
    [When Does a Reload Actually Happen?](#when-does-a-reload-actually-happen)).
@@ -1601,11 +1604,13 @@ corrupt write:
 
 ## TP > 1 Notes
 
-- **Lookup is rank-0-authoritative** (`cfg.lookup_server_worker_ids = [0]`). The
-  connector saves on **all** ranks in lockstep, so rank 0's "is it offloaded?"
-  answer is correct for the whole group; each rank then loads its own KV shard.
-  Without this, the client took `min()` over per-rank lookups and a single rank
-  returning 0 made the scheduler always recompute.
+- **Every rank answers a lookup, and the shortest hit counts**
+  (`cfg.lookup_server_worker_ids = []`). Each rank loads its own KV shard from its
+  own pool, and each pool evicts on its own. A prefix that one rank has evicted
+  cannot be restored, whatever rank 0 still holds, so one rank that answers 0 makes
+  the scheduler recompute. The lookup also pins the chunks and refreshes their LRU
+  order on every rank that it asks. `LMCACHE_LOOKUP_SERVER_WORKER_IDS` limits it to
+  the ranks it names.
 - **Load is all-or-nothing.** If any rank's shard is missing, `_do_load_req`
   reports `failed_loading` and the scheduler recomputes — no half-loaded state.
 - **AOS1 is rank-local.** Its key and header contain TP size/rank, and its
@@ -1788,9 +1793,9 @@ env var. This per-thread isolation is exactly why load and save never contend.
 ### `config.py` & `metadata.py` — wiring and descriptors
 
 - **`config.py`** — `build_lmcache_config()` reads `LMCACHE_*` env, forces
-  `use_gds=False` (cufile hangs without NVMe-GDS hardware), and sets
-  `lookup_server_worker_ids=[0]` so rank 0 is the authoritative lookup answerer at
-  TP>1. `build_lmcache_metadata()` fills `kv_shape` from `hf_config` and pins a
+  `use_gds=False` (cufile hangs without NVMe-GDS hardware), and lets every rank
+  answer a lookup unless `lookup_server_worker_ids` is set.
+  `build_lmcache_metadata()` fills `kv_shape` from `hf_config` and pins a
   shared `engine_id` so the scheduler's lookup client and the workers' lookup
   servers derive the **same** ZMQ socket path, one per server
   (`server_instance_id`) and DP rank.
@@ -1837,7 +1842,6 @@ LMCache version, these are what to re-check.**
 | **`DSV4CheckpointCodec` / `DSV4CheckpointStore`** | *(separate request-state checkpoint)* | Request state is one boundary snapshot, not token-chunked PAGE data | AOS1 uses the engine's `StorageManager` directly; it does not replace or fork `LMCacheEngine.store/retrieve` |
 | `engine.fmt = opaque_record_format()` (`EC_TD`) + `post_init()` | the format LMCache would pick for allocation | Each opaque uint8 blob has shape `(1, nbytes)` so allocator and cleanup share a valid record dimension; token coverage comes from the token database | `_offload_common.py` `build_offload_engine`; the record itself is defined in `metadata.py` |
 | `get_or_create(…, lambda t,s: None, lambda o,s: o)` | LMCache's trailing token-processing / output-transform callbacks | We don't use LMCache's token-shaping hooks — our codec moves raw bytes | Passed as no-op / identity callables |
-| `cfg.lookup_server_worker_ids = [0]` | default: every rank answers lookup, client takes `min()` | At TP>1 a non-rank-0 shard returning 0 would zero out a real hit; rank 0 is made authoritative | `config.py` (see [TP > 1 Notes](#tp--1-notes)) |
 | `cfg.use_gds = False` | LMCache may enable cufile GDS | cufile init hangs without NVMe-GDS hardware here | `config.py` |
 | `StateByteCodec.touch` | `LocalCPUBackend.touch_cache()` after `contains(pin=True)` | A pin needs a paired unpin, and `keys_in_request` belongs to the concurrent KV lookup | `cache_policy.update_on_hit(key, hot_cache)` under `cpu_lock`, resolved once at bind; if one is missing it warns and touches only confirm presence |
 
@@ -2107,17 +2111,22 @@ Common diagnostics:
   `block_regions`, or startup rejected incomplete PAGE/SLOT geometry, PP, or
   an invalid staging count. Treat startup exceptions as
   configuration errors; do not force PAGE-only stateful operation.
-- **`SLOT sidecar load missing`:** PAGE may exist, but the boundary is not
-  restorable. Expected causes include a failed earlier sidecar save and
-  scheduler restart (version-1 discovery is session-local). Recompute is the
-  correct outcome.
-- **Fingerprint, TP, boundary, payload-size, or CRC failure:** the object is
-  stale, from different geometry/rank, truncated, or corrupt. Start a fresh
-  cache generation; do not bypass validation.
-- **`SLOT ... staging exhausted`:** all full-SLOT rows are reserved. PAGE save
-  can still succeed, but no sidecar commit occurs; load recomputes. Increase
-  `OFFLOAD_SLOT_STAGING_SLOTS` only after accounting for
-  `slot_bytes × staging_slots` HBM.
+- **`SLOT sidecar load failed` with `reason=sidecar_unavailable`:** PAGE was
+  loaded, but the tier has evicted the boundary's sidecar, or the sidecar failed
+  validation and was dropped. Recompute is the correct outcome. (A boundary whose
+  sidecar save failed, or that an earlier scheduler stored, is not offered for a
+  load at all: version-1 discovery is session-local.)
+- **Fingerprint, TP, boundary, payload-size, or CRC failure:** the log does not
+  name the failed check; the load ends with `reason=sidecar_unavailable`, as
+  above. The object is stale, from different geometry/rank, truncated, or
+  corrupt. Start a fresh cache generation; do not bypass validation.
+- **`SLOT sidecar load failed` with `reason=staging_or_submission`, or `SLOT
+  sidecar save failed` with `reason=operation error_type=RuntimeError`:** no
+  full-SLOT row was free. PAGE save can still succeed, but no sidecar commit
+  occurs; load recomputes. Increase `OFFLOAD_SLOT_STAGING_SLOTS` only after
+  accounting for `slot_bytes × staging_slots` HBM. Both lines have other causes:
+  the load's executor refused the load (`failed to submit load`), or the save's
+  snapshot copy failed or its PAGE store raised a `RuntimeError`.
 - **`reason=stateful_nonzero_hbm_floor` in debug load-skip logs:** version 1
   intentionally skips a stateful LMCache load when allocation found a partial
   HBM prefix. This is a correctness guard, not a storage miss.

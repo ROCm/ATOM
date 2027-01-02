@@ -30,7 +30,7 @@ def flat_token_positions(dspark_proposer):
 
 def test_flat_positions_pass_through(flat_token_positions):
     pos = torch.arange(7)
-    assert torch.equal(flat_token_positions(pos), pos)
+    assert flat_token_positions(pos) is pos
 
 
 def test_a_retained_batch_dimension_is_flattened(flat_token_positions):

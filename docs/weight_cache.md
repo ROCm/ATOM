@@ -10,6 +10,9 @@ loaded weights (and its drafter's) on the GPUs:
 
 The server's log says when a daemon's weights cannot be used, and why.
 
+For model and kernel changes, see [Weight cache rules for model code](weight_cache_rules.md)
+for guidance on shared storage, post-load hooks and testing a `load`.
+
 Not refused, and not run with the cache: prefill or decode context
 parallelism, mixed prefill-decode scheduling, several API server processes
 (`--api-server-count`), the gRPC port, data parallelism without expert
@@ -21,7 +24,7 @@ EPLB.
 | `ATOM_PRELOAD` | Effect |
 | --- | --- |
 | `1` (or `true`, `yes`, `on`) | The launch starts a daemon with its engine's arguments if there is none, and maps its weights when the [cache key](#cache-key) matches. A daemon whose key does not match is replaced once; if that one cannot be used either, the launch loads from disk. |
-| `daemon` | An API server launched so only loads the weights and serves them to `ATOM_PRELOAD=1` servers; it takes no requests. Only the API server reads this value: an engine built elsewhere runs as usual. |
+| `daemon` | An API server launched so only loads the weights and serves them to `ATOM_PRELOAD=1` servers; it takes no requests. Only the API server acts on this value: an engine built elsewhere runs as usual, except that any value but `off` keeps FlyDSL MXFP4 MoE experts on gfx1250 in the ordinary shuffled layout (no IOD placement). |
 | unset, `0`, `false`, `no`, `off` | Off. |
 
 - The first launch waits for the daemon's load. The restarts are what it
@@ -39,6 +42,9 @@ The daemon holds what a model's load leaves, and the servers map it:
   drafter's.
 - What a module computes from weight values in its post-load processing.
 
+The daemon sends host tensors by value. It refuses an export if their
+combined storage exceeds 256 MiB.
+
 What a server reads from the checkpoint itself, or makes of the weights
 later, is its own as without the cache, and a `load` writes none of it (see
 [`load`](#load)):
@@ -46,10 +52,10 @@ later, is its own as without the cache, and a `load` writes none of it (see
 - what a module makes of the weights itself, once they are final or on
   first use. Its post-load hook (`post_load`), if it has one, runs after the
   load and again after each write, the model's and the drafter's. The graphs
-  captured since read what a hook made where it was, so a `load` is taken
-  only where the class of every module with a hook says that the hook makes
-  it again in the same memory (`post_load_in_place = True`: DeepSeek-V4.1's
-  DSpark draft, for its fused context KV, stacked norms and noise row);
+  captured before a change still read the original addresses. A `load` of
+  a different checkpoint requires `post_load_in_place = True` on each
+  module class with a hook (see the
+  [hook examples](weight_cache_rules.md#server-side-copies));
 - the copies mono kernels keep of the weights: a server on which they may
   serve takes no `load`;
 - tables an attention backend reads when it is built (DeepSeek-V4.1's Engram
@@ -69,7 +75,7 @@ A launch goes without the cache, with a warning, and loads from disk:
 - for a second engine built in a process whose first one uses a daemon.
 
 ATOM running inside another engine (plugin mode) never uses the cache, and
-says nothing about it: `ATOM_PRELOAD` is not read there.
+says nothing about it: the cache is not used there.
 
 The server also falls back to a disk load:
 
@@ -172,7 +178,7 @@ Three cases to know:
   weights and for a launch whose drafter is a checkpoint of its own: see
   [`load`](#load)).
 
-Answers of `status`:
+### `status`
 
 | Status | Body |
 | --- | --- |
@@ -251,11 +257,12 @@ A `load` is refused:
 - for a server started with mono kernels on (`ATOM_MONO_ENABLE`, the
   default): they may keep copies of the weights. Start the servers with
   `ATOM_MONO_ENABLE=0` to use `load`;
-- for a server whose model or drafter has a module with a post-load hook
-  (`post_load`) that is not declared to make what it keeps again in the
-  same memory (`post_load_in_place = True` on the module's class, the word
-  of the hook's owner): the refusal names the classes. MiniMax-M3's hooks
-  are not declared, so its launch takes no `load`;
+- when `post_load_refusal` finds a model or drafter hook whose class lacks
+  `post_load_in_place = True`. With mono off, `ModelRunner.other_weights_refusal`
+  calls this check when the engine starts serving. If all TP ranks reply
+  successfully, the engine uses rank 0's answer and the daemon keeps it for
+  the launch. The refusal names the classes. MiniMax-M3 leaves its hooks
+  undeclared, so its launch refuses a different checkpoint;
 - for a launch whose drafter is a checkpoint of its own (`--draft-model`: an
   Eagle3 head, a DSpark draft apart from the model): its weights are not
   written in this version, whether the daemon holds them or a server loaded
@@ -372,8 +379,8 @@ Each is refused or goes without the cache today, as said above, and is to
 come by itself:
 
 - `load` with mono kernels on;
-- `load` for a model or drafter whose post-load hook is not declared to run
-  again in place (MiniMax-M3's);
+- `load` of a different checkpoint when the [hook check](#load) reports an
+  undeclared model or drafter hook;
 - `load` for a launch whose drafter is a checkpoint of its own (its weights
   written too);
 - `stop` and `load` with a KV connector;
@@ -431,8 +438,8 @@ come by itself:
   hook does (`post_load_in_place`). That is the owner's word and nothing
   checks it: a copy with no hook at all, or one a declared hook puts in new
   memory, stays the old checkpoint's for the graphs captured before the
-  write. A hook that is not declared refuses a `load` (above). Other models'
-  modules have not been looked through.
+  write. The [hook check](#load) can miss hooks absent from TP rank 0 or
+  added later.
 - **Tables read at launch.** A `load` of a checkpoint whose Engram tables
   hold other values (DeepSeek-V4.1) is not detected: that they are the same
   is the caller's to guarantee, and the servers go on with the tables they

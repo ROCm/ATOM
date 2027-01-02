@@ -17,6 +17,7 @@ from atom.model_ops.attentions.pool_layout.v4_pool_geometry import (
     visible_csa,
     visible_hca,
 )
+from atom.plugin.deepseek_v4_state_slots import reset_state_slots
 from atom.plugin.sglang.runtime.context import is_draft_extend_mode
 
 ATOM_DEEPSEEK_V4_BLOCK_SIZE = 128
@@ -1804,6 +1805,7 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
     _stage_graph_state_slots(md, bufs, slot_arr, bs)
     _resolve_v4_pool_geometry(md, proxy_pool, model)
     md.batch_id_per_q_token = bufs.stage(bufs.batch_id, batch_pad, t_pad)
+    md.swa_batch_ids = md.batch_id_per_q_token
     n_csa = (seq_np // CSA_RATIO).astype(np.int32)
     md.n_committed_csa_per_seq_cpu = n_csa
     md.n_committed_csa_per_seq = bufs.stage(bufs.n_csa, n_csa, bs)
@@ -2172,6 +2174,7 @@ def build_atom_v4_verify_graph_metadata_from_sglang(
         _stage_graph_state_slots(md, bufs, slot_arr, bs)
     _resolve_v4_pool_geometry(md, proxy_pool, model)
     md.batch_id_per_q_token = bufs.stage(bufs.batch_id, batch_np, total)
+    md.swa_batch_ids = md.batch_id_per_q_token
 
     n_csa = (seq_np // CSA_RATIO).astype(np.int32)
     md.n_committed_csa_per_seq_cpu = n_csa
@@ -2414,6 +2417,7 @@ def build_atom_v4_attention_metadata_from_sglang(
     _resolve_v4_pool_geometry(md, proxy_pool)
     _bind_v4_state_slots(md)
     md.batch_id_per_q_token = torch.from_numpy(batch_np).to(device=device)
+    md.swa_batch_ids = md.batch_id_per_q_token
     md.n_committed_csa_per_seq_cpu = (seq_np // CSA_RATIO).astype(np.int32)
     md.n_committed_csa_per_seq = torch.from_numpy(md.n_committed_csa_per_seq_cpu).to(
         device=device
@@ -2688,23 +2692,5 @@ def reset_deepseek_v4_state_slots(model, slots) -> None:
     """Clear SWA and compressor state for newly assigned fresh-prefill slots."""
     if not slots:
         return
-    idx = None
-    for block in _iter_deepseek_v4_cache_blocks(model):
-        attn = getattr(block, "attn", None)
-        swa = getattr(attn, "swa_kv", None)
-        if isinstance(swa, torch.Tensor):
-            if idx is None:
-                idx = torch.as_tensor(
-                    sorted(slots), dtype=torch.long, device=swa.device
-                )
-            swa[idx] = 0
-        for compressor in (
-            getattr(attn, "compressor", None),
-            getattr(getattr(attn, "indexer", None), "compressor", None),
-        ):
-            if compressor is None or idx is None:
-                continue
-            if isinstance(getattr(compressor, "kv_state", None), torch.Tensor):
-                compressor.kv_state[idx] = 0
-            if isinstance(getattr(compressor, "score_state", None), torch.Tensor):
-                compressor.score_state[idx] = float("-inf")
+    attns = [block.attn for block in _iter_deepseek_v4_cache_blocks(model)]
+    reset_state_slots(attns, slots)

@@ -24,6 +24,36 @@ def max_schedulable_decode_bs(
     return min(max_num_seqs, max_num_batched_tokens // full_q_len)
 
 
+def num_tokens_per_req(config, has_drafter: bool = True) -> int:
+    """A decode graph's tokens a request: the draft tokens and one where the
+    rank runs the drafter (a speculative config on the last PP stage; its
+    ``mtp_k`` is ``num_speculative_tokens``), else one.
+
+    ``ModelRunner.capture_cudagraph``'s ``full_q_len`` and the mono runners'
+    AOT preloads' (``aot_keys.graph_rows``)."""
+    spec = config.speculative_config if has_drafter else None
+    return 1 if spec is None else 1 + spec.num_speculative_tokens
+
+
+def captured_decode_sizes(config, full_q_len: int, ladder=None) -> list[int]:
+    """The decode batch sizes this deployment captures a CUDA graph at,
+    widest first: the capture ladder (``Config.capture_sizes``, or
+    ``ladder``, a runner's rounding of it) up to the widest decode batch the
+    scheduler admits at ``full_q_len`` tokens a request
+    (``max_schedulable_decode_bs``, ``num_tokens_per_req``); none under
+    ``--enforce-eager``, which captures no graph.
+
+    ``ModelRunner.capture_cudagraph`` captures these, and the mono runners'
+    AOT preloads build the kernels of these (``aot_keys.graph_rows``)."""
+    if config.enforce_eager:
+        return []
+    max_bs = max_schedulable_decode_bs(
+        config.max_num_seqs, config.max_num_batched_tokens, full_q_len
+    )
+    sizes = config.capture_sizes if ladder is None else ladder
+    return sorted((s for s in sizes if s <= max_bs), reverse=True)
+
+
 def max_schedulable_decode(runner) -> tuple[int, int]:
     """The largest decode one rank can schedule -> ``(requests, width)``.
 
