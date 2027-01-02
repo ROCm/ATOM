@@ -2027,6 +2027,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_MAX_INFLIGHT": lambda: (
         _optional_int_env("ATOM_PP_MAX_INFLIGHT", min_value=0) or 0
     ),
+    # Forwards a pipeline stage launches ahead of the one its GPU has begun
+    # (`pp_launch_lead.py`). 0 (default): usually what its slots allow, one fewer
+    # than the stages; other waits can come sooner, for example ATOM_PP_MAX_INFLIGHT.
+    "ATOM_PP_LAUNCH_LEAD": lambda: (
+        _optional_int_env("ATOM_PP_LAUNCH_LEAD", min_value=0) or 0
+    ),
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",

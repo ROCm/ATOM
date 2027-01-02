@@ -99,6 +99,7 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
 )
+from atom.model_engine.pp_launch_lead import bound_launch_lead
 from atom.model_engine.recapture import RunnerRecapture
 from atom.model_engine.run_labels import build_run_label
 from atom.model_engine.scheduler import (
@@ -2137,7 +2138,8 @@ class ModelRunner:
         ]
         # One event per slot, marking completion of the last forward that used
         # it. Fresh (never-recorded) events synchronize immediately, so the
-        # first pass over the ring is unthrottled.
+        # first pass over the ring is unthrottled, unless ATOM_PP_LAUNCH_LEAD
+        # bounds it.
         self._fv_slot_events = [torch.cuda.Event() for _ in range(pp_size)]
         logger.info(f"forward_vars ring: {pp_size} slots (pipeline parallel)")
 
@@ -2145,12 +2147,12 @@ class ModelRunner:
         self.publication_registry = PublicationRegistry()
         self._h2d_owners = []
         self._h2d_groups = []
-        for index, variables in enumerate(self._fv_ring):
-            event = (
-                self._stage_h2d_done
-                if self._fv_slot_events is None
-                else self._fv_slot_events[index]
-            )
+        events = (
+            [self._stage_h2d_done]
+            if self._fv_slot_events is None
+            else bound_launch_lead(self._fv_slot_events)
+        )
+        for variables, event in zip(self._fv_ring, events):
             owner, groups = self.build_h2d_slot(variables, event)
             self._h2d_owners.append(owner)
             self._h2d_groups.append(groups)
@@ -2286,8 +2288,9 @@ class ModelRunner:
         their copies are in flight. They must therefore enter this gate and
         record the event just like real forwards.
 
-        The publication owner uses the existing single-slot or PP slot event,
-        then opens one ledger epoch before any producer writes host metadata.
+        The publication owner uses the existing single-slot or PP slot event
+        (wrapped by `bound_launch_lead` with ATOM_PP_LAUNCH_LEAD), then opens one
+        ledger epoch before any producer writes host metadata.
         """
         self.h2d_owner.begin()
 
