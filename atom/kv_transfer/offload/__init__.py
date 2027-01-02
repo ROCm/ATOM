@@ -121,6 +121,8 @@ def register_backends(factory) -> None:
         keeps_draft_window_state=True,
         # Sessions may move off a crowded owner when a margin is set.
         shares_pool="atom.kv_transfer.offload.mooncake_store.config:pool_sharing",
+        # Background poller for `mooncake_master` HTTP `/metrics` DRAM occupancy.
+        host_metrics_poller="atom.kv_transfer.offload.mooncake_store.master_metrics:create_poller",
     )
 
     factory.register(

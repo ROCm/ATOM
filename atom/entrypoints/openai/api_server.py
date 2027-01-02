@@ -300,6 +300,7 @@ _stream_batch_dispatcher: StreamBatchDispatcher | None = None
 # FrontendHub that feeds the workers' requests to the engine.
 _frontend_hub_uds: str | None = None
 _frontend_hub = None
+_host_kv_poller = None
 # In a front-end worker: (FrontendStatsBoard, worker index), published on the
 # metrics cadence so the hub's /metrics covers this process too.
 _frontend_stats = None
@@ -2486,9 +2487,20 @@ async def _periodic(interval: float, step: Callable[[], Awaitable[None]]) -> Non
             logger.warning("%s failed", step.__name__, exc_info=True)
 
 
+def _attach_host_kv_poller(engine_config) -> None:
+    """Start and attach the host-KV metrics poller on the API hub, if configured."""
+    global _host_kv_poller
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    poller = KVConnectorFactory.create_host_metrics_poller(engine_config)
+    _host_kv_poller = poller
+    _metrics_exporter.attach_host_kv_usage(None if poller is None else poller.snapshot)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager for startup and shutdown."""
+    global _host_kv_poller
     await asyncio.to_thread(initialize_tracing)
     metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
     logger.info("Server started successfully and ready to accept requests")
@@ -2524,6 +2536,10 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*_background_tasks, return_exceptions=True)
         _background_tasks.clear()
         await _metrics_exporter.wait_for_render()
+        if _host_kv_poller is not None:
+            _metrics_exporter.attach_host_kv_usage(None)
+            _host_kv_poller.close()
+            _host_kv_poller = None
         logger.info("Server shutting down, releasing resources...")
         try:
             try:  # gRPC first: its calls end, seqs aborted, while the engine runs
@@ -5186,6 +5202,7 @@ def main():
 
     engine = engine_args.create_engine(tokenizer=tokenizer)
     _setup_stream_dispatch(args)
+    _attach_host_kv_poller(engine.config)
 
     # Wire the batched stream-flush hook: per-seq stream callbacks only buffer
     # their chunks into a thread-local; the engine core manager's output thread

@@ -461,6 +461,28 @@ class _AtomMetricsCollector:
             metric.add_metric([], float(value))
             yield metric
 
+        if describe or "host_kv_cache_usage_ratio" in offload:
+            for name, documentation, key in (
+                (
+                    "atom:host_kv_cache_usage_ratio",
+                    "Fraction of host KV offload pool capacity currently allocated.",
+                    "host_kv_cache_usage_ratio",
+                ),
+                (
+                    "atom:host_kv_cache_used_bytes",
+                    "Bytes currently allocated in the host KV offload pool.",
+                    "host_kv_cache_used_bytes",
+                ),
+                (
+                    "atom:host_kv_cache_total_bytes",
+                    "Total capacity in bytes of the host KV offload pool.",
+                    "host_kv_cache_total_bytes",
+                ),
+            ):
+                metric = GaugeMetricFamily(name, documentation)
+                metric.add_metric([], float(offload.get(key, 0.0)))
+                yield metric
+
         mtp = snapshot.get("mtp", {})
         for name, documentation, value in (
             (
@@ -656,6 +678,8 @@ class AtomMetricsExporter:
         self._stream_silence = stream_silence
         # Front-end worker readings (--api-server-count > 1), set by the hub.
         self._frontend_board = None
+        # Optional live host-KV pool `(used_bytes, total_bytes)` reader.
+        self._host_kv_usage: Callable[[], tuple[int, int] | None] | None = None
         self._lock = threading.Lock()
         self._snapshot: Snapshot = {}
         self._refresh_errors = 0
@@ -687,12 +711,33 @@ class AtomMetricsExporter:
             last_refresh = self._last_refresh
         # A renderer must not hold up the API loop's next update while copying
         # the engine state. The captured snapshot is immutable here.
-        return copy.deepcopy(snapshot), refresh_errors, last_refresh
+        copied = copy.deepcopy(snapshot)
+        host_kv = self.host_kv_usage()
+        if host_kv is not None and host_kv[1] > 0:
+            used_bytes, total_bytes = host_kv
+            offload = copied.setdefault("offload", {})
+            offload["host_kv_cache_used_bytes"] = used_bytes
+            offload["host_kv_cache_total_bytes"] = total_bytes
+            offload["host_kv_cache_usage_ratio"] = min(
+                max(used_bytes / total_bytes, 0.0), 1.0
+            )
+        return copied, refresh_errors, last_refresh
 
     def attach_frontend_board(self, board) -> None:
         """Export the front-end workers' silence and GC readings too.
         ``board`` provides ``longest_silence()`` and ``gc_readings()``."""
         self._frontend_board = board
+
+    def attach_host_kv_usage(
+        self, reader: Callable[[], tuple[int, int] | None] | None
+    ) -> None:
+        """Attach an O(1) reader returning ``(used_bytes, total_bytes)`` for the
+        host KV offload pool, or ``None`` to detach."""
+        self._host_kv_usage = reader
+
+    def host_kv_usage(self) -> tuple[int, int] | None:
+        reader = self._host_kv_usage
+        return reader() if reader is not None else None
 
     def other_processes_gc(self) -> list[tuple[str, list, tuple]] | None:
         board = self._frontend_board
