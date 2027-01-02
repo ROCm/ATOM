@@ -721,8 +721,8 @@ sparse / DSA, and **DSpark** (`--method dspark`) on Kimi-K3. Both verify several
 step, so decode runs with query length `q > 1`. That is where DCP's round-robin
 sharding starts to matter: whenever such a decode is **causal**, its mask has to
 be expressed on **global** token positions rather than the rank-local ones the
-kernel sees. MTP is causal and needs that treatment; DSpark's draft block is
-bidirectional and skips it.
+kernel sees. MTP uses that treatment. The bidirectional Kimi-K3 MLA draft
+uses the plain decode path. A standalone causal MLA draft requires DCP=1.
 
 ### MTP (dense MLA and sparse / DSA)
 
@@ -776,11 +776,16 @@ pass instead of `k` serial passes. Two properties decide how it meets DCP:
   `block_table[p // (block_size × dcp)] × block_size + (p % (block_size × dcp)) // dcp`;
   positions this rank does not own are written as `-1` and dropped. A sequence of
   `L` global tokens contributes `ceil((L − rank) / dcp)` local rows.
-- **The draft block is bidirectional**, not causal: every one of the `T` draft
+- **The original Kimi K3 draft block is bidirectional**: every one of the `T` draft
   positions attends the whole block. So even though `q > 1`, there is no mask to
   place on global positions and the `cprr` kernel is not used — the plain decode
   path is correct. (The target's own verify pass rebuilds its metadata with
   `causal` back to its default, so this never leaks.)
+
+A standalone MLA draft trained with a causal block mask sets
+`full_attention_causal` in its checkpoint config. Its persistent MLA work plan
+uses token slots to stop each query at its own position. This plan requires
+`decode_context_parallel_size=1`.
 
 **Support matrix:**
 

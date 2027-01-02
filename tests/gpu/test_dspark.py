@@ -2376,6 +2376,7 @@ def _paged_proposer(
         max_model_len=max_model_len,
         kv_cache_dtype="auto",
     )
+    p.speculative_config = types.SimpleNamespace(draft_model_hf_config=draft_hf)
     p.dtype = torch.bfloat16
     p.model = model
     if model is None:
@@ -3239,8 +3240,9 @@ def test_lossless_sampling_arms_on_the_built_gqa_draft(monkeypatch):
 )
 def test_csr_buffers_are_allocated_only_for_mla_block_plans(module, cls_name, is_mla):
     """Only the MLA block plan builds a CSR (`_blk_kv_indices` is max_bs x
-    max_model_len). A non-MLA draft returns from `_build_paged_block_metadata`
-    before the CSR build, so it gets none of the CSR buffers."""
+    `speculative_kv_token_capacity`). A non-MLA draft returns from
+    `_build_paged_block_metadata` before the CSR build, so it gets none of the
+    CSR buffers."""
     proposer = importlib.import_module("atom.spec_decode.dspark_proposer")
     draft_cls = getattr(importlib.import_module(module), cls_name)
     assert draft_cls.block_attention_is_mla is is_mla
@@ -3266,7 +3268,8 @@ def test_csr_buffers_are_allocated_only_for_mla_block_plans(module, cls_name, is
         "_blk_saved_page0",
     )
     if is_mla:
-        assert p._blk_kv_indices.numel() == 8 * (4096 + 7)
+        # max_model_len + 2k + 1 deferred placeholders + k block lookahead.
+        assert p._blk_kv_indices.numel() == 8 * (4096 + 2 * 7 + 1 + 7)
         assert all(hasattr(p, name) for name in csr)
     else:
         assert not any(hasattr(p, name) for name in csr)

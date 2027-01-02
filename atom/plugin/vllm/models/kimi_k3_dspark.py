@@ -31,6 +31,7 @@ class KimiK3DSparkDraft(KimiK3DSparkBase):
         hidden_states = (
             inputs_embeds if inputs_embeds is not None else self.embed_tokens(input_ids)
         )
+        positions = self.rope_positions(positions)
         residual = None
         for layer in self.layers:
             hidden_states, residual = layer(positions, hidden_states, residual)
@@ -53,6 +54,7 @@ class KimiK3DSparkDraft(KimiK3DSparkBase):
         either way.
         """
         per_layer_slots = isinstance(slot_mappings, (list, tuple))
+        positions = self.rope_positions(positions)
         for i, layer in enumerate(self.layers):
             layer.self_attn.write_context_kv(
                 ctx_hidden,

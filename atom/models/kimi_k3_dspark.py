@@ -57,6 +57,7 @@ and no embed_tokens; its ``rope_interleave: true`` is the same interleaved rope.
 """
 
 from collections.abc import Sequence
+from copy import copy
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -84,6 +85,8 @@ from atom.model_ops.linear import (
 from atom.models.deepseek_v2 import _fuse_rmsnorm_quant, yarn_get_mscale
 from atom.models.dspark_draft import (
     DSparkDraftModel,
+    check_rope_covers,
+    draft_quant_config,
     draft_rope_kwargs,
     linear_out,
 )
@@ -126,15 +129,9 @@ class K3DSparkMLAAttention(nn.Module):
     * :meth:`forward` -- the block pass. Ordinary MLA self-attention over the
       draft block's own hidden states.
 
-    NOTE on causality: the draft block must attend NON-causally (every block
-    position sees the whole block, not just its prefix); the block is decoded in
-    one parallel pass, so intra-block order is carried by RoPE, not by a mask.
-    That is settled -- sglang types these layers ``ENCODER_ONLY``, vLLM passes
-    ``non_causal_multi_token_decode=True``, and vLLM ships a
-    ``test_dspark_noncausal_sparse_mla``. ATOM expresses it in
-    :class:`DSparkProposer`, which clears ``attn_metadata.causal`` and plans the
-    decode's work descriptors non-causally; the head padding chosen in
-    :meth:`__init__` is what keeps a non-causal kernel dispatchable.
+    :class:`DSparkProposer` plans the block pass using the draft's mask.
+    Existing Kimi K3 MLA drafts use bidirectional attention. A draft trained
+    with in-block causal attention declares ``full_attention_causal``.
     """
 
     def __init__(
@@ -543,8 +540,15 @@ class KimiK3DSpark(DSparkDraftModel):
 
     def __init__(self, atom_config: "Config", layer_offset: int = 0) -> None:
         super().__init__()
-        self.atom_config = atom_config
         config = atom_config.hf_config
+        if getattr(config, "quantize_with_target", True) is False:
+            # Keep the engine's deployment quantization available to legacy
+            # drafts. A BF16 export can explicitly use its own configuration.
+            atom_config = copy(atom_config)
+            atom_config.quant_config = draft_quant_config(
+                config, draft="Kimi-K3 DSpark"
+            )
+        self.atom_config = atom_config
         self.hf_config = config
 
         self.hidden_size = config.hidden_size
@@ -572,6 +576,9 @@ class KimiK3DSpark(DSparkDraftModel):
                 for i in range(config.num_hidden_layers)
             ]
         )
+        rope_rows = self.layers[0].self_attn.rotary_emb.cos_cache.shape[0]
+        check_rope_covers(atom_config.max_model_len, rope_rows)
+        self._rope_max_row = rope_rows - 1
         self.final_norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         self.init_block_fields(config)
         # Markov-head vocab, exposed at the top level so the proposer can clamp
@@ -591,6 +598,18 @@ class KimiK3DSpark(DSparkDraftModel):
         return self.layers[0].self_attn.mla_attn.layer_num
 
     # ---- drafting entry points (called by the proposer) --------------------
+
+    def rope_positions(self, positions: torch.Tensor) -> torch.Tensor:
+        # Only speculative rows can pass the cache's last position. Keep the
+        # original positions for causal metadata and KV addressing.
+        return positions.clamp(max=self._rope_max_row)
+
+    def write_context_kv(
+        self, taps, positions, slot_mapping=None, pcp_num_tokens=None
+    ) -> None:
+        super().write_context_kv(
+            taps, self.rope_positions(positions), slot_mapping, pcp_num_tokens
+        )
 
     def project_context(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:
         """``context_norm(context_proj(concat(taps)))`` -- the shared context.

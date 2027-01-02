@@ -188,6 +188,20 @@ def linear_out(output):
     return output[0] if isinstance(output, tuple) else output
 
 
+def check_rope_covers(max_model_len: int, rope_rows: int) -> None:
+    """Refuse a `max_model_len` past the draft's rope cache.
+
+    With it covered, only speculative rows past `max_model_len` can pass the
+    cache's last row, and the drafts clamp those rows to it.
+    """
+    if max_model_len > rope_rows:
+        raise ValueError(
+            f"max_model_len {max_model_len} exceeds the DSpark draft's rope "
+            f"cache of {rope_rows} positions; lower --max-model-len to at "
+            f"most {rope_rows}"
+        )
+
+
 def draft_rope_kwargs(config, *, is_neox_style: bool, rope_type=None) -> dict:
     """`get_rope` arguments from a standalone draft's OWN config.
 

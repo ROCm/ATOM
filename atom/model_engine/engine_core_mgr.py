@@ -2939,8 +2939,8 @@ class CoreManager:
 
         Thread(target=watch, name=f"{self.label}-rank-death", daemon=True).start()
 
-    def get_output(self) -> list[Sequence]:
-        seqs = self.outputs_queue.get()
+    def get_output(self, *, timeout: float | None = None) -> list[Sequence]:
+        seqs = self.outputs_queue.get(timeout=timeout)
         if isinstance(seqs, BaseException):
             raise seqs
         return seqs
