@@ -427,6 +427,128 @@ def test_dispatch_sends_explicit_hint_to_exact_engine_rank():
     assert [item.id for item in dispatched] == [seq.id]
 
 
+def _least_kv_mgr(n_ranks, max_num_seqs, pools=(1_000,)):
+    """A least_kv manager set up as at startup, each pool in `pools` reported
+    by one rank's READY."""
+    mgr = CoreManager.__new__(CoreManager)
+    mgr._init_shared_state(
+        atom_config_double(dp_load_balance="least_kv", max_num_seqs=max_num_seqs),
+        label="Engine Core Mgr",
+        local_engine_count=n_ranks,
+    )
+    for pool in pools:
+        mgr._record_ready_payload({"max_pool_tokens": pool})
+    return mgr
+
+
+def _kv_seq(seq_id, prompt, max_tokens, rank=None):
+    seq = _FakeSeq(seq_id, num_prompt_tokens=prompt, data_parallel_rank=rank)
+    seq.max_tokens = max_tokens
+    return seq
+
+
+def _rank_kv(mgr):
+    return mgr._get_dp_policy().rank_kv
+
+
+def test_least_kv_places_by_the_fuller_of_slots_and_pool():
+    # Rank 0 runs fewer requests but its pool is nearly full: least_requests
+    # would pick it, least_kv places the long request on rank 1.
+    mgr = _least_kv_mgr(2, max_num_seqs=8)
+    _route(mgr, [_kv_seq("big", 800, 100, rank=0)])
+    _route(mgr, [_kv_seq(f"s{i}", 50, 50, rank=1) for i in range(3)])
+    assert (mgr._rank_reqs, _rank_kv(mgr)) == ([1, 3], [900, 300])
+    assert _route(mgr, [_kv_seq("long", 200, 100)]) == [1]
+    # Equal pools: the request slots decide.
+    mgr = _least_kv_mgr(2, max_num_seqs=4)
+    _route(mgr, [_kv_seq(f"t{i}", 10, 10, rank=0) for i in range(3)])
+    _route(mgr, [_kv_seq("u", 10, 10, rank=1)])
+    assert _route(mgr, [_kv_seq("small", 10, 10)]) == [1]
+
+
+def test_least_kv_scores_every_rank_against_the_smallest_pool():
+    mgr = _least_kv_mgr(2, max_num_seqs=8, pools=(2_000, 1_000))
+    assert mgr._get_dp_policy().pool_tokens() == 1_000
+
+
+def test_least_kv_without_a_reported_pool_places_by_slots():
+    mgr = _least_kv_mgr(2, max_num_seqs=8, pools=())
+    _route(mgr, [_kv_seq("big", 100_000, 100, rank=0)])
+    _route(mgr, [_kv_seq(f"s{i}", 10, 10, rank=1) for i in range(2)])
+    assert _route(mgr, [_kv_seq("next", 10, 10)]) == [0]
+
+
+def test_least_kv_finish_abort_and_reset_release_its_charge():
+    mgr = _least_kv_mgr(2, max_num_seqs=4)
+    big = _kv_seq("big", 700, 100, rank=0)
+    _route(mgr, [big])
+    assert _route(mgr, [_kv_seq("x", 50, 50)]) == [1]
+    # Finishing the big request frees rank 0's pool: it takes the next one.
+    mgr._release_seq(big.id)
+    assert _rank_kv(mgr) == [0, 100]
+    assert _route(mgr, [_kv_seq("y", 50, 50)]) == [0]
+    assert _rank_kv(mgr) == [100, 100]
+    # An abort releases the load alone; the KV charge goes with it.
+    mgr._release_load("y")
+    assert _rank_kv(mgr) == [0, 100]
+    mgr._release_load("y")  # idempotent
+    assert _rank_kv(mgr) == [0, 100]
+    mgr.reset_dp_router()
+    policy = mgr._get_dp_policy()
+    assert policy.rank_kv == [0, 0] and policy.seq_kv == {}
+
+
+def test_least_kv_breaks_ties_by_requests_then_kv_then_turns():
+    # Equal fill from the slots, equal request counts: the lighter KV wins.
+    mgr = _least_kv_mgr(2, max_num_seqs=4)
+    _route(mgr, [_kv_seq("a", 250, 50, rank=0)])
+    _route(mgr, [_kv_seq("b", 50, 50, rank=1)])
+    assert _route(mgr, [_kv_seq("c", 10, 10)]) == [1]
+    # Equal fill (0.5), rank 0 by its slots, rank 1 by its KV: fewer requests
+    # win over less KV.
+    mgr = _least_kv_mgr(2, max_num_seqs=8)
+    _route(mgr, [_kv_seq(f"s{i}", 20, 10, rank=0) for i in range(3)])
+    _route(mgr, [_kv_seq("long", 300, 100, rank=1)])
+    assert _route(mgr, [_kv_seq("next", 50, 50)]) == [1]
+    # A full tie on an idle manager: the ranks take turns.
+    mgr = _least_kv_mgr(2, max_num_seqs=4)
+    placed = []
+    for i in range(4):
+        seq = _kv_seq(f"t{i}", 10, 10)
+        placed += _route(mgr, [seq])
+        mgr._release_seq(seq.id)
+    assert placed == [0, 1, 0, 1]
+
+
+def test_least_kv_runs_a_router_named_rank_there_and_charges_its_kv():
+    mgr = _least_kv_mgr(2, max_num_seqs=4)
+    _route(mgr, [_kv_seq(f"s{i}", 400, 50, rank=1) for i in range(2)])
+    assert _route(mgr, [_kv_seq("named", 50, 10, rank=1)]) == [1]
+    assert (mgr._rank_reqs, _rank_kv(mgr)) == ([0, 3], [0, 960])
+    assert mgr._dp_route_counters["explicit_total"] == 3
+
+
+def test_least_kv_refuses_session_affinity(monkeypatch):
+    monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", "1")
+    with pytest.raises(ValueError, match="least_kv and ATOM_DP_SESSION_AFFINITY"):
+        _least_kv_mgr(2, max_num_seqs=4)
+
+
+@pytest.mark.parametrize(
+    "setup", [{"pipeline_parallel_size": 2}, {"enable_rapidserve": True}]
+)
+def test_least_kv_with_session_affinity_starts_without_dp_ranks(monkeypatch, setup):
+    # Two engines that are stages of one replica: nothing to route between,
+    # so the affinity refusal must not stop the server.
+    monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", "1")
+    mgr = CoreManager.__new__(CoreManager)
+    mgr._init_shared_state(
+        atom_config_double(dp_load_balance="least_kv", max_num_seqs=4, **setup),
+        label="Engine Core Mgr",
+        local_engine_count=2,
+    )
+
+
 def test_invalid_hint_still_supported_via_add_request_validation():
     # _route mimics add_request; out-of-range hints are validated in
     # add_request itself, so here we only assert a valid hint routes exactly.
@@ -587,6 +709,7 @@ def test_dp_lb_strategies_constant():
         "least_tokens",
         "share_cache",
         "prefix_spread",
+        "least_kv",
     )
     assert "least_request" not in DP_LB_STRATEGIES  # guards against typos
 
@@ -2739,7 +2862,7 @@ def test_share_cache_explicit_rank_records_completed_prefix():
     )
     first = _chain_seq(1, 768)
     route = policy.select(first, 0)
-    policy.charge(first, route.credit)
+    policy.charge(first, route.credit, route.rank)
     policy.prefill_complete(first.id)
     route = policy.select(_chain_seq(2, 768), 0)
     assert route.rank == 0 and route.credit == 768
