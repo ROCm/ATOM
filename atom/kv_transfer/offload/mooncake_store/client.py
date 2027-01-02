@@ -228,7 +228,7 @@ class MooncakeStoreClient:
                 f"{int(ptr):#x} ({describe(rc)}) on {self.rdma_devices or 'tcp'}. "
                 "HBM needs amdgpu peer memory (MOONCAKE_DISABLE_HIP_DMABUF=1 "
                 "without dmabuf support); MC_MAX_MR_SIZE splits large buffers into "
-                f"several MRs{memlock_hint()}"
+                f"several MRs{memlock_hint() or '.'}"
             )
 
     def unregister(self, ptr: int) -> None:

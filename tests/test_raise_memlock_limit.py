@@ -61,4 +61,4 @@ def test_a_refused_raise_says_what_fails_and_the_remedy(monkeypatch, limits, cap
 def test_the_hint_names_the_limit_where_there_is_one(limits, soft, names):
     limits(soft, soft)
     hint = process_env.memlock_hint()
-    assert names in hint and bool(hint) == bool(names)
+    assert names in hint and ("memlock=-1:-1" in hint) == bool(hint) == bool(names)
