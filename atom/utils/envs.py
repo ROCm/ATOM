@@ -2027,6 +2027,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_MAX_INFLIGHT": lambda: (
         _optional_int_env("ATOM_PP_MAX_INFLIGHT", min_value=0) or 0
     ),
+    # "lo,div", pipeline parallelism with chunked prefill only: a pass takes about 1/div
+    # of the new tokens that requests without a first token are expected to need, a power
+    # of two from lo to --max-num-batched-tokens (`AdaptivePassBudget`).
+    # Empty (default): every pass may fill --max-num-batched-tokens.
+    "ATOM_PP_ADAPTIVE_BUDGET": lambda: os.getenv("ATOM_PP_ADAPTIVE_BUDGET", ""),
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",

@@ -64,6 +64,7 @@ from atom.model_engine.muse_admission_policy import (
     TINY_RESUME_TOKENS,
     MuseAdmissionPolicy,
 )
+from atom.model_engine.pp_budget import AdaptivePassBudget, choose_pass_budget
 from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
 from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
@@ -1145,6 +1146,8 @@ class Scheduler:
     # Admission past a head it cannot admit yet, as the KV connector supplies
     # it; None: FIFO admission.
     blocked_head_walk: BlockedHeadWalk | None = None
+    # How much of a step's prefill budget it may take; None: all of it.
+    pass_budget: AdaptivePassBudget | None = None
 
     def __init__(
         self,
@@ -1378,6 +1381,7 @@ class Scheduler:
         self._detailed_annotation_enabled = envs.ATOM_ENABLE_DETAILED_ANNOTATION
 
         self.enable_chunked_prefill = config.enable_chunked_prefill
+        self.pass_budget = choose_pass_budget(self, config)
         self.enable_mixed_prefill_decode = config.enable_mixed_prefill_decode
         self.dynamic_chunking_smooth_factor = config.dynamic_chunking_smooth_factor
         self.dynamic_chunking_min_chunk_size = config.dynamic_chunking_min_chunk_size
@@ -2313,7 +2317,8 @@ class Scheduler:
         ever running.
 
         `budget` replaces `max_num_batched_tokens` as the batch budget when
-        decode-first reservation has held back the in-flight decodes' share."""
+        decode-first reservation has held back the in-flight decodes' share, or
+        `pass_budget` a part of the pass."""
         cap_room = budget - batched_tokens
         if self._tick_cost_limit == math.inf or (
             atomic_prefill and self._tick_cost == 0
@@ -2484,7 +2489,7 @@ class Scheduler:
 
         `budget` is what prefill may spend this step: the whole
         `max_num_batched_tokens` unless decode-first reservation has held back
-        the in-flight decodes' share."""
+        the in-flight decodes' share, or `pass_budget` a part of the pass."""
         cap_from = resume if cap_from is None else cap_from
         remaining = seq.num_tokens - start
         if 0 < self.long_prefill_token_threshold < seq.num_tokens - cap_from:
@@ -2509,7 +2514,8 @@ class Scheduler:
     ) -> tuple[int, int]:
         """Phase 1 of `_schedule`: the next chunk of every partial prefill in
         `seqs` (`running`, or the part of it the prefill order names), until
-        one gets no room within `budget` (`_prefill_limits().tokens`)."""
+        one gets no room within `budget` (`_prefill_limits().tokens`, or what
+        `pass_budget` leaves of it)."""
         for seq in seqs:
             if num_seqs_prefill >= self.max_num_seqs:
                 break
@@ -3762,6 +3768,8 @@ class Scheduler:
         # The 1/8 prefill floor can truncate decode; FCFS tails wait until
         # preceding requests finish or the prefill demand falls.
         prefill_budget = limits.tokens
+        if self.pass_budget is not None:
+            prefill_budget = self.pass_budget.tokens(self, prefill_budget)
 
         # ---- Phase 1: resume partial prefills from running ----
         # Gated by `delayer_allows` so cross-DP alignment still holds when one
@@ -5431,6 +5439,8 @@ class Scheduler:
         self._note_dp_reuse(seq)
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
         num_batched_tokens += chunk
+        if self.pass_budget is not None:
+            self.pass_budget.admitted(seq.num_tokens - seq.num_cached_tokens)
         # Admitted: its walked-past window ends.
         if self.blocked_head_walk is not None:
             self.blocked_head_walk.forget(seq.id)
