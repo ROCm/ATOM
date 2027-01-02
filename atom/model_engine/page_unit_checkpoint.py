@@ -780,6 +780,12 @@ class PageUnitCheckpointStore:
         self.generation += 1
         self._changes.append((self.generation, prefix_hash))
 
+    def _note_changes(self, prefix_hashes: tuple[int, ...]) -> None:
+        """`_note_change` of each of `prefix_hashes`, in order."""
+        first = self.generation + 1
+        self.generation += len(prefix_hashes)
+        self._changes.extend(zip(range(first, self.generation + 1), prefix_hashes))
+
     def changed_since(self, generation: int) -> set[int] | None:
         """Hashes whose READY state may have changed after ``generation``.
 
@@ -1844,6 +1850,30 @@ class PagedStateCheckpointCoordinator:
         removed = self.store.unindex(h)
         if stale or removed:
             self.checkpoints_orphaned += 1
+
+    @property
+    def has_image(self) -> bool:
+        """Whether `unindex` could find an image under some hash: one waits for
+        its batch (`_pending`, `_staged`), is being stored or is READY. While
+        there is none, no block has to be weighed against one, and none goes
+        when a block's content does. Like `unindex`, it does not look at images
+        whose copy is not planned yet (`_scratch_queued`, `_after_forward`)."""
+        store = self.store
+        return bool(
+            self._pending
+            or self._staged
+            or store.hash_to_checkpoint
+            or store._pending_by_hash
+        )
+
+    def unindex_many(self, hashes: tuple[int, ...]) -> None:
+        """`unindex` of each of `hashes`, in order. Without an image there is
+        none to give up, only the change log to tell."""
+        if self.has_image:
+            for h in hashes:
+                self.unindex(h)
+        else:
+            self.store._note_changes(hashes)
 
     def clear_index(self) -> None:
         """Drop everything, for `/reset_prefix_cache`-style admin calls.

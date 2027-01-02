@@ -239,7 +239,15 @@ class AsyncStoreLookup(LookupClient):
                 self.asked_at.move_to_end(sid)
                 while len(self.asked_at) > 2 * self.capacity:
                     self.asked_at.popitem(last=False)
-            return self.backend.lookup(seq, lookup_id=sid)
+            hit = self.backend.lookup(seq, lookup_id=sid)
+        with self.lock:
+            # Its request ended meanwhile, or before the slot was free.
+            is_cleared = sid not in self.pending
+            if is_cleared:
+                self.asked_at.pop(sid, None)
+        if is_cleared:
+            self.backend.clear_lookup_status(sid)
+        return hit
 
     def query_started(self, sid):
         """When the Store query behind `sid`'s answer was sent; None if unknown."""
@@ -340,6 +348,7 @@ class AsyncStoreLookup(LookupClient):
                 f.cancel()
             self.discarded.discard(sid)
             self.discarded_hits.pop(sid, None)
+        self.backend.clear_lookup_status(sid)
 
     def discard(self, sid):
         with self.lock:
@@ -353,9 +362,9 @@ class AsyncStoreLookup(LookupClient):
             hits, self.discarded_hits = self.discarded_hits, {}
             return hits
 
-    def _renew(self, seq, start, end):
+    def _renew(self, seq, start, end, *keys_beside_chunks):
         with self.backend_slot.take(renewal=True):
-            return self.backend.renew(seq, start, end)
+            return self.backend.renew(seq, start, end, *keys_beside_chunks)
 
     def _renew_keys(self, keys):
         with self.backend_slot.take(renewal=True):
@@ -364,8 +373,19 @@ class AsyncStoreLookup(LookupClient):
     def _renewal_done(self, _future) -> None:
         self._renewing = False
 
-    def renew(self, seq, start, end):
-        """Renew the read leases of tokens ``[start, end)``; 0 if it is not done in time.
+    def renew(self, seq, start, end, *keys_beside_chunks):
+        """Renew the read leases of tokens ``[start, end)``, and of the keys
+        ``keys_beside_chunks`` in the same call; 0 if it is not done in time."""
+        return self._renew_now(
+            f"seq={seq.id}", self._renew, seq, start, end, *keys_beside_chunks
+        )
+
+    def renew_images(self, keys):
+        """`renew` for state images whose loads read no chunks."""
+        return self._renew_now("state images", self._renew_keys, keys)
+
+    def _renew_now(self, what, renew, *args):
+        """``renew(*args)`` on the renewal executor; 0 if it is not done in time.
 
         Runs on the renewal executor, ahead of any queued lookup. The scheduler
         thread waits at most `RENEW_TIMEOUT_S` for it, and skips renewal while
@@ -377,16 +397,16 @@ class AsyncStoreLookup(LookupClient):
         if self._renewing:
             return 0
         self._renewing = True
-        future = self.renew_executor.submit(self._renew, seq, start, end)
+        future = self.renew_executor.submit(renew, *args)
         future.add_done_callback(self._renewal_done)
         try:
             return future.result(timeout=RENEW_TIMEOUT_S)
         except FutureTimeout:
             future.cancel()
             logger.warning(
-                "Mooncake Store lease renewal for seq=%s did not finish in %.1fs; "
+                "Mooncake Store lease renewal for %s did not finish in %.1fs; "
                 "the load is dispatched without it",
-                seq.id,
+                what,
                 RENEW_TIMEOUT_S,
             )
             return 0
