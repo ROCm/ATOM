@@ -3718,7 +3718,23 @@ class Config:
             self.max_model_len = min(
                 self.max_model_len, hf_config_max_position_embeddings
             )
-        # assert self.max_num_batched_tokens >= self.max_model_len
+        # Validate the chunk threshold against the actual scheduler page size.
+        if is_muse_spark_hf(self.hf_config) and self.kv_cache_dtype == "fp8":
+            from atom.models.muse_spark.ps11 import (
+                PS11_PAGE,
+                use_muse_ps11,
+                validate_ps11_capacity,
+            )
+
+            if use_muse_ps11(self):
+                validate_ps11_capacity(self.max_num_seqs)
+                if self.kv_cache_block_size != PS11_PAGE:
+                    logger.warning(
+                        "Muse Spark FP8 KV (PS11): --block-size %d -> %d",
+                        self.kv_cache_block_size,
+                        PS11_PAGE,
+                    )
+                    self.kv_cache_block_size = PS11_PAGE
         if self.long_prefill_token_threshold > 0:
             if self.long_prefill_token_threshold > self.max_model_len:
                 raise ValueError(
@@ -4694,6 +4710,11 @@ class Config:
         )
         if muse_backend_factor is not None:
             factors.append(muse_backend_factor)
+        if (
+            is_muse_spark_hf(getattr(self, "hf_config", None))
+            and self.kv_cache_dtype == "fp8"
+        ):
+            factors.append(("muse_ps11_prefill", envs.ATOM_MUSE_PS11_PREFILL))
         # The resolved layout changes traced Q-scale shapes and compressor
         # writes in both V4 and V4.1. Hash the same snapshot their caches use.
         if self.index_cache_layout is not None:

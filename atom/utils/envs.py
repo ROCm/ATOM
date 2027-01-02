@@ -1464,6 +1464,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("1", "true")
     ),
     # --- Attention Backend ---
+    # Muse Spark head-major FP8 prefill on gfx1250, read at layer construction.
+    "ATOM_MUSE_PS11_PREFILL": lambda: os.getenv("ATOM_MUSE_PS11_PREFILL", "paged"),
     # Use unified_attention (flash-style) for MHA paged/prefill attention instead
     # of pa_decode_gluon. Set to 1 to enable the unified_attention path.
     "ATOM_USE_UNIFIED_ATTN": lambda: os.getenv("ATOM_USE_UNIFIED_ATTN", "0") == "1",
