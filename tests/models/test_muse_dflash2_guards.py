@@ -203,6 +203,21 @@ def test_gluon_gate_drops_sliding_window_for_older_aiter(mods, monkeypatch):
         dba.gluon_takes_pool_dtype_q(64, 1024, torch.float8_e4m3fn)
 
 
+def test_window_walk_refuses_another_pool(mods):
+    read = mods["dba"].DSparkGQAWindowWalkAttention(
+        num_query_heads=16,
+        num_kv_heads=2,
+        head_size=128,
+        block_size=16,
+        kv_dtype=torch.bfloat16,
+        softmax_scale=1.0,
+        window=8,
+    )
+    cache = torch.empty(4, 32, 2, 128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="a K cache"):
+        read.check_cache(cache, cache)
+
+
 # ---- context-KV CUDA graph gating ------------------------------------------------------
 
 
@@ -550,7 +565,40 @@ def test_supports_lm_head_graph_defaults_and_can_replay_gating(mods, monkeypatch
     assert ModelRunner._can_replay_lm_head(state(), hidden, True) is False
 
 
-# ---- candidate selector greedy path ----------------------------------------------------
+# ---- candidate selector ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("gfx", ["gfx1250", "gfx950", "gfx942"])
+def test_fused_walks_use_tgemm_only_on_gfx1250(mods, monkeypatch, gfx):
+    mod = mods["dflash2"]
+    monkeypatch.setattr(mod, "get_gfx_runtime", lambda: gfx)
+    selector = mod.CandidateSelector(
+        hidden_size=4, vocab_size=8, state_rank=2, top_k=4, dtype=torch.bfloat16
+    )
+    hidden = torch.arange(24, dtype=torch.bfloat16).view(2, 3, 4)
+    expected = selector.hidden_projection(hidden)
+    calls = []
+
+    def mm(x, weight, bias):
+        calls.append(x.shape)
+        assert weight is selector.hidden_projection.weight and bias is None
+        return torch.nn.functional.linear(x, weight)
+
+    # Inspect the actual projection handed to each Triton kernel on a CPU host.
+    def capture(_ids, _logits, proj, *args):
+        return proj
+
+    monkeypatch.setattr(mod, "tgemm", SimpleNamespace(mm=mm))
+    monkeypatch.setattr(mod, "candidate_walk", capture)
+    monkeypatch.setattr(mod, "candidate_walk_sampled", capture)
+    sampling = SimpleNamespace(
+        q_store=None, q_row_base=None, temperatures=None, seed=None
+    )
+    greedy = selector.greedy_path_fused(None, None, hidden, None)
+    sampled = selector.sample_path_fused(None, None, hidden, None, sampling)
+    torch.testing.assert_close(greedy, expected)
+    torch.testing.assert_close(sampled, expected)
+    assert calls == ([(6, 4), (6, 4)] if gfx == "gfx1250" else [])
 
 
 def test_candidate_selector_fused_walk_supported_and_greedy_path(mods):

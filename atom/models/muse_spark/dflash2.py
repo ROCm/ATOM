@@ -18,12 +18,12 @@ not in ``Attention``, whose non-fused path ropes first. ``k_norm`` is row-wise,
 so the context half can be normed when it is cached and the block half in the
 block pass.
 
-``PagedAttentionImpl`` is causal on every arm, so the block pass writes with
-``aiter.reshape_and_cache_flash`` and reads with ``unified_attention`` on the
-folded block: one ``qlen == 1`` row per request carrying its ``T * G`` query
-rows, which the causal mask admits over every key (see ``_attend_non_causal``).
-The read widens block ids to int64 before the page stride, which an entry this
-wide needs.
+The block pass writes with ``aiter.reshape_and_cache_flash``. On gfx1250 the
+window walk uses each query's position for the left edge of its window. Other
+GPUs keep the folded ``unified_attention`` read: one ``qlen == 1`` row per
+request carrying all ``T * G`` queries, so they share the last row's left
+edge. Both reads admit the whole 8-row block. With a 2048-token window and a
+long prefix, row 0 sees 2047 prefix keys on gfx1250 and 2040 after folding.
 
 The draft stays out of the DCP group: it is plain TP and needs no LSE merge.
 It still rides the target's block ids, and under DCP one id addresses
@@ -31,10 +31,9 @@ It still rides the target's block ids, and under DCP one id addresses
 (``blocks_per_entry = dcp``, read through ``MhaKvPool.fa_views``) and every slot
 and block table addressing it is in that unit.
 
-An fp8 pool takes one per-tensor scale: ``reshape_and_cache_flash`` and
-``unified_attention`` both load a single scalar per launch. The checkpoint ships
-no KV scales, so ``kv_pool_spec`` declares the unit scale, every layer binds one
-shared 1.0, and the pool declares no per-token scale planes.
+The checkpoint ships no KV scales, so ``kv_pool_spec`` declares a shared
+per-tensor scale of 1.0. Over an fp8 pool the gfx1250 window walk converts
+K/V to the query's bf16 dtype before the dot products.
 """
 
 import logging
@@ -45,13 +44,17 @@ import torch
 import triton
 import triton.language as tl
 from aiter.dist.parallel_state import get_tp_group
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.config import envs
 from atom.model_loader.weight_names import WeightsMapper
-from atom.model_ops.attentions.dspark_block_attn import DSparkGQABlockAttention
+from atom.model_ops.attentions.dspark_block_attn import (
+    DSparkGQABlockAttention,
+    DSparkGQAWindowWalkAttention,
+)
 from atom.model_ops.layernorm import DualRMSNorm, RMSNorm
 from atom.model_ops.linear import (
     QKVParallelLinear,
@@ -452,6 +455,7 @@ class CandidateSelector(nn.Module):
         self.hidden_projection = nn.Linear(
             int(hidden_size), int(state_rank), bias=False, device=device, dtype=dtype
         )
+        self._use_tgemm = get_gfx_runtime() == "gfx1250"
 
     def score_candidates(
         self, candidate_ids, unary_logits, hidden_states, predecessor_ids
@@ -499,16 +503,25 @@ class CandidateSelector(nn.Module):
             and hidden_states.is_cuda
         )
 
+    def _project_for_walk(self, hidden_states):
+        """One BF16 GEMM over all positions for both fused candidate walks."""
+        b, t, h = hidden_states.shape
+        flat = hidden_states.reshape(b * t, h)
+        # Tune the narrow selector on gfx1250 only. A different reduction
+        # order on other GPUs can change which candidate wins.
+        if self._use_tgemm:
+            proj = tgemm.mm(flat, self.hidden_projection.weight, None)
+        else:
+            proj = self.hidden_projection(flat)
+        return proj.view(b, t, -1)
+
     def greedy_path_fused(
         self, candidate_ids, unary_logits, hidden_states, anchor_token_ids
     ):
-        # hidden_states [B, T, H]; the per-position hidden projections are one GEMM (the walk only needs the products).
-        b, t, h = hidden_states.shape
-        proj = self.hidden_projection(hidden_states.reshape(b * t, h)).view(b, t, -1)
         return candidate_walk(
             candidate_ids,
             unary_logits,
-            proj,
+            self._project_for_walk(hidden_states),
             self.predecessor_codebook.data,
             self.successor_codebook.data,
             anchor_token_ids,
@@ -612,12 +625,10 @@ class CandidateSelector(nn.Module):
     ):
         """`sample_path` as one Triton kernel (`candidate_walk_sampled`):
         the per-position hidden projections are one GEMM first."""
-        b, t, h = hidden_states.shape
-        proj = self.hidden_projection(hidden_states.reshape(b * t, h)).view(b, t, -1)
         return candidate_walk_sampled(
             candidate_ids,
             unary_logits,
-            proj,
+            self._project_for_walk(hidden_states),
             self.predecessor_codebook.data,
             self.successor_codebook.data,
             anchor_token_ids,
@@ -756,7 +767,7 @@ class MuseSparkDFlash2Attention(nn.Module):
         )
 
     def _attend_non_causal(self, q, attn_metadata, k_cache, v_cache):
-        """The block's one non-causal read: aiter `unified_attention`, folded.
+        """Read the context and the whole block with the selected backend.
 
         Keys are `[0, context_lens[b])` of the pool, the T block rows included;
         `block_tables` is entry-granular, as the `fa_views` page is. No LSE
@@ -1100,17 +1111,29 @@ class MuseSparkDFlash2(DSparkDraftModel):
             raise ValueError(
                 "This Muse draft requires a homogeneous sliding window without sinks"
             )
-        block_attn = DSparkGQABlockAttention(
-            torch.get_default_device(),
-            max_bs=int(atom_config.max_num_seqs),
-            max_model_len=int(atom_config.max_model_len),
-            num_kv_heads=attn.num_kv_heads,
-            window_left=int(config.sliding_window) - 1,
-            head_size=attn.head_dim,
-            block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
-            kv_dtype=draft_kv_dtype(atom_config),
-            softmax_scale=attn.head_dim**-0.5,
-        )
+        if get_gfx_runtime() == "gfx1250":
+            # aiter's sliding-window route there walks the whole context.
+            block_attn = DSparkGQAWindowWalkAttention(
+                num_query_heads=attn.num_heads,
+                num_kv_heads=attn.num_kv_heads,
+                head_size=attn.head_dim,
+                block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
+                kv_dtype=draft_kv_dtype(atom_config),
+                softmax_scale=attn.head_dim**-0.5,
+                window=int(config.sliding_window),
+            )
+        else:
+            block_attn = DSparkGQABlockAttention(
+                torch.get_default_device(),
+                max_bs=int(atom_config.max_num_seqs),
+                max_model_len=int(atom_config.max_model_len),
+                num_kv_heads=attn.num_kv_heads,
+                window_left=int(config.sliding_window) - 1,
+                head_size=attn.head_dim,
+                block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
+                kv_dtype=draft_kv_dtype(atom_config),
+                softmax_scale=attn.head_dim**-0.5,
+            )
         for layer in self.layers:
             layer.self_attn.use_block_read(block_attn)
 
