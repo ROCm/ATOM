@@ -1098,8 +1098,6 @@ def getLogger():
         # console handler prints. The check runs per record, so a root handler
         # installed after this import (basicConfig() in a main()) takes over.
         console_handler = logging.StreamHandler()
-        console_handler.set_name(_CONSOLE_HANDLER_NAME)
-        console_handler.addFilter(_root_has_no_handler)
         from atom.utils import envs as _envs
 
         if _envs.ATOM_LOG_MORE:
@@ -1113,6 +1111,12 @@ def getLogger():
                 datefmt="%H:%M:%S",
             )
         console_handler.setFormatter(formatter)
+        if _envs.ATOM_LOG_THREAD:
+            from atom.utils.log_thread import ThreadedConsoleHandler
+
+            console_handler = ThreadedConsoleHandler(console_handler)
+        console_handler.set_name(_CONSOLE_HANDLER_NAME)
+        console_handler.addFilter(_root_has_no_handler)
         logger.addHandler(console_handler)
         set_atom_log_level(_envs.ATOM_LOG_LEVEL)
         ignored_logger_methods = {

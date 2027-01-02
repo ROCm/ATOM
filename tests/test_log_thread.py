@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""`ATOM_LOG_THREAD`: a thread of the console handler's own writes the log."""
+
+import logging
+import multiprocessing
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from atom.utils.log_thread import ThreadedConsoleHandler
+
+
+class _Stream:
+    """A write waits until `open` is set."""
+
+    def __init__(self):
+        self.text, self.writing, self.open = "", threading.Event(), threading.Event()
+
+    def write(self, text):
+        self.writing.set()
+        assert self.open.wait(10)
+        self.text += text
+
+
+@pytest.fixture
+def log(request):
+    stream = _Stream()
+    logger = logging.getLogger(request.node.name)
+    logger.setLevel("INFO")
+    logger.addHandler(ThreadedConsoleHandler(logging.StreamHandler(stream)))
+    yield logger, logger.handlers[0], stream
+    stream.open.set()
+
+
+def test_a_line_does_not_wait_and_stays_as_it_was_logged(log):
+    logger, handler, stream = log
+    ids = [1]
+    logger.info("first %s", ids)
+    ids.append(2)
+    logger.info("second")
+    assert stream.text == ""
+    stream.open.set()
+    handler.flush()
+    assert stream.text == "first [1]\nsecond\n"
+
+
+def test_a_warning_is_written_when_its_call_returns(log):
+    logger, _, stream = log
+    threading.Timer(0.1, stream.open.set).start()
+    logger.warning("os._exit() may follow")
+    assert stream.text == "os._exit() may follow\n"
+
+
+def test_a_warning_logged_on_the_writer_does_not_wait_for_it(log):
+    logger, handler, stream = log
+    stream.flush = lambda: stream.text == "line\n" and logger.warning("from __del__")
+    stream.open.set()
+    start = time.monotonic()
+    logger.info("line")
+    handler.flush()
+    handler.flush()
+    assert stream.text == "line\nfrom __del__\n" and time.monotonic() - start < 4
+
+
+def test_a_child_forked_during_a_write_writes_its_own_line(log):
+    logger, _, stream = log
+    logger.info("parent")
+    assert stream.writing.wait(10)
+    threading.Timer(0.1, stream.open.set).start()
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(4)  # ends a child that waits, for its line or to fork again
+        logger.warning("child")
+        if os.fork() == 0:
+            os._exit(0)
+        os._exit(stream.text != "parent\nchild\n")
+    assert os.waitpid(pid, 0)[1] == 0
+
+
+def test_a_multiprocessing_child_loses_no_line_when_it_ends(tmp_path):
+    def child():
+        logger = logging.getLogger("child")
+        logger.setLevel("INFO")
+        logger.addHandler(ThreadedConsoleHandler(logging.FileHandler(path)))
+        for i in range(99):
+            logger.info(i)
+
+    path = tmp_path / "log"
+    process = multiprocessing.get_context("fork").Process(target=child)
+    process.start()
+    process.join()
+    assert path.read_text().split() == [*map(str, range(99))]
+
+
+def test_the_switch_and_the_last_lines_of_a_process():
+    code = (
+        "import atexit\n"
+        "atexit.register(lambda: logger.info('exit hook'))\n"  # after the handler's
+        "from atom.utils import logger\n"
+        "logger.info(type(logger.handlers[0]).__name__)\n"
+        "for i in range(99): logger.info(i)\n"
+    )
+    for flag, kind in (("1", "ThreadedConsoleHandler"), ("", "StreamHandler")):
+        out = subprocess.check_output(
+            [sys.executable, "-c", code],
+            env={**os.environ, "ATOM_LOG_THREAD": flag},
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        lines = [line.split("] ")[1] for line in out.splitlines() if "[atom " in line]
+        assert lines == [kind, *map(str, range(99)), "exit hook"]
