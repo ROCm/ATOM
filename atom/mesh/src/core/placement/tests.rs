@@ -261,8 +261,8 @@ mod b_policy_apply {
     use super::super::types::PlacementError;
     use crate::core::{HashRing, Worker};
     use crate::policies::{
-        AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig,
-        PrefixHashPolicy, RandomPolicy, RoundRobinPolicy,
+        AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixCacheUse,
+        PrefixHashConfig, PrefixHashPolicy, RandomPolicy, RoundRobinPolicy,
     };
 
     fn two_workers() -> Vec<Arc<dyn Worker>> {
@@ -348,6 +348,17 @@ mod b_policy_apply {
         let calls = recorder.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tokens.as_deref(), Some(&tokens[..]));
+    }
+
+    /// What its engine's prefix cache is to a request, as ingress read it, reaches a policy.
+    #[tokio::test]
+    async fn a_policy_is_told_what_the_prefix_cache_is_to_the_request() {
+        let candidates = two_workers();
+        let recorder = RecordingPolicy::round_robin();
+        let mut salted = make_descriptor(Some("m"), Some("hi"), None, None);
+        salted.prefix_cache = PrefixCacheUse::Salted;
+        let _ = apply_policy(&candidates, &recorder, &salted, None).await;
+        assert_eq!(recorder.calls()[0].prefix_cache, PrefixCacheUse::Salted);
     }
 
     #[tokio::test]

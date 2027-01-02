@@ -22,7 +22,7 @@ use crate::{
         metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
         route_trace,
     },
-    policies::PolicyRegistry,
+    policies::{PolicyRegistry, PrefixCacheUse},
     protocols::{
         chat::{ChatCompletionRequest, ChatCompletionResponse},
         generate::GenerateRequest,
@@ -313,6 +313,11 @@ impl Pipeline {
             // Image routing keys are HTTP chat only: this path routes on
             // the text and tokens alone.
             media_count: 0,
+            // The typed request this path sends an engine holds neither a vLLM
+            // cache salt nor vLLM's prompt logprobs, and it refuses a completion's
+            // `echo`. A `/generate` request's `logprob_start_len`, SGLang's, is
+            // sent on and not read here: such a request is matched as any other.
+            prefix_cache: PrefixCacheUse::ByTokens,
         };
         self.planner
             .plan(&descriptor)

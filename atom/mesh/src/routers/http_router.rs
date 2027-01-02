@@ -18,7 +18,7 @@ use crate::{
         placement::{
             registry_adapters::PolicyRegistryAdapter,
             traits::PdPlanner,
-            types::{PlacementPlan, Protocol, RequestDescriptor},
+            types::{PlacementPlan, RequestDescriptor},
         },
         ConnectionMode, RetryExecutor, Worker, WorkerLoadGuard, WorkerRegistry, WorkerType,
         UNKNOWN_MODEL_ID,
@@ -476,15 +476,7 @@ impl RouterTrait for Router {
         };
         let (metadata, tokens, planner) = (placement.metadata, placement.tokens, placement.planner);
         let request = placement.request.into_http_request();
-        let descriptor = RequestDescriptor {
-            model_id: metadata.model.as_deref(),
-            protocol: Some(Protocol::Http),
-            text: Some(&metadata.text),
-            tokens: tokens.as_deref(),
-            headers: Some(&request.headers),
-            stream: metadata.stream,
-            media_count: metadata.media_count,
-        };
+        let descriptor = metadata.descriptor(tokens.as_deref(), &request.headers);
         let policy = self.policies.regular_policy(metadata.model.as_deref());
         let observation = crate::observability::request::RequestMetrics::new(
             metrics_labels::ROUTER_HTTP,

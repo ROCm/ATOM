@@ -210,6 +210,7 @@ fn dispatch_with_policy(
             request_text: None,
             tokens: None,
             media_count: 0,
+            prefix_cache: PrefixCacheUse::ByTokens,
             model_id: None,
             headers: headers.clone().map(Arc::new),
         };
@@ -478,6 +479,7 @@ async fn pd_router_new_wires_each_vllm_kv_connector() {
                 request_text: None,
                 tokens: None,
                 media_count: 0,
+                prefix_cache: PrefixCacheUse::ByTokens,
                 model_id: None,
                 headers: None,
             };
@@ -578,6 +580,7 @@ fn dispatch_moriio_mode(
             request_text: None,
             tokens: None,
             media_count: 0,
+            prefix_cache: PrefixCacheUse::ByTokens,
             model_id: None,
             headers: None,
         };
@@ -736,6 +739,7 @@ async fn moriio_deployment_errors_are_5xx_and_request_errors_are_400() {
         request_text: None,
         tokens: None,
         media_count: 0,
+        prefix_cache: PrefixCacheUse::ByTokens,
         model_id: None,
         headers: None,
     };
@@ -2342,6 +2346,7 @@ async fn dispatch_dp_sticky_vllm(
             request_text: None,
             tokens: None,
             media_count: 0,
+            prefix_cache: PrefixCacheUse::ByTokens,
             model_id: None,
             headers: Some(Arc::new(headers.clone())),
         };

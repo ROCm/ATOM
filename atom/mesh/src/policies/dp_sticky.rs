@@ -35,7 +35,11 @@
 //!   `rebind`, `expired` or `rebalance`) its whole prompt (its tokens, or its
 //!   text at [`TEXT_BYTES_PER_TOKEN`] bytes a token), and a hit only what its
 //!   prompt grew by since the session's previous request, which the worker's
-//!   prefix cache does not hold; a hit whose prompt shrank is charged whole.
+//!   prefix cache does not hold; a hit whose prompt shrank is charged whole,
+//!   and so is one of a request its engine reads no cached block for
+//!   ([`super::PrefixCacheUse::is_read`]). A binding records no salt: a hit
+//!   under another `cache_salt` than the session's last is charged what the
+//!   prompt grew by, though a vLLM engine shares no block between two salts.
 //!   The PD routers charge these tokens to the prefill worker and release
 //!   them when the prefill leg ends. With a rebalance factor
 //!   (`--dp-sticky-rebalance-factor`), an established session that was not
@@ -154,12 +158,12 @@ pub(crate) fn prefill_load(worker: &dyn Worker, request_token_equivalent: u64) -
     .inflight_load(&Candidate::of(0, worker, None))
 }
 
-/// A request's prompt tokens: its tokens, or its routing text's estimate.
+/// A request's prompt tokens: its tokens, or the estimate of its routing text without
+/// the digest of its salt in front of it.
 pub(crate) fn prompt_tokens(info: &SelectWorkerInfo<'_>) -> Option<usize> {
     info.tokens.map(<[u32]>::len).or_else(|| {
-        info.request_text
-            .filter(|text| !text.is_empty())
-            .map(|text| text.len().div_ceil(TEXT_BYTES_PER_TOKEN))
+        info.prompt_text_len()
+            .map(|text_len| text_len.div_ceil(TEXT_BYTES_PER_TOKEN))
     })
 }
 
@@ -207,8 +211,9 @@ impl SessionAffinityPolicy {
     /// `dp_sticky` for a PD prefill pool: as [`Self::dp_sticky_scoped`], but a
     /// new session goes to the least prefill load ([`DpStickyPlacement`] over
     /// [`LoadSignal::PrefillTokens`]), the table charges each request its
-    /// prompt (a hit only its growth), and with a rebalance factor an
-    /// overloaded session moves (`rebalance`).
+    /// prompt (a hit only its growth, where its engine reads its prefix
+    /// cache), and with a rebalance factor an overloaded session moves
+    /// (`rebalance`).
     pub(crate) fn dp_sticky_prefill_with(
         affinity: SessionSettings,
         config: DpStickyConfig,
@@ -312,7 +317,7 @@ mod tests {
     use crate::{
         config::SessionAffinityConfig,
         core::{BasicWorkerBuilder, DPAwareWorkerBuilder, WorkerType},
-        policies::SessionAffinityPolicy,
+        policies::{PrefixCacheUse, SessionAffinityPolicy},
     };
 
     fn workers() -> Vec<Arc<dyn Worker>> {
@@ -1270,6 +1275,37 @@ mod tests {
             place(&policy, &ranks, &none, &"x".repeat(40)).await,
             (Some(0), "no_session", Some(10))
         );
+    }
+
+    /// A salt's digest is no part of the prompt a request is charged. A hit of a request
+    /// its engine reads no cached block for is charged its whole prompt, not what the
+    /// session's prompt grew by, and the session records the prompt all the same.
+    #[tokio::test]
+    async fn prefill_charge_follows_what_the_prefix_cache_is_to_a_request() {
+        use PrefixCacheUse::{ByTokens, Salted, SaltedUnread, Unread};
+        let (policy, ranks) = (prefill_policy(), prefill_ranks(1));
+        let (prompt, longer) = ("x".repeat(400), "x".repeat(800));
+        let salted = |prompt: &str| PrefixCacheUse::salt_digest("tenant-a") + prompt;
+        for (session, text, prefix_cache, branch, charge) in [
+            ("salted", salted(&prompt), Salted, "new", 100),
+            ("salted", salted(&prompt), Salted, "hit", 0),
+            ("salted", salted(&longer), SaltedUnread, "hit", 200),
+            ("salted", salted(&longer), Salted, "hit", 0),
+            ("plain", prompt.clone(), ByTokens, "new", 100),
+            ("plain", longer.clone(), Unread, "hit", 200),
+            ("plain", longer.clone(), ByTokens, "hit", 0),
+        ] {
+            let session = headers(session);
+            let info = SelectWorkerInfo {
+                headers: Some(&session),
+                request_text: Some(&text),
+                prefix_cache,
+                ..Default::default()
+            };
+            let (_, decision) = policy.select_with_decision(&ranks, &info).await;
+            let charged = (decision.branch, decision.prefill_tokens);
+            assert_eq!(charged, (branch, Some(charge)), "{prefix_cache:?} {branch}");
+        }
     }
 
     #[tokio::test]
