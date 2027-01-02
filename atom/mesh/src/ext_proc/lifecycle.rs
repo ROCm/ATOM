@@ -174,7 +174,7 @@ mod tests {
             api_key: None,
             dp_rank: None,
             target: ExecutionTarget::Single {
-                _load: WorkerLoadGuard::new(worker.clone(), None),
+                load: WorkerLoadGuard::new(worker.clone(), None),
                 worker: worker.clone(),
                 policy: Arc::new(crate::policies::RoundRobinPolicy::new()),
                 headers: http::HeaderMap::new(),

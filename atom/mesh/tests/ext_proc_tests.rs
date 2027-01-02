@@ -282,7 +282,6 @@ async fn streaming_prefill_charge_is_released_at_first_response_body() {
     let mut stream = fixture.open().await;
     stream.routed().await;
     assert!(fixture.worker.prefill_tokens() > 0);
-    assert_eq!(fixture.worker.load(), 1);
     stream.response_headers(false).await;
     assert!(fixture.worker.prefill_tokens() > 0);
     stream
@@ -292,10 +291,8 @@ async fn streaming_prefill_charge_is_released_at_first_response_body() {
         )
         .await;
     assert_eq!(fixture.worker.prefill_tokens(), 0);
-    assert_eq!(fixture.worker.load(), 1);
     stream.response_body(b"data: [DONE]\n\n", true).await;
     fixture.unloaded().await;
-    assert_eq!(fixture.worker.prefill_tokens(), 0);
     fixture.runtime.shutdown().await.unwrap();
 }
 

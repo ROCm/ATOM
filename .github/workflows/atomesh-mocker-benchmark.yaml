@@ -153,11 +153,11 @@ jobs:
         run: |
           set -euo pipefail
           # Every unit test in the library, the optional ATOM engine runtime's
-          # included.
+          # and the optional ext-proc service's included.
           cargo test \
             --manifest-path atom/mesh/Cargo.toml \
             --target-dir atom/mesh/mocker/target/mesh \
-            --profile ci --lib --features atom-engine
+            --profile ci --lib --features atom-engine,ext-proc
 
       # The routing integration tests: ingress, the HTTP and PD routers and
       # their placement, through mock workers.
@@ -187,7 +187,7 @@ jobs:
           ATOM_TOKEN_PARITY="${RUNNER_TEMP}/atom_tokens.json" cargo test \
             --manifest-path atom/mesh/Cargo.toml \
             --target-dir atom/mesh/mocker/target/mesh \
-            --profile ci --lib --features atom-engine -- \
+            --profile ci --lib --features atom-engine,ext-proc -- \
             --ignored routers::ingress::token_parity
 
       # The vendored ext-proc protos must match the checksums pinned in

@@ -36,7 +36,7 @@ pub(super) enum ExecutionTarget {
         /// The request's headers, moved in at dispatch, for the policy's
         /// failure hook.
         headers: http::HeaderMap,
-        _load: WorkerLoadGuard,
+        load: WorkerLoadGuard,
     },
     Pair(ExecutionLease),
 }
@@ -88,8 +88,8 @@ impl ExecutionTarget {
 
     /// Release a single worker's prefill charge at the response's first body.
     pub fn release_prefill(&mut self) {
-        if let Self::Single { _load, .. } = self {
-            _load.release_prefill();
+        if let Self::Single { load, .. } = self {
+            load.release_prefill();
         }
     }
 
@@ -218,7 +218,7 @@ impl EndpointRouter {
         Ok(RoutingDecision {
             target: ExecutionTarget::Single {
                 worker,
-                _load: load,
+                load,
                 policy: self.policies.regular_policy(model),
                 headers: http::HeaderMap::new(),
             },
