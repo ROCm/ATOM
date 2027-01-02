@@ -112,6 +112,11 @@ def test_a_directory_source_is_dated_by_the_files_under_it(tmp_path):
     # a committed file deleted from the working tree: dated by the others
     (op / "a.cu").unlink()
     assert _stale(jit, root, srcs)[0] == [("module_op", T + 3000)]
+    # a staged rename, then an edit: by the renamed file's mtime
+    _git(root, "mv", "op/b.cu", "op/b2.cu")
+    (op / "b2.cu").write_text("b2")
+    os.utime(op / "b2.cu", (T + 4500,) * 2)
+    assert _stale(jit, root, srcs)[0] == [("module_op", T + 4500)]
     # a wholly untracked directory: by its files' mtimes, not the directory's own
     new.mkdir()
     (new / "a.cu").write_text("a")
@@ -146,20 +151,20 @@ def test_a_source_committed_after_the_build_is_dated_by_its_mtime(tmp_path):
 
 
 def test_a_shallow_clone_dates_a_file_from_its_oldest_commit_by_mtime(tmp_path):
-    # its one commit holds a.cu and c.cu unchanged, and b.cu changed after the builds
-    up, jit = _checkout(tmp_path, {"a.cu": "a", "b.cu": "b", "c.cu": "c"})
-    (up / "b.cu").write_text("B")
+    # its one commit holds a.cu, c.cu, b/x.cu unchanged; b/b.cu changed after the builds
+    up, jit = _checkout(tmp_path, {f"{f}.cu": f for f in ("a", "c", "b/b", "b/x")})
+    (up / "b/b.cu").write_text("B")
     _commit(up, when=T + 2000)
     root = tmp_path / "clone"
     _git(tmp_path, "clone", "-q", "--depth=1", f"file://{up}", str(root))
-    srcs = {f"module_{f}": [str(root / f"{f}.cu")] for f in "abc"}
+    srcs = {f"module_{f[0]}": [str(root / f)] for f in ("a.cu", "b", "c.cu")}
     for name in srcs:
         _built(jit, name, T + 1000)
     assert _stale(jit, root, srcs) == ([], 0, 3)  # mtimes newer than the builds
     # an mtime older than the build dates it; edited: its mtime; deleted: no date
     os.utime(root / "a.cu", (T,) * 2)
-    (root / "b.cu").write_text("BB")
-    os.utime(root / "b.cu", (T + 4000,) * 2)
+    (root / "b/b.cu").write_text("BB")
+    os.utime(root / "b/b.cu", (T + 4000,) * 2)
     (root / "c.cu").unlink()
     assert _stale(jit, root, srcs) == ([("module_b", T + 4000)], 2, 3)
     _commit(root, when=T + 3000)  # a later commit is dated

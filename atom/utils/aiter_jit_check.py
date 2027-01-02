@@ -19,7 +19,7 @@ JIT dir older than a fresh clone). A clean source whose mtime is older than its 
 In a shallow clone, the oldest commit also holds files it did not change: such a file
 is dated by its mtime where that is older than the module, and otherwise has no date.
 Read-only: only the build entries' `srcs` are evaluated, nothing is rebuilt, moved or
-changed. An AITER without a git checkout of its own (installed in an image, or in
+changed. An AITER without a git checkout of its own (installed from a wheel, or inside
 another repository) is not checked. A
 module with a source git cannot date (git-ignored, in a submodule such as
 composable_kernel, or outside the checkout), or whose build runs a generator
@@ -128,7 +128,9 @@ def stale_modules(jit_dir, root, srcs_of, generated=(), budget=BUDGET_S):
         )
         status = _git(
             root,
-            ["status", "--porcelain", "--untracked-files=all", "--", *every],
+            # a staged rename as its two paths, not one `old -> new` entry
+            ["status", "--porcelain", "--no-renames", "--untracked-files=all", "--"]
+            + every,
             deadline,
         )
     except (TimeoutError, subprocess.TimeoutExpired):
@@ -146,15 +148,18 @@ def stale_modules(jit_dir, root, srcs_of, generated=(), budget=BUDGET_S):
     changed = {line[3:].strip() for line in status.splitlines() if len(line) > 3}
 
     def newest(path, built):
+        """The newest time of the files of `path` that have one, and whether one of
+        them, or `path` itself, has none."""
         rel = os.path.relpath(path, top)
-        times = []
+        times, undated = [], False
         for f, t in committed.items():
             if f == rel or f.startswith(rel + "/"):
                 p = os.path.join(top, f)
                 m = os.path.getmtime(p) if os.path.isfile(p) else None
                 if t is None:  # its last change is older than the clone: date unknown
                     if m is None or (m > built and f not in changed):
-                        return None
+                        undated = True  # the other files still date `path`
+                        continue
                     t = m  # older than the build, or modified: by its mtime
                 # on disk: its mtime where older (built, then committed, even in part;
                 # a modified file is thus dated by its mtime alone); deleted: its commit
@@ -165,18 +170,18 @@ def stale_modules(jit_dir, root, srcs_of, generated=(), budget=BUDGET_S):
             for f in dirty
             if os.path.exists(os.path.join(top, f))
         ]
-        return max(times, default=None)
+        return max(times, default=None), undated or not times
 
     stale, checked = [], 0
     for name, (so, paths) in modules.items():
         built = os.path.getmtime(so)
         times = [newest(p, built) for p in paths]
-        latest = max([t for t in times if t is not None], default=0)
+        latest = max([t for t, _ in times if t is not None], default=0)
         if latest > built:
             stale.append((name, built, latest))
         # a source git has no date for (ignored, in a submodule or outside), or a
         # generator's output, could be newer: not checked unless shown stale above
-        elif None in times or name in generated:
+        elif any(undated for _, undated in times) or name in generated:
             continue
         checked += 1
     return stale, checked, len(sos)
