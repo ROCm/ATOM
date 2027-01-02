@@ -295,6 +295,7 @@ class ATOMDeepseekV4BackendForSgl(AttentionBackend):
             forward_mode=forward_mode,
             actual_forward_mode=actual_forward_mode or forward_mode,
             batch_size=bs,
+            num_padding=getattr(self.forward_metadata, "num_padding", 0),
             req_pool_indices=req_pool_indices,
             seq_lens=seq_lens,
             seq_lens_cpu=seq_lens_cpu,
@@ -476,7 +477,9 @@ class ATOMDeepseekV4BackendForSgl(AttentionBackend):
             out_cache_loc=buffers.out_cache_loc[:total],
             positions=positions,
             spec_info=spec_info,
-            actual_forward_mode=forward_mode,
+            actual_forward_mode=getattr(
+                self.forward_metadata, "actual_forward_mode", forward_mode
+            ),
         )
 
     def forward_decode(self, *args, **kwargs):

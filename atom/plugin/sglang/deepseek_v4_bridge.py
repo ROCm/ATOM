@@ -1744,7 +1744,7 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
     if total:
         # SGLang's draft loop advances ``positions`` by one after each MTP step
         # and leaves ``seq_lens`` at the committed length. A one-token draft
-        # step has ``positions.numel() == scheduled_bs`` (the new token sits at
+        # step has ``positions.numel() == bs`` (the new token sits at
         # ``seq_lens``, not ``seq_lens - 1``). The old fallback pinned the index
         # slice to ``seq_lens - 1`` while the kernel derives
         # ``n = min(pos + 1, win)`` from the live tensor, so the write landed
