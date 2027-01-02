@@ -745,6 +745,13 @@ def _make_builder_cls():
     return SGLangDeepseekV41MetadataBuilder
 
 
+def mark_v41_moe_compaction_readers(model: Any) -> None:
+    """Keep MoE weights unplaced so ``compact_v41_moe_buffers`` can copy them."""
+    for module in model.modules():
+        if isinstance(getattr(module, "w13_weight", None), torch.nn.Parameter):
+            module.has_inplace_expert_reader = True
+
+
 def compact_v41_moe_buffers(model: Any, role: str = "target") -> int:
     """Re-materialize every MoE layer's expert tensors, one layer at a time,
     once SGLang has post-processed the weights and before its memory profile.
@@ -766,6 +773,8 @@ def compact_v41_moe_buffers(model: Any, role: str = "target") -> int:
     the layer's current tensors, so it keeps none of the old ones alive."""
     import gc
 
+    from aiter.ops.flydsl.iod_locality import is_placed
+
     def stranded() -> int:
         stats = torch.cuda.memory_stats()
         return int(stats.get("inactive_split_bytes.all.current", 0))
@@ -777,6 +786,9 @@ def compact_v41_moe_buffers(model: Any, role: str = "target") -> int:
     for module in model.modules():
         if not isinstance(getattr(module, "w13_weight", None), torch.nn.Parameter):
             continue
+        # A new allocation would lose the placement of the original storage.
+        if any(is_placed(p) for p in module.parameters(recurse=False)):
+            raise RuntimeError("SGLang cannot compact IOD-placed MoE weights")
         for param in module.parameters(recurse=False):
             fresh = torch.empty_like(param.data)
             fresh.copy_(param.data)
@@ -2675,8 +2687,7 @@ def record_deepseek_v41_prefill_token_graphs(model_runner) -> tuple[int, ...]:
     from aiter.dist.parallel_state import graph_capture
 
     from atom.plugin.sglang.runtime.context import plugin_runtime_scope
-    from atom.utils import envs
-    from atom.utils.region_graph import TokenGraph
+    from atom.utils.region_graph import TokenGraph, prefill_token_buckets
 
     builder = get_deepseek_v41_builder()
     wrapper = model_runner.model
@@ -2693,11 +2704,7 @@ def record_deepseek_v41_prefill_token_graphs(model_runner) -> tuple[int, ...]:
             "decoder bounded replay (its aux taps sit inside the recorded unit)"
         )
         return ()
-    limit = _prefill_chunk_budget(builder)
-    sizes = sorted(
-        {int(n) for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < int(n) <= limit},
-        reverse=True,
-    )
+    sizes = prefill_token_buckets(_prefill_chunk_budget(builder))
     if not sizes:
         return ()
     ids = _PREFILL_GRAPHS.ids_buffer(sizes[0], builder.cache.backing.device)

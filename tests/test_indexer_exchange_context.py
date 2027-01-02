@@ -158,7 +158,7 @@ def test_only_eligible_prefill_dispatches_the_exchange(
     fn = next(
         n
         for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == "sparse_attn_indexer"
+        if isinstance(n, ast.FunctionDef) and n.name == "_sparse_attn_indexer"
     )
     start = next(
         i
@@ -195,6 +195,7 @@ def test_only_eligible_prefill_dispatches_the_exchange(
         sparse_cu_seqlens_q=None,
         cu_seqlens_k=None,
         dcp_sparse_prefill_kv=object() if kv and prefill and dcp > 1 else None,
+        dsa_row_parallel=None,
     )
     eligible = prefill and dcp > 1 and stream and not packed and not kv
 
@@ -239,7 +240,7 @@ def test_only_eligible_prefill_dispatches_the_exchange(
     exec(  # noqa: S102 - production dispatch tail
         compile(module, str(PATH), "exec"), ns
     )
-    ns["sparse_attn_indexer"](ns["topk_indices"])
+    ns["_sparse_attn_indexer"](ns["topk_indices"])
     assert calls == (
         ["guard", "exchange"]
         if eligible

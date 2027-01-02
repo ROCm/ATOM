@@ -33,7 +33,6 @@ aiter's answer there is False and q stays bf16.
 
 from __future__ import annotations
 
-import logging
 import weakref
 
 import torch
@@ -41,8 +40,6 @@ from aiter.ops.triton.attention import unified_attention as ua
 
 from atom.spec_decode.dspark_fused_prep import ring_block_launch, ring_block_meta
 from atom.spec_decode.dspark_window_ring import window_table_cols
-
-logger = logging.getLogger("atom")
 
 
 def gluon_takes_pool_dtype_q(
@@ -58,16 +55,10 @@ def gluon_takes_pool_dtype_q(
     `DSparkGQABlockAttention.__call__` passes it: q and the pool in
     ``kv_dtype``, the pool's head and entry sizes, a FLASH-layout (unshuffled)
     pool, one query row per sequence, a sliding window where the read has one
-    (``window_left >= 0``), and no softcap, ALiBi slopes or qq bias. An aiter
-    without the gate leaves q uncast and says so.
+    (``window_left >= 0``), and no softcap, ALiBi slopes or qq bias. A gate that
+    takes no ``sliding_window`` is asked without it.
     """
-    supported = getattr(ua, "unified_attention_gluon_supported", None)
-    if supported is None:
-        logger.warning(
-            "aiter unified_attention has no unified_attention_gluon_supported; "
-            "the DSpark block read keeps q in bf16 over an fp8 pool"
-        )
-        return False
+    supported = ua.unified_attention_gluon_supported
     kwargs = {
         "q_dtype": kv_dtype,
         "kv_cache_dtype": kv_dtype,

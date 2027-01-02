@@ -63,6 +63,7 @@ from atom.model_engine.state_runtime import (
     snap_midstep_position,
     snapped_checkpoint_interval,
 )
+from atom.model_engine.supersede import attach_supersede_policy
 from atom.model_engine.swa_window import (
     ADMIT_MULTIPLE,
     SWA_POOL_CLASS,
@@ -522,6 +523,14 @@ class BlockManager:
                 enabled=enabled,
                 readable_midstep=state_runtime.transfer.readable_midstep,
                 decode_keep=state_runtime.transfer.decode_keep,
+                hash_block_size=self.hash_block_size,
+            )
+            attach_supersede_policy(
+                self.paged_state_checkpoints,
+                self.full_prompt_chain,
+                # No interval grid and no demand rung: the tier holds no rung.
+                restored_are_anchors=self.state_checkpoint_interval_tokens <= 0
+                and not self.state_checkpoint_demand,
             )
             if self.swa_checkpoints is not None:
                 # The draft's ring checkpoints and the SWA window checkpoints are both made of this pool's units: either may be spent for
@@ -826,8 +835,10 @@ class BlockManager:
         self._index_changes += 1
         self._recent_index_changes.append(h)
 
-    def _record_evicted(self, h: int) -> None:
-        """A hash the block pool just dropped: report it, and settle the state.
+    def _record_evicted(self, *hashes: int) -> None:
+        """Hashes the block pool just dropped, in the order it dropped them:
+        report them, and settle the state. The pool calls it with one hash, a
+        run of blocks (`_take_fresh_run`) with all of its own.
 
         The crossing belongs here rather than in either pool — the two are
         addressed by one chained content hash and a prefix hit claims both, so
@@ -835,8 +846,9 @@ class BlockManager:
         Without this the state pool keeps handing slots to checkpoints nothing
         can reach and spends live ones to make room for them.
         """
-        self.total_evicted_blocks += 1
-        self._note_index_change(h)
+        self.total_evicted_blocks += len(hashes)
+        self._index_changes += len(hashes)
+        self._recent_index_changes.extend(hashes)
         if self._event_log is not None:
             # Evictions in a row report as one event: a load evicts a block for
             # each it brings in, a thousand at a time.
@@ -846,12 +858,31 @@ class BlockManager:
                 and last.medium == MEDIUM_GPU
                 and last.group_idx is None
             ):
-                last.block_hashes.append(h)
+                last.block_hashes.extend(hashes)
             else:
-                self._event_log.append(_make_block_removed([h]))
-        self._state_checkpoint_cache.unindex(h)
+                self._event_log.append(_make_block_removed(list(hashes)))
+        self._state_checkpoint_cache.unindex_many(hashes)
         if self.swa_checkpoints is not None:
-            self.swa_checkpoints.unindex(h)
+            for h in hashes:
+                self.swa_checkpoints.unindex(h)
+
+    def _take_fresh_run(self, block_table, count: int) -> bool:
+        """Append to `block_table`, in one call to the pool, the `count` blocks
+        `_fresh_block` would take one by one, or as many as the pool has. False,
+        with nothing done, where they have to go one by one: a checkpoint image
+        may be spent before a block is (`_ensure_page_units`), a block's window
+        page is dropped with its old content, or the pool hands no runs out."""
+        paged = self.paged_state_checkpoints
+        if self.swa is not None or (paged is not None and paged.has_image):
+            return False
+        run = self.kv.take_fresh(count)
+        if run is None:
+            return False
+        blocks, evicted = run
+        block_table.extend(blocks)
+        if evicted:
+            self._record_evicted(*evicted)
+        return True
 
     def _fresh_block(self) -> int:
         """Take a block for content this step is about to compute.
@@ -2583,7 +2614,9 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
-        self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
+        fresh = self.num_pool_blocks(len(seq)) - len(seq.block_table)
+        if not self._take_fresh_run(seq.block_table, fresh):
+            self.kv.prepare(fresh)
         for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
             seq.block_table.append(self._fresh_block())
         seq.num_cached_tokens = num_cached_blocks * hbs
@@ -2856,8 +2889,8 @@ class BlockManager:
 
     def cancel_state_load(self, seq: Sequence) -> bool:
         """Withdraw a load requested this pass, before anything was issued.
-        Only legal before `take_state_loads` handed it over; afterwards the
-        bytes are on their way and the slot must be held. The boundary is
+        Only legal before `take_state_loads` or `take_state_loads_of` handed it
+        over; afterwards the bytes are on their way and the slot must be held. The boundary is
         disowned exactly as `allocate` would have -- including privatising the
         claimed prefix (finding #2) so the recompute cannot tear a shared
         decode.
@@ -3100,6 +3133,13 @@ class BlockManager:
         out, self._state_loads = self._state_loads, []
         return out
 
+    def take_state_loads_of(self, req_ids: set) -> list[tuple]:
+        """`take_state_loads` for the requests `req_ids` alone, whose KV legs
+        leave in the metadata being built."""
+        taken = [entry for entry in self._state_loads if entry[0] in req_ids]
+        self._state_loads = [e for e in self._state_loads if e[0] not in req_ids]
+        return taken
+
     def _chain_parent_hash(self, seq: Sequence, start: int) -> int | None:
         """Return the chained hash of block ``start - 1``, or ``None`` on a gap.
 
@@ -3267,7 +3307,7 @@ class BlockManager:
         if kept:
             chain = self._chain_to(seq, [], pos // self.hash_block_size)
             h = chain[-1] if chain else seq.cache_seed
-            self.paged_state_checkpoints.checkpoint_when_scheduled(seq, h)
+            self.paged_state_checkpoints.checkpoint_when_scheduled(seq, h, pos)
             seq.last_checkpoint_pos = pos
         return True
 
@@ -3283,7 +3323,7 @@ class BlockManager:
             return
         chain = self._chain_to(seq, [], anchor // self.hash_block_size)
         h = chain[-1] if chain else seq.cache_seed
-        self.paged_state_checkpoints.checkpoint_after_forward(seq, h)
+        self.paged_state_checkpoints.checkpoint_after_forward(seq, h, anchor)
         seq.last_checkpoint_pos = anchor
 
     def _late_anchor_covers(
