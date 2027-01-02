@@ -724,8 +724,14 @@ def test_a_slot_region_that_no_prefill_stage_fills_fails_the_transfer():
     stage.pp_size = 2
     assert MooncakeConnector._execute_block_slot_transfer(stage, **args)
     stage.pp_rank = 1
-    with pytest.raises(RuntimeError, match="slot regions past 0"):
+    with pytest.raises(RuntimeError, match="slot regions from 1 on"):
         MooncakeConnector._execute_block_slot_transfer(stage, **args)
+    # A prefill that keeps no state at all; a last stage may have none of its own.
+    stateless = transfer_stub([])
+    with pytest.raises(RuntimeError, match="slot regions from 0 on"):
+        MooncakeConnector._execute_block_slot_transfer(stateless, **args)
+    stateless.pp_rank, stateless.pp_size = 1, 2
+    assert MooncakeConnector._execute_block_slot_transfer(stateless, **args)
     with_ring = transfer_stub([(0x1000, 64), (0x4000, 64)])
     assert MooncakeConnector._execute_block_slot_transfer(with_ring, **args)
 
@@ -810,10 +816,7 @@ def test_no_slot_regions_still_skips():
     turning it into an error would break every such transfer.
     """
     connector = transfer_stub([])
+    args = transfer_args(-1, -1)
+    args["request_data"].update(consumer_slot_base_addrs=[], consumer_slot_bps=[])
 
-    assert (
-        MooncakeConnector._execute_block_slot_transfer(
-            connector, **transfer_args(-1, -1)
-        )
-        is True
-    )
+    assert MooncakeConnector._execute_block_slot_transfer(connector, **args) is True
