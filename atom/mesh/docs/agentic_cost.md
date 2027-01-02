@@ -26,8 +26,8 @@ the store holds past the device's tokens. An engine that resumes from a store
 only at a boundary of its own loads less than that, or nothing: Muse Spark's
 hybrid KV resumes at a chunk boundary whose sliding-window tail is stored, and a
 layout with per-request state where its state can resume. Such a worker is
-credited, and charged below, for tokens it computes: keep `--kv-storage-weight`
-at 0 for those engines.
+credited tokens that it computes, and its queue is charged too few: keep
+`--kv-storage-weight` at 0 for those engines.
 
 | Input | Source |
 | --- | --- |

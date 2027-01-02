@@ -336,11 +336,11 @@ impl LoadBalancingPolicy for AgenticPolicy {
             .max()
             .unwrap_or(0);
         let reused = prompt_tokens - selection.uncached_tokens;
-        // The selected worker computes what neither its device cache holds nor its engine
-        // loads from its store, and its queue is charged that alone: a load waits on a
-        // store while the GPU serves others. Its engine reports both cached. Where what
-        // it loads is not known (`TieredHit::stored`), its store is taken to hold nothing,
-        // and the decision carries no estimate.
+        // The selected worker computes what neither its device cache holds nor, by the
+        // router's count, its engine loads from its store, and its queue is charged that
+        // alone: a load waits on a store while the GPU serves others. Its engine reports
+        // both cached. Where what it loads is not known (`TieredHit::stored`), its store
+        // is taken to hold nothing, and the decision carries no estimate.
         let held = (tiered.as_ref()).and_then(|(_, hits)| hits[selection.worker_index]);
         let cached = match held {
             Some(hit) => (hit.cached().unwrap_or(hit.device) as usize).min(prompt_tokens),
@@ -663,8 +663,8 @@ mod tests {
 
     /// What a worker's engine will load from the store it reads counts at the store's
     /// weight, past what its device cache holds, and the worker selected is charged what
-    /// it computes: the prompt less what it holds and loads. Its share group counts for
-    /// nothing, whatever `--kv-share-weight` is.
+    /// it computes by the router's count: the prompt less what it holds and loads. Its
+    /// share group counts for nothing, whatever `--kv-share-weight` is.
     #[tokio::test]
     async fn tokens_a_worker_loads_from_its_store_count_at_the_storage_weight() {
         let workers = workers();
@@ -674,34 +674,41 @@ mod tests {
             ..Default::default()
         };
         let loads = (Some(1), "hit", Some(0.8), Some(20));
+        let leaves = (Some(0), "relocate", Some(0.8), Some(20));
         let on_device = (Some(1), "hit", Some(0.6), Some(40));
         let unanswered = (Some(1), "hit", None, Some(40));
         let relocate = (Some(0), "relocate", Some(0.3), Some(70));
         let small = (Some(0), "hit", Some(0.2), Some(80));
         // Both workers read the store, in chunks of 10 tokens, `held` of which it holds;
-        // their device caches hold `device` tokens, and `queued` are queued on b.
-        for (weight, held, fails, device, queued, outcome) in [
+        // their device caches hold `device` tokens, and `queued` are queued on b. `credit`
+        // is the decision's match rate: the most a worker is credited, over the prompt.
+        for (weight, held, fails, device, queued, credit, outcome) in [
             // 80 in the store, at half a token each: 20 + 0.5 × 60 = 50 on a, 60 + 0.5 × 20
             // = 70 on b. b loads the 20 and computes 20, and its engine reports 80 cached.
-            (0.5, 8, false, [20, 60], 0, loads),
+            (0.5, 8, false, [20, 60], 0, 0.7, loads),
+            // With 25 queued on b its 30 uncredited cost 55, against a's 50: a, which loads
+            // 60 and computes 20. By the devices alone b's 65 would beat a's 80.
+            (0.5, 8, false, [20, 60], 25, 0.7, leaves),
             // At 0, the default, no store is asked.
-            (0.0, 8, false, [20, 60], 0, on_device),
+            (0.0, 8, false, [20, 60], 0, 0.6, on_device),
             // A store that gives no answer counts for nothing, and the decision has no
             // estimate: b by what its device holds.
-            (0.5, 8, true, [20, 60], 0, unanswered),
+            (0.5, 8, true, [20, 60], 0, 0.6, unanswered),
             // 30 in the store: a loads the 10 past its 20, 25 in all and 75 to pay; b loads
             // nothing, with 50 queued: 90. a is a `relocate`, whatever it loads.
-            (0.5, 3, false, [20, 60], 50, relocate),
+            (0.5, 3, false, [20, 60], 50, 0.6, relocate),
             // 20 tokens at 0.02 each count for less than half a token, and are still held:
             // the worker that loads them is not a `miss`, whose estimate is of nothing.
-            (0.02, 2, false, [0, 0], 1, small),
+            (0.02, 2, false, [0, 0], 1, 0.01, small),
         ] {
             let pool = pool(held);
             pool.fail.store(fails, Ordering::Relaxed);
             let index = index(vec![(A, device[0]), (B, device[1])]);
             let policy = storing(&index, &pool, &[A, B], 10, weight).await;
             workers[1].charge_prefill_tokens(queued);
-            assert_eq!(decide(&policy, &workers, &info).await, outcome, "{weight}");
+            let (selected, d) = policy.select_with_decision(&workers, &info).await;
+            let got = (selected, d.branch, d.estimated_hit_ratio, d.prefill_tokens);
+            assert_eq!((got, d.match_ratio), (outcome, Some(credit)), "{weight}");
             workers[1].release_prefill_tokens(queued);
             let asked = usize::from(weight > 0.0);
             assert_eq!(pool.asked.load(Ordering::Relaxed), asked, "{weight}");
