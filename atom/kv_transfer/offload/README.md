@@ -1339,10 +1339,14 @@ slot_staging_HBM = OFFLOAD_SLOT_STAGING_SLOTS * slot_bytes
 slot_bytes       = sum(r.unit_bytes for r in swa_block_regions)
 ```
 
-The default is one row. Raising it allows a load reservation and one or more
-concurrent save snapshots to coexist, but memory grows linearly with the full
-request-state slot. If no row is free, save still stores PAGE but does not
-commit that SLOT boundary; load fails before touching PAGE and recomputes.
+The default is one row, and it serves the SLOT loads of consecutive steps: one
+thread runs them in order, so a step's loads join the row that earlier loads still
+hold, and it goes back when the last of them is terminal. A save needs a row of
+its own for its snapshot, so for as long as loads keep joining, every save is
+refused and loses its sidecar, which is not retried. With two rows the loads still
+share one and saves go on with the other; memory grows linearly with the full
+request-state slot. If no row is free, save still stores PAGE but does not commit
+that SLOT boundary; load fails before touching PAGE and recomputes.
 
 Worker save admission is separately bounded before operation metadata, a SLOT
 snapshot, or executor submission is retained:
@@ -1550,9 +1554,9 @@ backend, whose KV loads run the dense connector.
   forward too; a step with no scheduled tokens has none. The runner
   thread never waits. One wait ahead of the whole load keeps it simple; the
   price is that it does not overlap the tier read. `fence_ms` in
-  `[OFFLOAD-LOAD-PROF]` is the wait of a dense load. A DSV4 SLOT load holds its
-  staging row through the wait. One row is still correct: a SLOT load that finds
-  it taken recomputes, and a save goes on without its sidecar.
+  `[OFFLOAD-LOAD-PROF]` is the wait of a dense load. A DSV4 SLOT load holds the
+  staging row through the wait: the next step's loads join it, and a save that
+  finds it taken goes on without its sidecar.
 - **Failure.** A load whose wait raises reports `failed_loading` and its request
   recomputes (under vLLM with `kv_load_failure_policy` `recompute`; its default,
   `fail`, ends the request with an error). An event that cannot be recorded fails
@@ -1884,7 +1888,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_GPU_STAGING_CHUNKS` | 48 MiB worth, clamped to `[2, 64]` | Chunks per bounded GPU staging buffer. Unset, the count is derived from a byte target so geometries with different bytes-per-chunk get the same buffer size. Sizes **each** buffer — load and save own separate ones, so resident HBM ≈ `(OFFLOAD_LOAD_WORKERS + OFFLOAD_COPY_WORKERS) × chunks × chunk_bytes`. |
 | `OFFLOAD_GPU_STAGING_MAX_BYTES` | — (48 MiB for `mooncake_store`) | Hard cap on staging bytes (clamps the chunk count). |
 | `OFFLOAD_RELEASE_GPU_STAGING_AFTER_TRANSFER` | 0 | Free the staging buffer after each transfer (lower idle HBM, higher churn). |
-| `OFFLOAD_SLOT_STAGING_SLOTS` | 1 | DSV4 only: number of persistent full-SLOT GPU staging rows. Must be at least 1; HBM cost is this value × `slot_bytes`. |
+| `OFFLOAD_SLOT_STAGING_SLOTS` | 1 | DSV4 only: number of persistent full-SLOT GPU staging rows. One serves the SLOT loads of consecutive steps; a second keeps saves going beside them. Must be at least 1; HBM cost is this value × `slot_bytes`. |
 | `OFFLOAD_PUBLICATION_TIMEOUT_S` | 5.0 | Finite, nonnegative maximum wait after PAGE or AOS1 submission for session visibility. `0` performs exactly one immediate probe. |
 | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
@@ -2102,8 +2106,10 @@ a durable backend flush. PAGE transfer diagnostics remain opt-in with
 `OFFLOAD_PROFILE=1` via `[OFFLOAD-SAVE-PROF]` and `[OFFLOAD-LOAD-PROF]`.
 These records report payload/group counts, whether batched IDs and asynchronous
 host copies actually ran, and outer store/retrieve wall time; a dense load's also
-its wait for the [producer fence](#producer-fence-for-loads), `fence_ms`. Other
-connector phase and GPU-event timings are not collected.
+its wait for the [producer fence](#producer-fence-for-loads), `fence_ms`. A third
+one, `[OFFLOAD-SLOT-ROW-PROF]`, reports how long SLOT loads held a staging row
+(`held_ms`), and how many loads of how many steps shared it. Other connector
+phase and GPU-event timings are not collected.
 
 Common diagnostics:
 
@@ -2121,12 +2127,14 @@ Common diagnostics:
   above. The object is stale, from different geometry/rank, truncated, or
   corrupt. Start a fresh cache generation; do not bypass validation.
 - **`SLOT sidecar load failed` with `reason=staging_or_submission`, or `SLOT
-  sidecar save failed` with `reason=operation error_type=RuntimeError`:** no
-  full-SLOT row was free. PAGE save can still succeed, but no sidecar commit
-  occurs; load recomputes. Increase `OFFLOAD_SLOT_STAGING_SLOTS` only after
-  accounting for `slot_bytes × staging_slots` HBM. Both lines have other causes:
-  the load's executor refused the load (`failed to submit load`), or the save's
-  snapshot copy failed or its PAGE store raised a `RuntimeError`.
+  sidecar save failed` with `reason=no_staging_row`:** no full-SLOT row is free;
+  `held_by` says what holds them (`loads`, `saves` or `loads+saves`). PAGE save
+  can still succeed, but no sidecar commit occurs; load recomputes. Saves refused
+  with `held_by=loads` need a second row. Increase `OFFLOAD_SLOT_STAGING_SLOTS`
+  only after accounting for `slot_bytes × staging_slots` HBM. `held_by=none`
+  names no holder. Look for `quarantined SLOT` in the log: a quarantined row does
+  not come back, so restart the worker. Without that line, the row was just given
+  back, or the load's executor refused the load (`failed to submit load`).
 - **`reason=stateful_nonzero_hbm_floor` in debug load-skip logs:** version 1
   intentionally skips a stateful LMCache load when allocation found a partial
   HBM prefix. This is a correctness guard, not a storage miss.

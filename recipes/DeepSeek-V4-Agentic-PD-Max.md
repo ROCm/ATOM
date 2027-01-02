@@ -533,10 +533,11 @@ reference scripts. They are the two knobs that moved the needle most.
 
 A SLOT sidecar save snapshots the sliding-window ring into a connector-owned
 staging row before the D2H copy. With one row per rank, ~200 saves/minute
-contend for it, and the load path holds that same row for a whole batch. Losing
-the race raises `SLOT snapshot was not acquired successfully`, and a failed
-sidecar is **not retried** — `_sidecar_save_candidate` skips any boundary already
-in `_failed_sidecar_saves`.
+contend for it, and SLOT loads hold that same row until the last of them lands,
+those that later steps add included. A save that loses the race logs
+`SLOT sidecar save failed` with `reason=no_staging_row`; its `held_by` field says
+what held the row. A failed sidecar is **not retried** — `_sidecar_save_candidate`
+skips any boundary already in `_failed_sidecar_saves`.
 
 At c=256 with the default, **26% of sidecar saves failed**. With 4 rows, **1.5%**.
 Each row costs `slot_bytes` = 27,142,400 B ≈ 25.9 MiB, so four rows is ~78 MiB

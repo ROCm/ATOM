@@ -559,7 +559,7 @@ def test_a_dsv4_step_that_submits_no_load_records_no_fence(monkeypatch):
     path = _dsv4(gpu, slot=True)
     path.worker.start_load_kv(LMCacheOffloadMetadata())
     # Without a staging row every SLOT load is rejected before the submit.
-    row = path.worker._slot_admission.try_acquire()
+    row = path.worker._slot_admission.try_acquire("saves")
     path.worker.start_load_kv(path.metadata)
     path.worker._slot_admission.release(row)
     assert _finished(path) == (set(), path.ids)

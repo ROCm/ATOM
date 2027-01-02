@@ -62,7 +62,8 @@ class DSV4StagingAdmission:
 
         self._capacity = capacity
         self._free_ids = list(range(capacity))
-        self._acquired = [False] * capacity
+        # Who has each row, `loads` or `saves`; None for a free or quarantined one.
+        self._holders: list[str | None] = [None] * capacity
         self._quarantined = [False] * capacity
         self._lock = threading.Lock()
 
@@ -75,13 +76,21 @@ class DSV4StagingAdmission:
         with self._lock:
             return len(self._free_ids)
 
-    def try_acquire(self) -> int | None:
-        """Return the smallest available row ID, or ``None`` when full."""
+    @property
+    def held_by(self) -> str | None:
+        """Who holds rows now: `loads`, `saves`, `loads+saves`, or None. A
+        quarantined row has no holder: nobody will give it back."""
+        with self._lock:
+            return "+".join(sorted(set(filter(None, self._holders)))) or None
+
+    def try_acquire(self, holder: str) -> int | None:
+        """Give `loads` or `saves` the smallest available row ID, or ``None`` when
+        full."""
         with self._lock:
             if not self._free_ids:
                 return None
             slot_id = heapq.heappop(self._free_ids)
-            self._acquired[slot_id] = True
+            self._holders[slot_id] = holder
             return slot_id
 
     def release(self, slot_id: int) -> None:
@@ -95,9 +104,9 @@ class DSV4StagingAdmission:
         with self._lock:
             if self._quarantined[normalized_id]:
                 raise ValueError(f"slot id {normalized_id} is quarantined")
-            if not self._acquired[normalized_id]:
+            if self._holders[normalized_id] is None:
                 raise ValueError(f"slot id {normalized_id} is not acquired")
-            self._acquired[normalized_id] = False
+            self._holders[normalized_id] = None
             heapq.heappush(self._free_ids, normalized_id)
 
     def quarantine(self, slot_id: int) -> None:
@@ -111,9 +120,9 @@ class DSV4StagingAdmission:
         with self._lock:
             if self._quarantined[normalized_id]:
                 return
-            if not self._acquired[normalized_id]:
+            if self._holders[normalized_id] is None:
                 raise ValueError(f"slot id {normalized_id} is not acquired")
-            self._acquired[normalized_id] = False
+            self._holders[normalized_id] = None
             self._quarantined[normalized_id] = True
 
 
