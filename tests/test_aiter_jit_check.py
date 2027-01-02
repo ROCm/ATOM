@@ -53,8 +53,9 @@ def test_stale_modules(tmp_path, caplog):
     # includes: one resolving nowhere, one of a header in another folder (not dated)
     cu = '#include "op.cuh"\n#include "nowhere.h"\n#include "../inc/x.h"\n'
     files = {"op/op.cu": cu, "op/op.cuh": "#include <sub/deep.cuh>\n", "inc/x.h": "x"}
-    files |= {"op/sub/deep.cuh": '#include "lds.cuh"\n', "op/top.cuh": "b"}
+    files |= {"op/sub/deep.cuh": '#include "lds.cuh"\n'}
     files["op/sub/lds.cuh"] = '#include "top.cuh"\n'  # found in op/, not op/sub/
+    files["op/top.cuh"] = '#include "op.cuh"\n'  # back to the first header: a cycle
     root, jit = _checkout(tmp_path, files)
     src, outside = root / "op" / "op.cu", tmp_path / "outside.cu"
     outside.write_text("x")  # a source outside the checkout is not dated

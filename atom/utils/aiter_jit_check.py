@@ -22,7 +22,9 @@ In a shallow clone, the oldest commit also holds files it did not change: such a
 is dated by its mtime where that is older than the module, and otherwise has no date.
 Read-only: only the build entries' `srcs` are evaluated, nothing is rebuilt, moved or
 changed. An AITER without a git checkout of its own (installed from a wheel, or inside
-another repository) is not checked. A
+another repository) is not checked. With AITER_JIT_DIR unset and a checkout the server
+cannot write, AITER builds into ~/.aiter/jit but loads the checkout's modules, and
+this reads ~/.aiter/jit: set AITER_JIT_DIR there. A
 module with a source git cannot date (git-ignored, in a submodule such as
 composable_kernel, or outside the checkout), or whose build runs a generator
 (``blob_gen_cmd``), whose output is not dated, is reported when a dated source shows
