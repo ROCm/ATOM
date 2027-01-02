@@ -17,6 +17,7 @@ _LIMITS = (
     "max_pending_kv_fraction",
     "num_reserved_decode_tokens",
 )
+_RECEIVES_AHEAD = "num_receives_ahead"
 
 
 def _fraction(name: str, value):
@@ -38,12 +39,30 @@ def _positive_int(name: str, value):
     return value
 
 
+def num_receives_ahead_of(config) -> int:
+    """Receives a decode instance may hold past `max_num_seqs`: the policy's
+    `num_receives_ahead`, so that a slot that frees is refilled by a landed one.
+    0 without the policy. The one parse of the option: `from_config` and the
+    model runner's state pool both read it here, and it refuses a malformed
+    `pd_admission` the same way `from_config` does."""
+    options = (config.kv_transfer_config or {}).get("pd_admission", {})
+    if not isinstance(options, dict):
+        raise TypeError("pd_admission must be an object")
+    if type(options.get("enabled", False)) is not bool:
+        raise ValueError("pd_admission.enabled must be a boolean")
+    if not options.get("enabled", False):
+        return 0
+    return _positive_int(_RECEIVES_AHEAD, options.get(_RECEIVES_AHEAD)) or 0
+
+
 @dataclass
 class PendingReceive:
     sequence: Any
     blocks: frozenset[int]
     ready: bool = False
     cancelled: bool = False
+    # Landed while every slot runs: the one record of it, until a slot frees.
+    is_waiting_for_slot: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,13 +79,11 @@ class PdAdmissionController:
     @classmethod
     def from_config(cls, config, connector, block_manager, *, first_decode_tokens):
         options = (config.kv_transfer_config or {}).get("pd_admission", {})
-        if not isinstance(options, dict):
-            raise TypeError("pd_admission must be an object")
-        if type(options.get("enabled", False)) is not bool:
-            raise ValueError("pd_admission.enabled must be a boolean")
+        # The type and enabled checks.
+        num_receives_ahead = num_receives_ahead_of(config)
         if not options.get("enabled", False):
             return None
-        unknown = options.keys() - {"enabled", *_LIMITS}
+        unknown = options.keys() - {"enabled", _RECEIVES_AHEAD, *_LIMITS}
         if unknown:
             raise ValueError(f"Unknown pd_admission options: {sorted(unknown)}")
         if connector is None or not connector.supports_pd_admission:
@@ -89,8 +106,8 @@ class PdAdmissionController:
             raise ValueError("pd_admission requires a single paged KV pool layout")
         block_bytes = entry_bytes[0]
         limits = [name for name in _LIMITS if name in options]
-        for name in limits:
-            if options[name] is None:
+        for name, value in options.items():
+            if value is None:
                 raise ValueError(f"pd_admission.{name} cannot be null; omit it")
         byte_limit = _positive_int(
             "max_pending_kv_bytes", options.get("max_pending_kv_bytes")
@@ -109,6 +126,21 @@ class PdAdmissionController:
                 "pd_admission.num_reserved_decode_tokens must be at least the "
                 f"{first_decode_tokens} tokens a P/D receive's first decode takes"
             )
+        if num_receives_ahead and reserve_tokens is None:
+            # Its pages would be the ones the running decodes grow into.
+            raise ValueError(
+                "pd_admission.num_receives_ahead requires num_reserved_decode_tokens"
+            )
+        if num_receives_ahead and getattr(connector, "is_offload", False):
+            # A landed receive resolved as a tier load starts no pull behind it.
+            raise ValueError(
+                "pd_admission.num_receives_ahead cannot be combined with an offload tier"
+            )
+        if num_receives_ahead and getattr(connector, "is_moriio", False):
+            # MoRIIO is not measured with receives ahead; refused until it is.
+            raise ValueError(
+                "pd_admission.num_receives_ahead is not supported with the MoRIIO connector"
+            )
         if fraction is not None:
             if byte_limit is not None:
                 raise ValueError("Set only one PD byte limit: bytes or fraction")
@@ -120,6 +152,7 @@ class PdAdmissionController:
             block_manager,
             reserve_tokens=reserve_tokens,
             first_decode_tokens=first_decode_tokens,
+            num_receives_ahead=num_receives_ahead,
         )
 
     def __init__(
@@ -131,6 +164,7 @@ class PdAdmissionController:
         *,
         reserve_tokens=None,
         first_decode_tokens=0,
+        num_receives_ahead=0,
     ):
         self.max_bytes = max_bytes
         self.block_bytes = block_bytes
@@ -142,7 +176,11 @@ class PdAdmissionController:
         # the fewest any request is given: what a first decode takes.
         self.reserve_tokens = reserve_tokens
         self.first_decode_tokens = first_decode_tokens
+        # Receives that may run past `max_num_seqs` (see `num_receives_ahead`).
+        self.num_receives_ahead = num_receives_ahead
         self.pending: dict[str, PendingReceive] = {}
+        # Keys of the pending entries that hold a landed-waiting record.
+        self._landed_waiting_keys: set[str] = set()
         self._block_refs: dict[int, int] = {}
         # Requests deferred, once per admission wait and limit, for the metrics
         # snapshot. `_deferred_by` holds the limits each waiting request hit.
@@ -280,6 +318,49 @@ class PdAdmissionController:
         if entry is not None:
             entry.ready = True
 
+    def mark_landed_waiting(self, seq) -> bool:
+        """Record a landed receive that waits for a running slot, once. False if
+        it has no landed pending entry (the caller keeps it as it was)."""
+        entry = self.pending.get(str(seq.id))
+        if entry is None or entry.sequence is not seq or not entry.ready:
+            return False
+        if entry.cancelled or entry.is_waiting_for_slot:
+            return False
+        entry.is_waiting_for_slot = True
+        self._landed_waiting_keys.add(str(seq.id))
+        return True
+
+    def is_landed_waiting(self, seq) -> bool:
+        entry = self.pending.get(str(seq.id))
+        return bool(
+            entry
+            and entry.sequence is seq
+            and entry.is_waiting_for_slot
+            and not entry.cancelled
+        )
+
+    def take_landed_waiting(self, seq) -> bool:
+        """Consume the landed-waiting record when the receive resumes or ends.
+        A cancelled entry still holds it: an abort cancels before it takes."""
+        entry = self.pending.get(str(seq.id))
+        if not (entry and entry.sequence is seq and entry.is_waiting_for_slot):
+            return False
+        entry.is_waiting_for_slot = False
+        self._landed_waiting_keys.discard(str(seq.id))
+        return True
+
+    def landed_waiting_ids(self) -> list[str]:
+        # Empty without the option: the common tick costs no walk over pending.
+        if not self._landed_waiting_keys:
+            return []
+        return [
+            key
+            for key in self._landed_waiting_keys
+            if (entry := self.pending.get(key)) is not None
+            and entry.is_waiting_for_slot
+            and not entry.cancelled
+        ]
+
     def cancel(self, seq):
         key = str(seq.id)
         # A request rejected while deferred never reaches `commit`.
@@ -309,6 +390,7 @@ class PdAdmissionController:
         if entry is None or entry.sequence is not seq:
             return
         del self.pending[key]
+        self._landed_waiting_keys.discard(key)
         for block in entry.blocks:
             refs = self._block_refs[block] - 1
             if refs:

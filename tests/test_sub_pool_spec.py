@@ -87,7 +87,7 @@ class TestMergeSpecs:
                 state_pool(ENTRY_STATE, 500, entries_per_req=1),
             ],
             available_bytes=1_000_000,
-            max_num_seqs=8,
+            num_state_requests=8,
         )
         assert plan.entries[ENTRY_SWA] == 8 * 3 + 64
         assert plan.entries[ENTRY_STATE] == 8
@@ -95,13 +95,15 @@ class TestMergeSpecs:
 
 class TestPlanPools:
     def test_remainder_only_takes_the_whole_budget(self):
-        plan = plan_pools([page_pool(1000)], available_bytes=10_500, max_num_seqs=8)
+        plan = plan_pools(
+            [page_pool(1000)], available_bytes=10_500, num_state_requests=8
+        )
         assert plan.entries[ENTRY_KV] == 10
 
     def test_state_floor_is_reserved_before_the_paged_pool(self):
         specs = [page_pool(1000), state_pool(ENTRY_STATE, 500, entries_per_req=2)]
         # 8 seqs x 2 slots x 500B = 8000B reserved, 2000B left -> 2 blocks.
-        plan = plan_pools(specs, available_bytes=10_000, max_num_seqs=8)
+        plan = plan_pools(specs, available_bytes=10_000, num_state_requests=8)
         assert plan.entries[ENTRY_STATE] == 16
         assert plan.reserved_bytes[ENTRY_STATE] == 8000
         assert plan.entries[ENTRY_KV] == 2
@@ -111,7 +113,7 @@ class TestPlanPools:
             page_pool(100),
             state_pool(ENTRY_SWA, 10, entries_per_req=3, extra_entries=64),
         ]
-        plan = plan_pools(specs, available_bytes=100_000, max_num_seqs=8)
+        plan = plan_pools(specs, available_bytes=100_000, num_state_requests=8)
         assert plan.entries[ENTRY_SWA] == 8 * 3 + 64
 
     def test_flat_extra_state_entries_take_exactly_their_paged_budget(self):
@@ -119,7 +121,7 @@ class TestPlanPools:
             page_pool(100),
             state_pool(ENTRY_STATE, 10, entries_per_req=1, extra_entries=3),
         ]
-        plan = plan_pools(specs, available_bytes=1_000, max_num_seqs=8)
+        plan = plan_pools(specs, available_bytes=1_000, num_state_requests=8)
         assert plan.entries[ENTRY_STATE] == 8 + 3
         assert plan.reserved_bytes[ENTRY_STATE] == (8 + 3) * 10
         assert plan.entries[ENTRY_KV] == 8
@@ -143,25 +145,25 @@ class TestPlanPools:
             page_pool(100),
             state_pool(ENTRY_STATE, 10, entries_per_req=spr, extra_entries=32),
         ]
-        plan = plan_pools(specs, available_bytes=100_000, max_num_seqs=8)
+        plan = plan_pools(specs, available_bytes=100_000, num_state_requests=8)
         assert plan.entries[ENTRY_STATE] == 8 * spr + 32
 
         wide = [
             page_pool(100),
             state_pool(ENTRY_STATE, 10, entries_per_req=spr, extra_entries=32 * spr),
         ]
-        wide_plan = plan_pools(wide, available_bytes=100_000, max_num_seqs=8)
+        wide_plan = plan_pools(wide, available_bytes=100_000, num_state_requests=8)
         assert wide_plan.entries[ENTRY_KV] < plan.entries[ENTRY_KV]
 
     def test_paged_pool_floors_at_zero_rather_than_going_negative(self):
         specs = [page_pool(1_000_000), state_pool(ENTRY_STATE, 100, entries_per_req=1)]
-        plan = plan_pools(specs, available_bytes=10_000, max_num_seqs=8)
+        plan = plan_pools(specs, available_bytes=10_000, num_state_requests=8)
         assert plan.entries[ENTRY_KV] == 0
 
     def test_per_request_floor_over_budget_raises_with_the_numbers(self):
         specs = [page_pool(1000), state_pool(ENTRY_STATE, 4096, entries_per_req=1)]
         with pytest.raises(InsufficientPoolBudget) as exc:
-            plan_pools(specs, available_bytes=1000, max_num_seqs=64)
+            plan_pools(specs, available_bytes=1000, num_state_requests=64)
         assert exc.value.reserved_bytes == 64 * 4096
         assert exc.value.available_bytes == 1000
         assert exc.value.entries == 64
@@ -169,13 +171,13 @@ class TestPlanPools:
     def test_stateless_model_never_raises_on_an_empty_budget(self):
         """Without a per-request floor there is nothing that MUST fit, so a
         tiny budget yields zero blocks and lets the caller's assert speak."""
-        plan = plan_pools([page_pool(1000)], available_bytes=1, max_num_seqs=8)
+        plan = plan_pools([page_pool(1000)], available_bytes=1, num_state_requests=8)
         assert plan.entries[ENTRY_KV] == 0
 
     def test_two_paged_classes_are_rejected(self):
         clash = [page_pool(10), SubPoolSpec(Pool.PAGE, "other", 10)]
         with pytest.raises(ValueError, match="more than one PAGE"):
-            plan_pools(clash, available_bytes=1000, max_num_seqs=1)
+            plan_pools(clash, available_bytes=1000, num_state_requests=1)
 
     def test_reserved_bytes_never_exceed_the_budget(self):
         specs = [
@@ -183,7 +185,7 @@ class TestPlanPools:
             state_pool(ENTRY_SWA, 8192, entries_per_req=2, extra_entries=64),
             state_pool(ENTRY_STATE, 65536, entries_per_req=1),
         ]
-        plan = plan_pools(specs, available_bytes=8 * GIB, max_num_seqs=128)
+        plan = plan_pools(specs, available_bytes=8 * GIB, num_state_requests=128)
         assert plan.total_reserved_bytes <= 8 * GIB
 
 
@@ -200,7 +202,7 @@ class TestPlanIsTheSingleSourceOfCounts:
     ]
 
     def _plan(self):
-        return plan_pools(self.SPECS, available_bytes=8 * GIB, max_num_seqs=128)
+        return plan_pools(self.SPECS, available_bytes=8 * GIB, num_state_requests=128)
 
     def test_reserved_bytes_is_exactly_what_gets_allocated(self):
         """The runner cross-checks its allocation against these numbers, so a
@@ -375,9 +377,9 @@ class TestParityWithPreSpecArithmetic:
 
 class TestEagle3SharesTheTargetBlockIds:
     def test_draft_bytes_raise_the_per_block_cost_not_the_pool_count(self):
-        target_only = plan_pools([page_pool(1000)], 10_000, max_num_seqs=1)
+        target_only = plan_pools([page_pool(1000)], 10_000, num_state_requests=1)
         with_draft = plan_pools(
-            [page_pool(1000), page_pool(1000)], 10_000, max_num_seqs=1
+            [page_pool(1000), page_pool(1000)], 10_000, num_state_requests=1
         )
         assert set(with_draft.entries) == {ENTRY_KV}
         assert with_draft.entries[ENTRY_KV] == target_only.entries[ENTRY_KV] // 2
