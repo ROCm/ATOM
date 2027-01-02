@@ -1482,6 +1482,46 @@ class TestOrphanLoadSlotSingleDict:
         assert bm._orphan_load_slots_reclaimed == 1
 
 
+@pytest.mark.parametrize("reported_first", [True, False])
+def test_a_load_slot_is_held_only_until_its_load_reports(
+    monkeypatch, seq_factory, reported_first
+):
+    """A request aborted in its state load is torn down at the load's report
+    (`_finish_aborted_load_cleanup` runs after `settle_state_load`). Its slot was
+    parked for a report that had already come and sat out the abandon window."""
+    bm = _bm_with_state_tier(monkeypatch, _OFFLOAD_KVC)
+    seq = seq_factory(list(range(16)))
+    seq.has_per_req_cache = True
+    bm.allocate(seq, bm.can_allocate(seq))
+    bm.state_offload.note_stored(11)
+    assert bm._request_state_load(seq, 11) and bm.take_state_loads()
+    if reported_first:
+        bm.settle_state_load(seq.id, ok=True)
+    bm.deallocate(seq)
+    if not reported_first:  # still being written: held until the report
+        assert bm.state.num_free() < bm.state.num_slots
+        bm.settle_state_load(seq.id, ok=True)
+    assert bm.state.num_free() == bm.state.num_slots
+    assert not bm._orphan_load_slots
+
+
+def test_a_queued_load_frees_its_slot_at_teardown(monkeypatch, seq_factory):
+    """A load requested but not yet taken was never handed off, so no report
+    will come for it: teardown drops it and frees the slot at once instead of
+    parking it for the abandon window."""
+    bm = _bm_with_state_tier(monkeypatch, _OFFLOAD_KVC)
+    seq = seq_factory(list(range(16)))
+    seq.has_per_req_cache = True
+    bm.allocate(seq, bm.can_allocate(seq))
+    bm.state_offload.note_stored(11)
+    assert bm._request_state_load(seq, 11)
+    bm.deallocate(seq)
+    assert bm.state.num_free() == bm.state.num_slots
+    assert not bm._orphan_load_slots
+    assert seq.id not in bm.state_offload.pending_loads
+    assert bm.take_state_loads() == []
+
+
 # ── the LMCache chunk probe is gated on the capability ─────────────────────
 
 
