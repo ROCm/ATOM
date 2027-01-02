@@ -5183,7 +5183,10 @@ class TestLadderLimits:
         monkeypatch.setenv("ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS", min_tokens)
         sched = self._scheduler()
         assert self._serve(sched, PROMPT) == ([32, 40, 44], 2)
-        # Resumes at 40 of its 60 tokens.
+        # Resumes at 40 of its 60 tokens, and is sized so before it is admitted.
+        seq = stateful_seq(CONTINUATION)
+        sched.block_manager.can_allocate(seq)
+        assert sched._preview_prefill_chunk(seq, 40, 40, 20) == ends[0] - 40
         assert self._serve(sched, CONTINUATION) == (ends, len(ends) - 1)
         # The router may not count on a rung in every prompt.
         assert sched.block_manager.prefix_resume.checkpoint_interval == -1

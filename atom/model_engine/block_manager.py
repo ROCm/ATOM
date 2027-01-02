@@ -3307,7 +3307,7 @@ class BlockManager:
         seq.last_checkpoint_pos = anchor
 
     def _late_anchor_covers(
-        self, seq: Sequence, anchor: int, start: int, end: int
+        self, seq: Sequence, anchor: int, start: int, end: int, hit: int | None = None
     ) -> bool:
         """Whether a forward over `[start, end)` can file the prompt-end
         anchor `anchor` it ran past (`LATE_ANCHOR_BLOCKS`): the
@@ -3349,7 +3349,8 @@ class BlockManager:
             return False
         hbs = self.hash_block_size
         tail = range((anchor // hbs + 1) * hbs, prompt_end, hbs)
-        return not any(self.checkpointers_at(seq, pos) for pos in (*tail, prompt_end))
+        ends = (*tail, prompt_end)
+        return not any(self.checkpointers_at(seq, pos, hit=hit) for pos in ends)
 
     def _late_anchor(self, seq: Sequence, start: int, pos: int) -> int:
         """The prompt-end anchor a forward over `[start, pos)` files, or 0:
@@ -4033,7 +4034,7 @@ class BlockManager:
         # on the same terms — see `_record_checkpoint_end`, which applies the
         # `successor_room` test that makes it keepable.
         anchor = seq.checkpoint_end_pos
-        if self._late_anchor_covers(seq, anchor, forward_start, end):
+        if self._late_anchor_covers(seq, anchor, forward_start, end, hit):
             # Filed from this forward's end (`_late_anchor`): no cut, so the
             # prompt's tail runs in the same forward.
             anchor = 0
@@ -4134,6 +4135,7 @@ class BlockManager:
         next_forward_tokens: int | None = None,
         aimed: bool = True,
         snapshot_step: int = -1,
+        hit: int | None = None,
     ) -> list[StateCache]:
         """State classes that should keep a checkpoint at `pos`, in class order.
 
@@ -4210,12 +4212,10 @@ class BlockManager:
         if interval == 0 or pos <= 0 or pos < self.state_floor(seq):
             return []
         if aimed:
-            # Under -1 there is no rung: the demand and the anchor are then the
-            # only two placements, which is the whole point.
-            if pos not in (
-                self._ladder_rung(seq, pos),
-                seq.checkpoint_demand_pos,
-                seq.checkpoint_end_pos,
+            # Under -1, which divides everything, there is no rung: the demand and
+            # the anchor are then the only two placements, which is the whole point.
+            if pos not in (seq.checkpoint_demand_pos, seq.checkpoint_end_pos) and (
+                pos % interval or self._ladder_rung(seq, pos, hit) != pos
             ):
                 return []
         elif interval < 0 or not self.state_checkpoint_ladder_decode:
