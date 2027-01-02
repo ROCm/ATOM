@@ -50,15 +50,14 @@ def pipeline_has_room(head) -> bool:
     count = len(head._in_flight)
     if count >= head.pp_max_inflight:
         return False
-    limit = envs.ATOM_PP_INFLIGHT_TOKENS
-    if not limit or count < head.pp_size:
+    if count < head.pp_size or not head.pp_inflight_tokens:
         return True
-    each = envs.ATOM_PP_INFLIGHT_BATCH_TOKENS
+    each = head.pp_inflight_batch_tokens
     held = sum(
         batch.total_tokens_num + each * (batch.total_tokens_num_prefill > 0)
         for batch, _, _ in head._in_flight
     )
-    return held < limit
+    return held < head.pp_inflight_tokens
 
 
 class PPEngineCoreProc(EngineCore):
@@ -73,7 +72,10 @@ class PPEngineCoreProc(EngineCore):
         self.is_head = self.pp_rank == 0
         self.is_last = self.pp_rank == self.pp_size - 1
         ipc = pp_ipc_enabled(config)
+        # Read here, so that a bad value stops the start.
         self.pp_max_inflight = pp_max_inflight(self.pp_size, ipc)
+        self.pp_inflight_tokens = envs.ATOM_PP_INFLIGHT_TOKENS
+        self.pp_inflight_batch_tokens = envs.ATOM_PP_INFLIGHT_BATCH_TOKENS
         # Over the IPC boundary the last stage collects a batch's sampled ids
         # after launching the next forward (`_downstream_busy_loop`).
         self.pp_last_async_out = self.is_last and ipc
@@ -106,7 +108,7 @@ class PPEngineCoreProc(EngineCore):
             f"{self.label}: PP stage {self.pp_rank}/{self.pp_size} "
             f"(head={self.is_head}, last={self.is_last}, "
             f"max_inflight={self.pp_max_inflight}, "
-            f"inflight_tokens={envs.ATOM_PP_INFLIGHT_TOKENS}) ready"
+            f"inflight_tokens={self.pp_inflight_tokens}) ready"
         )
 
     def busy_loop(self):
