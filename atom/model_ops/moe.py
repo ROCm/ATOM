@@ -6296,8 +6296,9 @@ class FusedMoE(torch.nn.Module):
                         device=router_logits.device,
                     )
 
-                # MiniMax-M3 applies the routed scale outside MoE unless its
-                # shared expert is fused (here or by the all2all dispatch:
+                # MiniMax-M3 applies the routed scale after the routed pass, or in
+                # its last launch (`reduce_adds_shared`), unless its shared expert
+                # is fused (here or by the all2all dispatch:
                 # `routing_folds_routed_scale`); DeepSeek-V4 folds it into routing.
                 route_scale = (
                     routed_scaling_factor
