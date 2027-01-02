@@ -63,6 +63,9 @@ impl RequestLifecycle {
     }
 
     pub fn body(&mut self, bytes: &[u8]) {
+        if let Some(decision) = &mut self.worker {
+            decision.target.release_prefill();
+        }
         if let Some(observation) = &mut self.observation {
             observation.streaming = self.streaming;
             observation.body(bytes);
@@ -171,7 +174,7 @@ mod tests {
             api_key: None,
             dp_rank: None,
             target: ExecutionTarget::Single {
-                _load: WorkerLoadGuard::new(worker.clone(), None),
+                load: WorkerLoadGuard::new(worker.clone(), None),
                 worker: worker.clone(),
                 policy: Arc::new(crate::policies::RoundRobinPolicy::new()),
                 headers: http::HeaderMap::new(),
