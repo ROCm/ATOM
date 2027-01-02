@@ -6,6 +6,7 @@
 own scheduler and block manager, with a worker over the fake Store: what is stored,
 when, from which blocks, and where a hit starts."""
 
+import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -439,6 +440,24 @@ def test_a_prefix_evicted_while_its_request_queues_is_asked_for_again(
     assert scheduler._counts["lookups_again"] == 1
     scheduler.request_finished(waiting)
     assert client.backend.found_chunks(sid) is None
+
+
+def test_an_answer_that_comes_after_its_request_ended_is_dropped(lazy, monkeypatch):
+    client, seq = lazy[1]._lookup_client, _request(PROMPT)
+    asked, answers = threading.Event(), threading.Event()
+
+    def ask(keys):
+        asked.set()
+        return [1] * len(keys) if answers.wait(offload.WAIT_S) else None
+
+    monkeypatch.setattr(client.backend, "_ask", ask)
+    client.submit(seq, str(seq.id))
+    query = client.pending[str(seq.id)]
+    assert asked.wait(offload.WAIT_S)
+    lazy[1].request_finished(seq)
+    answers.set()
+    assert query.result(offload.WAIT_S) == 4 * CHUNK
+    assert not client.backend._found_chunks
 
 
 @pytest.mark.parametrize("by", ["prefetch_lookups", "lookup_pending"])

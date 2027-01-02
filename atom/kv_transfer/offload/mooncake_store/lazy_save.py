@@ -83,7 +83,8 @@ class _ChunkPresenceLookup(_StoreLookup):
         with self._found_lock:
             return self._found_chunks.get(lookup_id)
 
-    def drop_found_chunks(self, lookup_id: str) -> None:
+    def clear_lookup_status(self, lookup_id: str) -> None:
+        super().clear_lookup_status(lookup_id)
         with self._found_lock:
             self._found_chunks.pop(lookup_id, None)
 
@@ -389,7 +390,7 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         if presence is None:
             return None
         first = self._first_missing_chunk(seq)
-        end = presence.find(b"\0", first) if first < len(presence) else first
+        end = presence.find(b"\0", first)
         end = len(presence) if end < 0 else end
         hit = self._loadable_hit(end * self.chunk_size, seq.num_prompt_tokens)
         return hit if hit > first * self.chunk_size else 0
@@ -416,7 +417,3 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
     def peek_prefix_for_order(self, seq):
         usable = self._hit_past_hbm(seq, str(seq.id))
         return super().peek_prefix_for_order(seq) if usable is None else usable
-
-    def request_finished(self, seq) -> None:
-        self._lookup_client.backend.drop_found_chunks(str(seq.id))
-        super().request_finished(seq)
