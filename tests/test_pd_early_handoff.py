@@ -58,7 +58,7 @@ class _AnswerRecorder:
 
 
 def make_scheduler_connector(
-    monkeypatch, is_producer, *, early, speculative=None, num_kvcache_blocks=100
+    monkeypatch, is_producer, *, early, speculative=None, num_kvcache_blocks=100, **kv
 ):
     conn = _make_scheduler_connector(
         monkeypatch,
@@ -66,6 +66,7 @@ def make_scheduler_connector(
         early=early,
         speculative=speculative,
         num_kvcache_blocks=num_kvcache_blocks,
+        **kv,
     )
     if conn._early_answer is not None:
         conn._early_answer = _AnswerRecorder(conn._early_answer.address)
@@ -73,7 +74,7 @@ def make_scheduler_connector(
 
 
 def _make_scheduler_connector(
-    monkeypatch, is_producer, *, early, speculative=None, num_kvcache_blocks=100
+    monkeypatch, is_producer, *, early, speculative=None, num_kvcache_blocks=100, **kv
 ):
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1" if early else "0")
     if speculative is None:
@@ -84,8 +85,9 @@ def _make_scheduler_connector(
         )
     monkeypatch.setattr(mc, "get_ip", lambda: "127.0.0.1")
     monkeypatch.setattr(mc, "get_open_port", lambda: 6400)
+    role = "kv_producer" if is_producer else "kv_consumer"
     config = SimpleNamespace(
-        kv_transfer_config={"kv_role": "kv_producer" if is_producer else "kv_consumer"},
+        kv_transfer_config={"kv_role": role, **kv},
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
         parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
@@ -1868,6 +1870,35 @@ def test_router_chunked_mode_takes_precedence(monkeypatch, api):
     info = asyncio.run(api.kv_transfer_info())
     assert info["chunked_transfer"]["remote_handshake_port"] == 31520
     assert "early_handoff" not in info
+
+
+@pytest.mark.parametrize("router_chunked", [False, True])
+def test_no_decode_first_request_runs_beside_last_pass_handovers(
+    monkeypatch, api, seq_factory, router_chunked
+):
+    """Six pages on P. An early request of three, pinned with its last pass, and one of
+    four whose decode holds its pages already would wait for each other, so P refuses
+    the second. In router-chunked mode it takes that one and does not use the setting:
+    the early one waits until there is room for both."""
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF_LAST_PASS", "0")
+    mode = {"enable_chunked_transfer": router_chunked}
+    p = make_scheduler_connector(
+        monkeypatch, True, early=True, num_kvcache_blocks=6, **mode
+    )
+    _engine(api, monkeypatch)
+    api.engine.config.kv_transfer_config["connectors"][0].update(mode)
+    early = seq_factory(_prompt(3), kv_transfer_params=p_params("early"))
+    first = p_params("decode-first", early=False)
+    if router_chunked:
+        api._validate_kv_transfer_params(first)
+        _register(p, seq_factory(_prompt(4, 100), kv_transfer_params=first))
+        assert not p.admission_ready(early)  # 3 + 4 > 6
+        return
+    with pytest.raises(api.HTTPException) as refused:
+        api._validate_kv_transfer_params(first)
+    assert refused.value.status_code == 400
+    api._validate_kv_transfer_params(dict(ROUTER_ASKS))
+    assert p.admission_ready(early)
 
 
 @pytest.mark.parametrize(

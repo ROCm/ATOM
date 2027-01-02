@@ -254,8 +254,13 @@ def test_a_decode_first_request_keeps_its_gate(monkeypatch, seq_factory):
 # --- what P says and what a decode asks for -------------------------------------------
 
 
-@pytest.mark.parametrize("last_pass, stages", [(None, 8), (24, 8), (24, 1)])
-def test_the_answer_names_the_last_stage(monkeypatch, last_pass, stages):
+@pytest.mark.parametrize(
+    "last_pass, stages, router_chunked",
+    [(None, 8, False), (24, 8, False), (24, 1, False), (24, 8, True)],
+)
+def test_the_answer_names_the_last_stage(
+    monkeypatch, last_pass, stages, router_chunked
+):
     from atom.entrypoints.openai import api_server as api
 
     if last_pass is None:
@@ -264,9 +269,13 @@ def test_the_answer_names_the_last_stage(monkeypatch, last_pass, stages):
         monkeypatch.setenv(LAST_PASS, str(last_pass))
     endpoint = {"remote_host": "10.0.0.1", "remote_pp_size": stages}
     monkeypatch.setattr(api, "_early_handoff_endpoint", lambda: endpoint)
+    sub = {"kv_connector": "mooncake", "enable_chunked_transfer": router_chunked}
+    config = SimpleNamespace(kv_transfer_config=sub)
+    monkeypatch.setattr(api, "engine", SimpleNamespace(config=config))
     answer = api._early_handoff_answer("t", 0)
     alone = answer.pop("handoff_from_last_stage", None)
-    assert alone is (True if last_pass is not None and stages > 1 else None)
+    asked = last_pass is not None and stages > 1 and not router_chunked
+    assert alone is (True if asked else None)
     assert answer == {
         **endpoint,
         "do_remote_prefill": True,
@@ -529,7 +538,7 @@ def test_a_failed_write_still_keeps_the_decodes_pages():
 def connector(monkeypatch):
     """`MooncakeConnector` as a server builds it, on a host without a GPU or a NIC."""
 
-    def build(role="kv_producer", workers=1):
+    def build(role="kv_producer", workers=1, **kv):
         from atom.utils import mooncake_hca
 
         monkeypatch.setattr(mc.torch.cuda, "current_device", lambda: 0)
@@ -560,6 +569,7 @@ def connector(monkeypatch):
                 "kv_connector": "mooncake",
                 "protocol": "rdma",
                 "num_worker_threads": workers,
+                **kv,
             },
         )
         return mc.MooncakeConnector(config)
@@ -584,6 +594,7 @@ def test_only_the_setting_makes_threads_for_transfers(
     assert c._handover_executor._max_workers == mc.HANDOVER_THREADS
     assert not c._handover_executor._threads  # started as they are needed
     assert c._write_slots._initial_value == 4
+    assert connector(enable_chunked_transfer=True)._handover_executor is None
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "0")
     assert connector()._handover_executor is None
 
@@ -700,15 +711,16 @@ def test_the_last_stage_tells_its_own_connector_first(ends):
 
 
 @pytest.mark.parametrize(
-    "rank, last_pass, role",
+    "rank, last_pass, entry, notes",
     [
-        (7, "24", "kv_producer"),
-        (7, None, "kv_producer"),
-        (6, "24", "kv_producer"),
-        (7, "24", "offload"),
+        (7, "24", {}, True),
+        (7, None, {}, False),
+        (6, "24", {}, False),
+        (7, "24", {"kv_connector": "mooncake_store", "kv_role": "offload"}, False),
+        (7, "24", {"enable_chunked_transfer": True}, False),
     ],
 )
-def test_which_stage_notes_first_tokens(monkeypatch, rank, last_pass, role):
+def test_which_stage_notes_first_tokens(monkeypatch, rank, last_pass, entry, notes):
     if last_pass is None:
         monkeypatch.delenv(LAST_PASS, raising=False)
     else:
@@ -719,7 +731,7 @@ def test_which_stage_notes_first_tokens(monkeypatch, rank, last_pass, role):
 
     monkeypatch.setattr(pp_engine_core.EngineCore, "__init__", engine_init)
     monkeypatch.setattr(pp_engine_core, "PPStageTransport", MagicMock())
-    name = "mooncake_store" if role == "offload" else "mooncake"
+    producer = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             pipeline_parallel_rank=rank, pp_meta_addrs=[], pp_token_addr=""
@@ -727,13 +739,11 @@ def test_which_stage_notes_first_tokens(monkeypatch, rank, last_pass, role):
         pipeline_parallel_size=STAGES,
         tensor_parallel_size=1,
         prefill_context_parallel_size=1,
-        kv_transfer_config={"kv_connector": name, "kv_role": role},
+        kv_transfer_config={**producer, **entry},
         hf_config=SimpleNamespace(architectures=["KimiLinearForCausalLM"]),
     )
     stage = pp_engine_core.PPEngineCoreProc(config, "", "")
-    assert stage._notes_first_tokens == (
-        rank == 7 and bool(last_pass) and role != "offload"
-    )
+    assert stage._notes_first_tokens == notes
 
 
 def test_the_connector_is_told_of_each_pass_the_head_launches_and_gets_back():

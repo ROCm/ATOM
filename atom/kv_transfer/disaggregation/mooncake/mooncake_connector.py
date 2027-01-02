@@ -543,7 +543,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # A chunked source's blocks as its workers know them, until its first forward:
         # a tier load that fails meanwhile may change them (`_send_changed_table`).
         self._source_tables: dict[ReqId, tuple[Sequence, list[int]]] = {}
-        if early_handoff:
+        if early_handoff and hands_over_last_pass(kv_transfer_config):
             self._last_pass_ahead = envs.ATOM_PD_EARLY_HANDOFF_LAST_PASS
         # The passes a pipeline's head has launched and has got back, and the answers
         # not due yet: how many must be back first, and whose they are.
@@ -1108,7 +1108,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             ), "An answered early request must retain its dispatched send claim"
             # Not answered yet, so D knows nothing of it: nothing is
             # registered and no admission clock runs. One that is handed over with
-            # its last pass waits on D for nothing before it, as without early handoff.
+            # its last pass waits on D for nothing before it, as without early handoff,
+            # and no request is registered beside it (`api_server._validate_chunked_send`).
             return self._last_pass_ahead is not None or self._may_allocate_before_d(seq)
         now = time.monotonic()
         if seq.id not in self._chunked_waiting:
@@ -1269,7 +1270,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     # The danger is a cycle: P's pool full of sources waiting on D while D's
     # pool holds reservations for requests P has no room for.
     #
-    # With ATOM_PD_EARLY_HANDOFF_LAST_PASS this rule is not applied.
+    # With ATOM_PD_EARLY_HANDOFF_LAST_PASS this rule is not applied: the API refuses
+    # the requests it keeps room for (`api_server._validate_chunked_send`).
     # Rule: allocate before D only if, afterwards, the pages pinned that way
     # still leave room in P's pool for the largest other registered chunked
     # request:  pinned + pages(seq) + max_{r registered, r != seq} pages(r)
@@ -1819,7 +1821,7 @@ class MooncakeConnector(KVConnectorBase):
         )
         if self.is_producer:
             self._send_executor = self._make_send_executor()
-            if hands_over_last_pass():
+            if hands_over_last_pass(kv_transfer_config):
                 self._handover_executor = ThreadPoolExecutor(
                     max_workers=HANDOVER_THREADS,
                     thread_name_prefix="mooncake-handover",

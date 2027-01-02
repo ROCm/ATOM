@@ -344,7 +344,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # P answers once at most this many passes are in front of that pass in the pipeline
     # (0: once it is the next to come out; at least ATOM_PP_MAX_INFLIGHT: when it is
     # scheduled). Every pipeline stage then ends its part of the transfer by itself, right
-    # behind that pass on its own GPU, and the last one adds the first token. Unset
+    # behind that pass on its own GPU, and the last one adds the first token. A chunked
+    # request that does not ask for early handoff is refused, as no room is kept for it;
+    # with `enable_chunked_transfer`, the mode of those, this has no effect. Unset
     # (default): answer with the first pass; every stage's part ends with the head's
     # metadata for the finished request.
     "ATOM_PD_EARLY_HANDOFF_LAST_PASS": lambda: _optional_int_env(

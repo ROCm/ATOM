@@ -1344,7 +1344,8 @@ def _early_handoff_params(
         transfer_id=f"early-{uuid.uuid4().hex}",
         # Lets the connector allocate before D's write request when P's pool
         # provably keeps room (`_may_allocate_before_d`); with
-        # ATOM_PD_EARLY_HANDOFF_LAST_PASS no room check is made.
+        # ATOM_PD_EARLY_HANDOFF_LAST_PASS there is nobody to keep it for
+        # (`_validate_chunked_send`).
         pd_early_handoff=True,
     )
     return params
@@ -1364,7 +1365,9 @@ def _early_handoff_answer(transfer_id: str, dp_rank: int) -> dict[str, Any]:
         "transfer_id": transfer_id,
         "dp_rank": dp_rank,
     }
-    if hands_over_last_pass() and answer.get("remote_pp_size", 1) > 1:
+    if answer.get("remote_pp_size", 1) > 1 and hands_over_last_pass(
+        _mooncake_connector(engine.config, "kv_producer")
+    ):
         # Each stage ends its part by itself; D asks for that in its write request.
         answer["handoff_from_last_stage"] = True
     return answer
@@ -1989,6 +1992,25 @@ def _validate_chunked_receive(params: dict[str, Any] | None) -> None:
         )
 
 
+def _validate_chunked_send(params: dict[str, Any]) -> None:
+    """Refuse a chunked request without early handoff on a P that hands requests over
+    from their last pass. Its decode is asked first and holds pages for it, while those
+    are pinned on P with no room kept for it: each could wait for the other's pages. The
+    router sends such a P none, as it offers no `chunked_transfer`
+    (`kv_transfer_info_body`)."""
+    if not params.get("chunked_transfer"):
+        return
+    from atom.kv_transfer.disaggregation.pd_producer import hands_over_last_pass
+
+    producer = _mooncake_connector(engine.config, "kv_producer")
+    if producer is not None and hands_over_last_pass(producer):
+        raise HTTPException(
+            status_code=400,
+            detail="This prefill takes no chunked_transfer request with "
+            "ATOM_PD_EARLY_HANDOFF_LAST_PASS set; ask for early_handoff instead",
+        )
+
+
 def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
     """Refuse handoff metadata no leg can serve, before enqueue or SSE headers.
 
@@ -2002,6 +2024,7 @@ def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
     if "prompt_token_ids" in params:
         params["prompt_token_ids"] = pack_token_ids(params["prompt_token_ids"])
     _validate_chunked_receive(params)
+    _validate_chunked_send(params)
     check_media_handoff(params, _get_engine_max_model_len())
 
 
