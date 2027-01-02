@@ -128,6 +128,7 @@ def test_a_position_past_its_sequence_is_not_clamped():
     wants. `min(per-token, ctx//ratio)` used to sit in both builders; it never
     fired, because every caller derives `positions` FROM `context_lens` --
     `prepare_decode` and `build_for_cudagraph_capture` -- so `pos + 1 <= ctx`.
+    (SGLang's draft graph moves on from there, and has to be sized by position.)
     (Named, not cited by
     line: a line number in a docstring is stale the next time anyone edits
     above it, and these three were already wrong.)
