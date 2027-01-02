@@ -381,6 +381,9 @@ choosing. `result` says how a lookup ended:
 
 A lookup without an answer gives the workers that read the store no store hit.
 
+A store declared with `--kv-storage-source` is not asked, at any weight: its
+readers are credited nothing of it.
+
 ## Example queries
 
 Branch share per policy and pool:

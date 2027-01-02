@@ -530,7 +530,8 @@ the last component of the model's path and `<n>` the stored group's number among
 the connector stores), `hash_algo` is `--prefix-caching-hash-algo` (`sha256`, vLLM's
 default, or `sha256_cbor`), `seed` the engines' `PYTHONHASHSEED` (leave it out where they
 set none), `block_size` the stored group's block size and `hash_block_size` the engine's
-hash block size: the same, unless the engine sets a `prefix_match_unit`. DeepSeek-V4.1
+hash block size: the same for a model with one KV cache group that sets no
+`prefix_match_unit`; with several groups, the size vLLM resolves from them. DeepSeek-V4.1
 with vLLM's defaults caches the prefix of one group, the fifth of its six: blocks and
 hash blocks of 128 tokens, and `group:0` in its keys. `num_lookahead_tokens`, 0 by
 default, is vLLM's `num_hash_lookahead_tokens`, where the revision has one. `readers`
