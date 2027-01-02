@@ -230,6 +230,16 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             self._perf_bump("matched_us", int((time.perf_counter() - t0) * 1e6))
             self._perf_bump("matched_n")
 
+    def _may_load(self, seq) -> bool:
+        """Whether an answer of the tier can make `seq` load: not with loads off, nor
+        once a load of it has failed. The match and the prefill order's probe
+        (`loadable_tier_span`) both go by this, and by `_loadable_hit`."""
+        return (
+            self._do_load
+            and self._lookup_client is not None
+            and self._load_failed_seqs.get(str(seq.id)) is not seq
+        )
+
     def _get_num_new_matched_tokens(self, seq) -> tuple[int, bool]:
         """How many extra prompt tokens the external tier can supply.
 
@@ -241,12 +251,11 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         (`OffloadSchedulerMixin._ensure_lookup_pin`).
         """
 
-        if not self._do_load or self._lookup_client is None:
+        sid = str(seq.id)
+        if not self._may_load(seq):
+            self._repeat_load_suppressed(seq, sid)  # counts it
             return 0, False
         self._begin_load_lifecycle(seq)
-        sid = str(seq.id)
-        if self._repeat_load_suppressed(seq, sid):
-            return 0, False
         if self._lookup_len(seq) <= 0:
             return 0, False
         pending = self._lookup_results.get(sid)
@@ -534,26 +543,29 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         spec = self._load_specs.get(str(seq.id))
         return int(spec.lmcache_cached_tokens) if spec is not None else 0
 
-    def loadable_tier_span(self, seq, hbm_tokens: int) -> tuple[int, int] | None:
-        """`KVConnectorSchedulerBase.loadable_tier_span`, by the rule the load
-        itself is decided with (`_decide_load_after_alloc`), the hand-off to the
-        next chunk boundary included."""
+    def loadable_tier_span(self, seq, hbm_tokens: int) -> range | None:
+        """`KVConnectorSchedulerBase.loadable_tier_span`, by the rules of the match
+        (`_may_load`, `_loadable_hit`) and of the load itself
+        (`_decide_load_after_alloc`), the hand-off to the next chunk boundary
+        included."""
+        if not self._may_load(seq):
+            return range(0)
         answered = getattr(self._lookup_client, "answered_hit", None)
-        if not self._do_load or not callable(answered):
+        if not callable(answered):
             return None
         sid = str(seq.id)
         held = self._lookup_results.get(sid)
         if held is None:
             hit = answered(sid)
         else:
-            hit = held[1] if held[0] is seq else 0
-        if not hit:
+            hit = held[1] if held[0] is seq else None
+        if hit is None:
             return None
         hit = self._loadable_hit(int(hit), seq.num_prompt_tokens)
         chunk = int(self.chunk_size)
         if not tier_load_tokens(hbm_tokens, hit, chunk, int(self._min_load_tokens)):
-            return None
-        return load_start(hbm_tokens, chunk), hit
+            return range(0)
+        return range(load_start(hbm_tokens, chunk), hit)
 
     def lookup_ready(self, seq) -> bool:
         """Whether `seq`'s tier answer can be consumed without a round trip.

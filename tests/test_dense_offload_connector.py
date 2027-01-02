@@ -1428,6 +1428,7 @@ def test_dense_failed_load_is_not_retried_for_the_same_request(monkeypatch):
     _dispatch_and_fail_load(sched, seq)
 
     assert sched.get_num_new_matched_tokens(seq) == (0, False)
+    assert sched.loadable_tier_span(seq, 0) == range(0)
     assert sched.total_suppressed_load_retries == 1
     assert sched._load_specs == {}
     assert sched._lookup_client.calls == 1

@@ -79,11 +79,14 @@ def _add(sched, seqs):
 
 
 def _tier(loads):
-    """A tier that has answered where the load of a request starts and ends, by id."""
+    """A tier that has answered which tokens it would bring a request, by id."""
     tier = _Connector()
     tier.supports_early_load = tier._do_load = False  # nobody else parks for a load
     tier.loadable_tier_span = lambda seq, hbm_tokens: loads.get(seq.id)
-    tier.get_num_new_matched_tokens = lambda seq: (0, seq.id in loads)
+    tier.get_num_new_matched_tokens = lambda seq: (
+        loads[seq.id].stop if seq.id in loads else 0,
+        seq.id in loads,
+    )
     tier.should_park_for_load_after_alloc = lambda seq: seq.id in loads
     return tier
 
@@ -155,7 +158,7 @@ class TestShortestFirst:
         sched = _sched(4096, age_s=60.0, tier_hit=on)
         long_seq, mid, short = _three(seq_factory)
         _add(sched, (long_seq, mid, short))
-        sched.kv_connector = _tier({long_seq.id: (0, 580)})  # 20 of 600 to compute
+        sched.kv_connector = _tier({long_seq.id: range(580)})  # 20 of 600 to compute
         # HBM holds 172 of the 200, the tier nothing: 28.
         sched.block_manager.can_allocate_memoized = lambda seq: 43 * (seq is mid)
         _arrange(sched)
@@ -420,10 +423,12 @@ class TestPartialReserveCount:
         [
             (False, 0, {}, 0),  # its whole prompt ends the count
             (True, 0, {}, 64),  # computes nothing, but asks for a chunk unit
-            (True, 64, {"replay": 64}, 128),  # or for two, to pass its hit at 64
-            (True, 100, {"asked": 192}, 128 + 40),  # computes 100, in whole units
+            (True, 64, {"hbm": 64, "replay": 64}, 128),  # or for two, to pass its hit
+            (True, 100, {"asked": 192}, 140),  # asks for two and computes 100
             (True, 100, {"cap": 64}, 0),  # the cap would cost it the load
+            (True, 100, {"cut": 64}, 0),  # and so would a checkpoint at 64
             (True, 0, {"image": {}}, 0),  # it prefills whole, load or not
+            (True, 192, {"hbm": 64, "asked": 192}, 176),  # no load: computes 176
         ],
     )
     def test_a_head_the_tier_answered_for(self, seq_factory, on, start, given, tokens):
@@ -431,14 +436,14 @@ class TestPartialReserveCount:
         load starts, and the 40 behind it count as well."""
         sched = _reserve_sched(200, tier_hit=on)
         a, _ = _partial_running(sched, seq_factory, 240, 40)
-        sched.kv_connector = _tier({a.id: (start, 192)})
+        sched.kv_connector = _tier({a.id: range(start, 192)})
         sched.long_prefill_token_threshold = given.get("cap", 0)
         a.multimodal_data = given.get("image")
         a.offload_joint.kv_prefix_tokens = given.get("asked", 0)
-        if back := given.get("replay"):
-            bm = sched.block_manager
-            bm.can_allocate_memoized = lambda seq: back // 4 * (seq is a)
-            bm.replay_start = lambda seq, start, *, hit: max(start - back, 0)
+        bm, back = sched.block_manager, given.get("replay", 0)
+        bm.can_allocate_memoized = lambda seq: given.get("hbm", 0) // 4 * (seq is a)
+        bm.replay_start = lambda seq, start, *, hit: max(start - back, 0)
+        bm.checkpoint_cut = lambda *_, **__: given.get("cut", 0)
         assert _reserve(sched, BUDGET) == tokens
 
     def test_stops_at_an_in_flight_prefix_wait(self, seq_factory):
@@ -463,6 +468,9 @@ class TestPartialReserveCount:
         assert _reserve(sched, 100) == 0
 
 
+ALONE = {"skip_long": False, "tier_hit": True}
+
+
 class TestSkipLong:
     """ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG, in the second step of a 900-token prompt."""
 
@@ -471,7 +479,7 @@ class TestSkipLong:
         Returns the scheduler and what the step gives each prompt, by its length."""
         cap, waits, loaded = (settings.pop(k, 0) for k in ("cap", "waits", "loaded"))
         settings = {"age_s": 60.0, "skip_long": True, "reserve": 128} | settings
-        sched = _sched(BUDGET, **{"blocks": 800} | settings)
+        sched = _sched(settings.pop("budget", BUDGET), **{"blocks": 800} | settings)
         sched.prefill_order.depth = 1  # as behind more requests than the sort orders
         heads = _partial_running(sched, seq_factory, *lens, running=running)
         for seq in heads:
@@ -480,9 +488,11 @@ class TestSkipLong:
             seq.offload_joint.kv_prefix_tokens = 16 * (seq.num_tokens == 150)
         sched.long_prefill_token_threshold = cap
         sched._local_prefill_coalescing = bool(waits)
-        sched._waits_for_inflight_prefix = lambda seq, cached: seq.num_tokens == waits
+        sched._waits_for_inflight_prefix = lambda seq, cached: (
+            seq.num_tokens == waits and cached < 680
+        )
         sched._is_offload_prefill_resume = lambda seq: seq.num_tokens == loaded
-        loads = {s.id: (start, 680) for s in heads if s.num_tokens == 700}
+        loads = {s.id: range(start, 680) for s in heads if s.num_tokens == 700}
         sched.kv_connector = _tier(loads)
         batch, seqs = sched.schedule()
         sched.postprocess(list(seqs.values()), _empty_output(), batch=batch)
@@ -496,20 +506,30 @@ class TestSkipLong:
             # However many there are, and whatever else admission would hold them for.
             ((*[150] * 20, 64), {"waits": 150}, {900: 192, 64: 64}),
             ((10, 150, 40), {"skip_long": False}, {900: 192, 10: 10}),
-            ((10, 150, 40), {"loaded": 150}, {900: 192, 10: 10}),
+            ((10, 150, 100), {"loaded": 150}, {900: 192, 10: 10}),
             # The prompt in progress leaves room: one more starts, as without the switch.
             ((150, 64), {"cap": 64}, {900: 64, 150: 64, 64: 64}),
+            ((150, 64), {"cap": 64, "waited": 60.0}, {900: 64, 150: 64, 64: 64}),
             # HBM has no room for the 400: those behind would take what it waits for.
             ((10, 400, 40), {"blocks": 300}, {900: 192, 10: 10}),
-            # The age bounds the wait: no room behind it. Without one nobody is passed.
-            ((10, 150, 60), {"waited": 60.0}, {900: 192, 10: 10}),
+            # Past the age nobody goes before it, not even in the 54 tokens left.
+            ((10, 150, 40), {"waited": 60.0}, {900: 192, 10: 10}),
+            # Without an age or a reserve nobody is passed over.
             ((700, 150), {"age_s": 0.0}, {900: 256}),
-            # A load starts in one chunk unit, which a cold prompt does not take.
+            ((150, 40), {"reserve": 0, "budget": 300}, {900: 256}),
+            # The prompt in progress keeps a chunk unit: 240 would not leave it one.
+            ((240, 40), {"reserve": 256}, {900: 192, 40: 40}),
+            # A load starts in one chunk unit, which a cold prompt does not take, and
+            # leaves it to those behind. It takes a seat: the fourth has none.
             ((800, 10, 700), {}, {900: 128, 10: 10, 700: "load"}),
             ((700, 150), {"waited": 60.0}, {900: 192, 700: "load"}),
-            # It costs neither the short prompt its room nor the 506 its last chunk.
+            ((700, 41, 42), {"reserve": 96}, {900: 128, 41: 41, 42: 42, 700: "load"}),
+            ((*[700] * 4, 70), {}, {900: 192, 700: "load"}),
+            ((*[700] * 3, 100), ALONE, {900: 192, 700: "load"}),
+            # It waits for a prompt in progress only past what the tier brings.
+            ((700,), {"waits": 700}, {900: 192, 700: "load"}),
+            # It does not cost the short prompt its room.
             ((192, 700), {"reserve": 192}, {900: 64, 192: 192}),
-            ((700,), {"running": 506}, {506: 250}),
             # Its 150 tokens before the load do not fit: none of them, not some.
             ((700, 64), {"start": 150}, {900: 192, 64: 64}),
         ],

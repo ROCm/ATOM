@@ -366,8 +366,8 @@ class ShortestFirstAdmission(ArrivalOrder):
     With `tier_hits` (ATOM_SCHED_SHORTEST_FIRST_TIER_HIT) a prefix that the
     offload tier has answered it holds is loaded, not computed, and does not
     count. With `skip_long` (ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG) Phase 2 passes
-    over a request that would become one more partial, and tier loads start
-    beside the partials (`reserve`)."""
+    over a request that would become one more partial. With either, tier loads
+    start beside the partials (`reserve`)."""
 
     # How far into `waiting` the sort looks; the rest keeps its order.
     depth = 64
@@ -382,8 +382,10 @@ class ShortestFirstAdmission(ArrivalOrder):
         self.age_s = age_s
         self.reserve_tokens = reserve_tokens
         self.tier_hits = tier_hits
-        # The age bounds the wait of a request passed over: without one nobody is.
-        self.skip_long = skip_long and age_s > 0
+        # The reserve is for those behind a request passed over, and the age bounds its
+        # wait: without either nobody is.
+        self.skip_long = skip_long and age_s > 0 and reserve_tokens > 0
+        self.counts_loads = tier_hits or self.skip_long
 
     def _aged(self, seq: Sequence, now: float) -> bool:
         """Whether no shorter request goes before `seq`: it has waited at least the
@@ -395,39 +397,46 @@ class ShortestFirstAdmission(ArrivalOrder):
             or now - seq.arrive_time >= self.age_s
         )
 
-    @staticmethod
-    def _tier_load(
-        sched: Scheduler, seq: Sequence, resume: int
-    ) -> tuple[int, int] | None:
-        """Where a tier load for `seq`, whose HBM hit ends at `resume`, would start
-        and end. None when none would run, or admission would not take `seq` to it: a
-        prompt that prefills whole needs room for all that HBM lacks, load or not, and
-        a long-prefill cap can end the chunk before the load short of it."""
+    def _tier_load(self, sched: Scheduler, seq: Sequence, resume: int) -> range | None:
+        """The tokens a tier load would bring `seq`, whose HBM hit ends at `resume`.
+        None where nobody knows. Empty when no load would run, or admission would not
+        take `seq` to it: a prompt that prefills whole needs room for all that HBM
+        lacks, load or not, and the long-prefill cap or a checkpoint can end the chunk
+        before the load short of it, which costs `seq` the load."""
         conn = sched.kv_connector
-        if conn is None or sched._requires_atomic_prefill(seq):
+        if conn is None or not self.counts_loads:
             return None
+        if sched._requires_atomic_prefill(seq):
+            return range(0)
         load = conn.loadable_tier_span(seq, resume)
-        if load and sched._new_prefill_tokens(seq, resume) < load[0] - resume:
-            return None
+        if load and load.start > resume:
+            start = sched.block_manager.replay_start(seq, resume, hit=True)
+            chunk = min(
+                load.start - start, sched._new_prefill_tokens(seq, start, resume)
+            )
+            chunk = sched._preview_prefill_chunk(seq, start, resume, chunk)
+            if start + chunk < load.start:
+                return range(0)
         return load
 
     @staticmethod
     def _asks(
-        sched: Scheduler, seq: Sequence, resume: int, load: tuple[int, int] | None
-    ) -> float:
+        sched: Scheduler, seq: Sequence, resume: int, load: range | None
+    ) -> tuple[float, float]:
         """Tokens a step must have left to take `seq`, whose HBM hit ends at `resume`,
         to its tier `load`, or without one to the end of its prefill (no number where
-        the long-prefill cap would cut it)."""
+        the long-prefill cap would cut it), and how many of them it computes."""
         bm = sched.block_manager
-        if load is None:
+        if not load:
             if sched._new_prefill_tokens(seq, resume) < seq.num_tokens - resume:
-                return math.inf
-            return _hit_prefill_tokens(bm, seq, resume)
+                return math.inf, math.inf
+            tokens = _hit_prefill_tokens(bm, seq, resume)
+            return tokens, tokens
         # Admission cuts a chunk to whole units and admits none that ends at or below
-        # the hit, for a load too. One that ends short of the load costs `seq` the load.
-        unit = sched._chunk_alignment()
-        tokens = max(load[0], resume + 1) - bm.replay_start(seq, resume, hit=True)
-        return -(-tokens // unit) * unit
+        # the hit, for a load too.
+        start, unit = bm.replay_start(seq, resume, hit=True), sched._chunk_alignment()
+        asks = -(-(max(load.start, resume + 1) - start) // unit) * unit
+        return asks, load.start - start if load.start > resume else 0
 
     def arrange_waiting(self, sched: Scheduler) -> None:
         """Reorder the head of `waiting` shortest prefill first.
@@ -473,7 +482,7 @@ class ShortestFirstAdmission(ArrivalOrder):
                 return seq.num_tokens
             resume = cached_blocks * bm.hash_block_size
             if self.tier_hits and (load := self._tier_load(sched, seq, resume)):
-                resume = load[1]
+                resume = load.stop
             return _hit_prefill_tokens(bm, seq, resume)
 
         ordered = (
@@ -508,13 +517,15 @@ class ShortestFirstAdmission(ArrivalOrder):
             num_batched_tokens,
             budget,
         )
-        # Where the partials leave more than the reserve, one more starts in it.
         fills = (
-            self.skip_long
+            self.counts_loads
             and sched._partial_prefill_count > 0
             and budget - counts[1] < sched._chunk_alignment()
         )
-        self.passes_over = self._does_not_fit if fills else None
+        if not fills:
+            # The partials leave more than the reserve: one more starts in it.
+            self.phase2_heads = math.inf
+        self.passes_over = self._does_not_fit if fills and self.skip_long else None
         return counts
 
     def _does_not_fit(self, sched: Scheduler, seq: Sequence, left: int) -> bool:
@@ -526,7 +537,7 @@ class ShortestFirstAdmission(ArrivalOrder):
             return False  # admission stops at it
         resume = cached_blocks * bm.hash_block_size
         load = self._tier_load(sched, seq, resume)
-        return self._asks(sched, seq, resume, load) > left
+        return self._asks(sched, seq, resume, load)[0] > left
 
     def reserve(self, sched: Scheduler, budget: int) -> int:
         """Tokens of this step's prefill `budget` running chunked prefills leave
@@ -545,24 +556,33 @@ class ShortestFirstAdmission(ArrivalOrder):
         without recording.
 
         With `tier_hits` or `skip_long` a head known to have a tier load coming counts
-        with what it computes before that load. With `skip_long` a head that does not
-        fit, which Phase 2 passes over (`passes_over`), does not end the count until it
-        is `_aged`: then nothing is left for those behind it, which bounds its wait."""
-        cap = self.reserve_tokens
+        with what it computes before that load; one whose load starts at once computes
+        nothing, and only needs a step with room left. What is left is for the heads
+        counted: Phase 2 goes no further than the count (`phase2_heads`). With
+        `skip_long` a head that does not fit ends it only when `_aged`, which bounds
+        its wait: Phase 2 passes over the others (`passes_over`), and so does the
+        count."""
+        cap, unit = self.reserve_tokens, sched._chunk_alignment()
+        if self.counts_loads:
+            self.phase2_heads = math.inf
+            cap = min(cap, budget - unit)  # more than that the partials do not leave
         slots = sched.max_num_seqs - len(sched.running)
         if cap <= 0 or slots <= 0 or not sched.waiting:
             return 0
-        need = 0
+        # Tokens the heads counted so far compute, and the reserve with which each of
+        # them has what it asks for at its turn.
+        need = room = 0
         bm = sched.block_manager
         bypass = sched._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
-        room = 0  # the least reserve with which the loads seen so far start at once
-        for seq in sched._waiting_prefills():
+        for ahead, seq in enumerate(sched.waiting):
             if slots <= 0:
                 break
+            if not sched._is_admittable_prefill(seq):
+                continue
             tier_waiter = sched._tier_waiter_resume(seq)
             if tier_waiter is not None:
                 # From where the load left it; Phase 2 resumes it uncapped.
-                tokens = max(0, seq.num_tokens - tier_waiter[1])
+                asks = spends = max(0, seq.num_tokens - tier_waiter[1])
             else:
                 if bm.shared_prefix_pending(seq) or sched._head_waits_on_tier_lookup(
                     seq
@@ -575,37 +595,40 @@ class ShortestFirstAdmission(ArrivalOrder):
                 if cached_blocks < 0 or slots <= sched._num_parked_remote_kv:
                     break
                 resume = cached_blocks * bm.hash_block_size
-                load = None
-                if self.tier_hits or self.skip_long:
-                    load = self._tier_load(sched, seq, resume)
-                tokens = self._asks(sched, seq, resume, load)
-                if load and load[0] == resume:
-                    room = need + tokens
-                    continue
-                if self.skip_long and need + tokens > cap:
-                    if self._aged(seq, time.time()):
-                        break
-                    continue
-                if not load and seq.offload_joint.kv_prefix_tokens > resume:
-                    continue  # Phase 2 loads it from the tier first
+                load = self._tier_load(sched, seq, resume)
                 if (
-                    sched._local_prefill_coalescing
-                    and sched._waits_for_inflight_prefix(seq, resume)
+                    load is None
+                    and not self.skip_long
+                    and seq.offload_joint.kv_prefix_tokens > resume
                 ):
-                    break
+                    continue  # Phase 2 loads it from the tier first
+                asks, spends = self._asks(sched, seq, resume, load)
             # The whole prefill, not one long-prefill-capped chunk.
-            if need + tokens > cap:
+            if need + asks > cap:
+                if (
+                    self.skip_long
+                    and tier_waiter is None
+                    and not self._aged(seq, time.time())
+                ):
+                    continue
                 break
-            need = max(need + tokens, room)
+            if (
+                tier_waiter is None
+                and sched._local_prefill_coalescing
+                and sched._waits_for_inflight_prefix(seq, load.stop if load else resume)
+            ):
+                break
+            room = max(room, need + asks)
+            need += spends
             slots -= 1
-        # Partials that end in this step leave room without it.
-        if self.skip_long and sched._partial_prefill_remaining_tokens() >= budget:
-            need = max(need, min(room, budget - sched._chunk_alignment()))
-        reserve = need
+        else:
+            ahead = math.inf
+        if self.counts_loads:
+            self.phase2_heads = ahead
         # A partial's chunk is floored onto the grid: less room starves it.
-        if budget - reserve < sched._chunk_alignment():
+        if budget - room < unit:
             return 0
-        return reserve
+        return room
 
 
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:

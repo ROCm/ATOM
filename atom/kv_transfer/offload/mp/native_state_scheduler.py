@@ -336,7 +336,7 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
             return False
         return self._lookup_client.answered_hit(str(seq.id)) != 0
 
-    def loadable_tier_span(self, seq: Any, hbm_tokens: int) -> tuple[int, int] | None:
+    def loadable_tier_span(self, seq: Any, hbm_tokens: int) -> range | None:
         # Under a bounded replay only admission, which weighs the reach
         # (`BlockManager._replay_hit`), knows whether a load runs.
         if self._page_only:

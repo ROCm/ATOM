@@ -212,7 +212,7 @@ class LMCacheMPConnectorScheduler(KVConnectorSchedulerBase):
     def cancel_preadmission(self, seq: Any) -> None:
         self._require_impl().cancel_preadmission(seq)
 
-    def loadable_tier_span(self, seq: Any, hbm_tokens: int) -> tuple[int, int] | None:
+    def loadable_tier_span(self, seq: Any, hbm_tokens: int) -> range | None:
         return self._require_impl().loadable_tier_span(seq, hbm_tokens)
 
     def close(self) -> None:

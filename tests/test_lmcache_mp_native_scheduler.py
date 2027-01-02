@@ -1390,9 +1390,9 @@ def test_early_load_abort_gives_the_native_load_back(monkeypatch):
 
 @pytest.mark.parametrize("replay", [0, _REPLAY])
 def test_loadable_tier_span_follows_the_load_decision(monkeypatch, replay):
-    """The probe names where the load would start and end, by the rules the load is
-    decided with, before and after the answer is consumed. Under a bounded replay only
-    admission can tell."""
+    """The probe names the tokens the load would bring, by the rules the load is decided
+    with, before and after the answer is consumed: none is an answer too. Under a
+    bounded replay only admission can tell."""
     engine, connector, _ = engine_scheduler(
         monkeypatch,
         adapter=_async_adapter(3)(),
@@ -1408,9 +1408,10 @@ def test_loadable_tier_span_follows_the_load_decision(monkeypatch, replay):
     for _ in range(3):
         engine.schedule()  # the lookup answers; the delayer holds
     for _ in range(2):
-        for hbm, span in {0: (0, 24), 4: (8, 24), 8: (8, 24), 12: None}.items():
+        for hbm, start in {0: 0, 4: 8, 8: 8, 12: 24}.items():  # 8 tokens: too few
+            span = None if replay else range(start, 24)
             for probe in (connector, multi):
-                assert probe.loadable_tier_span(seq, hbm) == (None if replay else span)
+                assert probe.loadable_tier_span(seq, hbm) == span
         connector.get_num_new_matched_tokens(seq)  # consumes the answer
 
 
