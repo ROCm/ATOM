@@ -46,7 +46,7 @@ use super::{
     KvTiers, LoadBalancingPolicy, RouteDecision, SampledLoads, SelectWorkerInfo,
 };
 use crate::{
-    config::{SessionKeys, SessionParentMode, SessionSettings},
+    config::{SessionAffinityPool, SessionKeys, SessionParentMode, SessionSettings},
     core::Worker,
     observability::metrics::{
         metrics_labels::{
@@ -83,6 +83,16 @@ impl SessionAffinityScope {
             Self::Prefill => WORKER_PREFILL,
             Self::Decode => WORKER_DECODE,
             Self::Encode => WORKER_ENCODE,
+        }
+    }
+
+    /// The pool `--session-affinity-pools` names for this scope; encode has none.
+    pub(crate) fn pool(self) -> Option<SessionAffinityPool> {
+        match self {
+            Self::Regular => Some(SessionAffinityPool::Regular),
+            Self::Prefill => Some(SessionAffinityPool::Prefill),
+            Self::Decode => Some(SessionAffinityPool::Decode),
+            Self::Encode => None,
         }
     }
 }
@@ -678,6 +688,33 @@ impl std::fmt::Debug for SessionAffinityPolicy {
 }
 
 impl SessionAffinityPolicy {
+    /// The session table around another routing policy, reporting its name and
+    /// branches. In the prefill scope, and around `agentic` (whose placements
+    /// carry a prefill charge) in any scope, a hit is charged its prompt's
+    /// growth, as `dp_sticky`'s is. A session is never rebalanced.
+    pub(crate) fn around_scoped(
+        settings: SessionSettings,
+        inner: Arc<dyn LoadBalancingPolicy>,
+        scope: SessionAffinityScope,
+    ) -> Self {
+        // With no move rule the load signal only decides the charge.
+        let load = if scope == SessionAffinityScope::Prefill || inner.name() == "agentic" {
+            LoadSignal::PrefillTokens {
+                request_token_equivalent: super::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
+            }
+        } else {
+            LoadSignal::Requests
+        };
+        let profile = SessionProfile {
+            name: inner.name(),
+            result_as_branch: false,
+            inherit_parent: false,
+            load,
+            moves: None,
+        };
+        Self::new(settings, inner, scope, profile)
+    }
+
     /// With session affinity off (`settings.keys` is `None`) the table keys on
     /// [`SessionKeys::legacy`].
     pub(crate) fn new(
@@ -1051,6 +1088,14 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         self.inner.reset();
     }
 
+    fn init_workers(&self, workers: &[Arc<dyn Worker>]) {
+        self.inner.init_workers(workers);
+    }
+
+    fn remove_worker(&self, worker_url: &str) {
+        self.inner.remove_worker(worker_url);
+    }
+
     fn set_kv_tiers(&self, tiers: &KvTiers) {
         self.inner.set_kv_tiers(tiers);
     }
@@ -1413,6 +1458,70 @@ mod tests {
         );
     }
 
+    fn around(inner: Arc<dyn LoadBalancingPolicy>) -> SessionAffinityPolicy {
+        SessionAffinityPolicy::around_scoped(
+            SessionAffinityConfig::default().settings(),
+            inner,
+            SessionAffinityScope::Regular,
+        )
+    }
+
+    /// The wrapped policy's branch on placement, a hit on the bound worker, a
+    /// rebind off an unhealthy one, and a retry away from a failed one.
+    #[tokio::test]
+    async fn a_wrapped_policy_places_and_the_table_pins() {
+        let policy = around(Arc::new(crate::policies::RandomPolicy::new()));
+        let workers = workers();
+        let headers = header_map(&[("x-session-id", "session-1")]);
+
+        workers[1].set_healthy(false);
+        assert_eq!(
+            route(&policy, &workers, &headers).await,
+            (Some(0), "random")
+        );
+        policy.on_dispatch("regular", Some(&headers), &workers[0]);
+        workers[1].set_healthy(true);
+        assert_eq!(
+            route(&policy, &workers, &headers).await,
+            (Some(0), AFFINITY_HIT)
+        );
+        workers[0].set_healthy(false);
+        assert_eq!(
+            route(&policy, &workers, &headers).await,
+            (Some(1), "random")
+        );
+        policy.on_dispatch("regular", Some(&headers), &workers[1]);
+        workers[0].set_healthy(true);
+        policy.on_dispatch_failed(Some(&headers), &workers[1]);
+        assert_eq!(route(&policy, &workers, &headers).await.0, Some(0));
+    }
+
+    /// A hit of a wrapped `agentic` is charged the prompt's growth since the
+    /// session's last turn, as `dp_sticky`'s is; the placement keeps agentic's
+    /// own charge.
+    #[tokio::test]
+    async fn a_wrapped_agentic_hit_is_charged_its_prompt_growth() {
+        let policy = around(Arc::new(crate::policies::AgenticPolicy::default()));
+        let workers = workers();
+        let headers = header_map(&[("x-session-id", "session-1")]);
+        let prompt: Vec<u32> = (0..60_000).collect();
+        for (tokens, branch, charge) in [
+            (&prompt[..59_000], "unmatched", 59_000),
+            (&prompt[..], AFFINITY_HIT, 1_000),
+        ] {
+            let info = SelectWorkerInfo {
+                headers: Some(&headers),
+                tokens: Some(tokens),
+                ..Default::default()
+            };
+            let (_, decision) = policy.select_with_decision(&workers, &info).await;
+            assert_eq!(
+                (decision.branch, decision.prefill_tokens),
+                (branch, Some(charge))
+            );
+        }
+    }
+
     /// Records each trait call the session layer forwards to it.
     #[derive(Debug, Default)]
     struct Recording {
@@ -1485,6 +1594,14 @@ mod tests {
 
         fn reset(&self) {
             self.record("reset");
+        }
+
+        fn init_workers(&self, _workers: &[Arc<dyn Worker>]) {
+            self.record("init_workers");
+        }
+
+        fn remove_worker(&self, _worker_url: &str) {
+            self.record("remove_worker");
         }
 
         fn set_kv_tiers(&self, _tiers: &KvTiers) {
@@ -1587,6 +1704,8 @@ mod tests {
         policy.wants_tokens();
         policy.update_loads(&SampledLoads::default());
         policy.reset();
+        policy.init_workers(&workers);
+        policy.remove_worker(worker.url());
         let index = Arc::new(crate::kv_events::KvEventMonitor::start().unwrap());
         policy.set_kv_tiers(&KvTiers::new(index, None, Default::default()));
 
@@ -1602,6 +1721,8 @@ mod tests {
                 "wants_tokens",
                 "update_loads",
                 "reset",
+                "init_workers",
+                "remove_worker",
                 "set_kv_tiers",
             ]
         );

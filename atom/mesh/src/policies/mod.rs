@@ -172,6 +172,13 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         false
     }
 
+    /// Seeds the policy's trees with already registered workers. Policies
+    /// without trees ignore it.
+    fn init_workers(&self, _workers: &[Arc<dyn Worker>]) {}
+
+    /// Drops a removed worker from the policy's trees, if it keeps any.
+    fn remove_worker(&self, _worker_url: &str) {}
+
     /// Update worker load information
     ///
     /// This is called periodically with current load information for load-aware policies.

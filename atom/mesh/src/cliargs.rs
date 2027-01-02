@@ -4,9 +4,9 @@ use crate::{
     config::{
         AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
         EncodeConfig, HealthCheckConfig, LeastLoadOrder, MetricsConfig, PolicyConfig, RetryConfig,
-        RouterConfig, RoutingMode, SessionAffinityConfig, SessionParentMode, TokenizerCacheConfig,
-        DEFAULT_SESSION_AFFINITY_MAX_ENTRIES, DEFAULT_SESSION_AFFINITY_TTL_SECS,
-        DEFAULT_SESSION_ID_HEADERS,
+        RouterConfig, RoutingMode, SessionAffinityConfig, SessionAffinityPool, SessionParentMode,
+        TokenizerCacheConfig, DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
+        DEFAULT_SESSION_AFFINITY_TTL_SECS, DEFAULT_SESSION_ID_HEADERS,
     },
     core::ConnectionMode,
     observability::metrics::PrometheusConfig,
@@ -368,6 +368,13 @@ pub struct CliArgs {
         help_heading = "Routing Policy"
     )]
     pub session_affinity_max_entries: usize,
+
+    /// Pools whose policy also gets the session table: `regular`, `prefill`, `decode`,
+    /// comma-separated. `dp_sticky` always pins sessions. Empty by default, so other
+    /// policies route as without session affinity. A listed pool the routing mode does
+    /// not start is ignored, with a warning at start-up.
+    #[arg(long, default_value = "", help_heading = "Routing Policy")]
+    pub session_affinity_pools: String,
 
     /// `independent` binds each session alone. `group` shares a binding across one parent's children.
     #[arg(
@@ -759,11 +766,26 @@ impl CliArgs {
             .map(|header| header.trim().to_ascii_lowercase())
             .filter(|header| !header.is_empty())
             .collect();
+        let pools = self
+            .session_affinity_pools
+            .split(',')
+            .map(str::trim)
+            .filter(|pool| !pool.is_empty())
+            .map(|pool| {
+                pool.parse::<SessionAffinityPool>()
+                    .map_err(|reason| ConfigError::InvalidValue {
+                        field: "session_affinity_pools".to_string(),
+                        value: pool.to_string(),
+                        reason,
+                    })
+            })
+            .collect::<ConfigResult<Vec<_>>>()?;
         Ok(SessionAffinityConfig {
             session_id_headers,
             ttl_secs: self.session_affinity_ttl_secs,
             max_entries: self.session_affinity_max_entries,
             parent_mode,
+            pools,
         })
     }
 
@@ -1363,6 +1385,8 @@ mod tests {
         let config = launch_config(&[
             "--session-affinity-ttl-secs",
             "14400",
+            "--session-affinity-pools",
+            "regular, prefill",
             "--session-parent-mode",
             "group",
             "--session-id-headers",
@@ -1371,6 +1395,10 @@ mod tests {
         .expect("router config");
         let affinity = config.session_affinity;
         assert_eq!(affinity.ttl_secs, 14400);
+        assert_eq!(
+            affinity.pools,
+            [SessionAffinityPool::Regular, SessionAffinityPool::Prefill]
+        );
         assert_eq!(affinity.parent_mode, SessionParentMode::Group);
         assert_eq!(
             affinity.session_id_headers,
@@ -1391,6 +1419,10 @@ mod tests {
             (
                 ["--session-id-headers", "x-session-id,x session"],
                 "session_id_headers",
+            ),
+            (
+                ["--session-affinity-pools", "fill"],
+                "session_affinity_pools",
             ),
         ] {
             let error = launch_config(&flags).expect_err("the flag should be rejected");
@@ -1615,6 +1647,7 @@ impl Default for CliArgs {
             session_id_headers: DEFAULT_SESSION_ID_HEADERS.join(","),
             session_affinity_ttl_secs: DEFAULT_SESSION_AFFINITY_TTL_SECS,
             session_affinity_max_entries: DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
+            session_affinity_pools: String::new(),
             session_parent_mode: "independent".to_string(),
             mooncake_admin_port: 9003,
             kv_storage_deadline_ms: 3,

@@ -562,6 +562,14 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         let _ = self.kv_tiers.set(tiers.clone());
     }
 
+    fn init_workers(&self, workers: &[Arc<dyn Worker>]) {
+        CacheAwarePolicy::init_workers(self, workers);
+    }
+
+    fn remove_worker(&self, worker_url: &str) {
+        self.remove_worker_by_url(worker_url);
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

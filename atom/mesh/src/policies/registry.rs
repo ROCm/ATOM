@@ -9,10 +9,7 @@ use tracing::{debug, info, warn};
 /// When the first worker of a new model is added, it determines the policy for that model.
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
-use super::{
-    session_affinity::SessionAffinityScope, AgenticPolicy, CacheAwarePolicy, KvTiers,
-    LoadBalancingPolicy, PolicyFactory,
-};
+use super::{session_affinity::SessionAffinityScope, KvTiers, LoadBalancingPolicy, PolicyFactory};
 use crate::{
     config::{PolicyConfig, SessionSettings},
     core::{Worker, WorkerRegistry, WorkerType},
@@ -52,16 +49,6 @@ pub struct PolicyRegistry {
     /// The KV event index, the stores the workers read and what each tier counts for, for
     /// cache-aware policies (set once, when the router's context is built)
     kv_tiers: Arc<OnceLock<KvTiers>>,
-}
-
-/// Drops `worker_url` from the trees of a policy that keeps them.
-fn forget_worker(policy: &Arc<dyn LoadBalancingPolicy>, worker_url: &str) {
-    let policy = policy.as_any();
-    if let Some(cache_aware) = policy.downcast_ref::<CacheAwarePolicy>() {
-        cache_aware.remove_worker_by_url(worker_url);
-    } else if let Some(agentic) = policy.downcast_ref::<AgenticPolicy>() {
-        agentic.remove_worker_by_url(worker_url);
-    }
 }
 
 impl PolicyRegistry {
@@ -393,14 +380,12 @@ impl PolicyRegistry {
         // Get the policy for this model
         if let Some(policy) = self.get_policy(model_id) {
             if policy.name() == "cache_aware" {
-                if let Some(cache_aware) = policy.as_any().downcast_ref::<CacheAwarePolicy>() {
-                    debug!(
-                        "Initializing cache-aware policy with {} workers for model {}",
-                        workers.len(),
-                        model_id
-                    );
-                    cache_aware.init_workers(workers);
-                }
+                debug!(
+                    "Initializing cache-aware policy with {} workers for model {}",
+                    workers.len(),
+                    model_id
+                );
+                policy.init_workers(workers);
             }
         }
     }
@@ -409,13 +394,13 @@ impl PolicyRegistry {
     /// This should be called when a worker is being removed
     pub fn remove_worker_from_trees(&self, model_id: &str, worker_url: &str) {
         if let Some(policy) = self.get_policy(model_id) {
-            forget_worker(&policy, worker_url);
+            policy.remove_worker(worker_url);
         }
         // PD mode keeps separate prefill/decode policy instances with their own
         // trees. Skipping them leaves a removed worker as a live tenant, so the
         // next matching prefix routes to a worker that no longer exists.
         for (_, policy) in self.pd_policies() {
-            forget_worker(policy, worker_url);
+            policy.remove_worker(worker_url);
         }
     }
 
@@ -424,9 +409,9 @@ impl PolicyRegistry {
     /// policies after registration starts, and seeds them then.
     pub fn init_pd_cache_aware_policies(&self, worker_registry: &WorkerRegistry) {
         for (pool, policy) in self.pd_policies() {
-            let Some(cache_aware) = policy.as_any().downcast_ref::<CacheAwarePolicy>() else {
+            if policy.name() != "cache_aware" {
                 continue;
-            };
+            }
             let workers = match pool {
                 WorkerType::Prefill { .. } => worker_registry.get_prefill_workers(),
                 _ => worker_registry.get_by_type(&pool),
@@ -442,7 +427,7 @@ impl PolicyRegistry {
                 pool.as_str(),
                 workers.len()
             );
-            cache_aware.init_workers(&workers);
+            policy.init_workers(&workers);
         }
     }
 }
@@ -730,7 +715,7 @@ mod tests {
     use crate::{
         kv_index::PrefixMatchProvider,
         kv_tiers::{TierWeights, TieredHit},
-        policies::CacheAwareConfig,
+        policies::{AgenticPolicy, CacheAwareConfig, CacheAwarePolicy},
     };
 
     #[derive(Debug)]
@@ -778,6 +763,49 @@ mod tests {
         assert!(!registry
             .on_worker_added("n", Some("round_robin"))
             .wants_tokens());
+    }
+
+    /// A `cache_aware` inside a listed pool's session table gets its tree from
+    /// the registry. Unseeded, it places at random (`no_tree`).
+    #[tokio::test]
+    async fn the_registry_seeds_a_cache_aware_in_the_session_table() {
+        use crate::config::{SessionAffinityConfig, SessionAffinityPool};
+        use crate::core::{BasicWorkerBuilder, WorkerRegistry};
+        use crate::policies::{SelectWorkerInfo, SessionAffinityScope};
+        let config = PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.1,
+            eviction_interval_secs: 0,
+            max_tree_size: 100,
+        };
+        let pools = vec![SessionAffinityPool::Prefill];
+        let registry = PolicyRegistry::with_session_affinity(
+            config.clone(),
+            SessionAffinityConfig {
+                pools,
+                ..Default::default()
+            }
+            .settings(),
+        );
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        let pool: Vec<Arc<dyn Worker>> = vec![Arc::new(
+            BasicWorkerBuilder::new("http://p:8000")
+                .worker_type(prefill)
+                .build(),
+        )];
+        let workers = WorkerRegistry::new();
+        workers.register(pool[0].clone());
+        let policy = registry.create_pool_policy(&config, SessionAffinityScope::Prefill);
+        registry.set_prefill_policy(policy.clone());
+        registry.init_pd_cache_aware_policies(&workers);
+        let info = SelectWorkerInfo::default();
+        assert_ne!(
+            policy.select_with_decision(&pool, &info).await.1.branch,
+            "no_tree"
+        );
     }
 
     /// The tiers handed to the registry reach every cache-aware policy with their weights,
