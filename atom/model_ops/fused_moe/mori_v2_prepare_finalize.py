@@ -266,13 +266,15 @@ def _broadcast_from_ep_group(value: Any, src: int) -> Any:
 
 def _launch_settings(gate_mode: Any) -> tuple:
     """What each rank reads from its own environment: the dispatch and combine
-    formats, each step's combine wire, and the gate mode ($ATOM_MOE_GU_ITLV)."""
+    formats, each step's combine wire, whether MegaMoE runs the shared expert,
+    and the gate mode ($ATOM_MOE_GU_ITLV)."""
     return (
         _MEGA_DISPATCH_WIRE,
         _MEGA_STAGE1_FUSED,
         _MEGA_STAGE2_FUSED,
         _MEGA_COMBINE_WIRE,
         _MEGA_DECODE_COMBINE_QUANT,
+        envs.ATOM_MEGA_LOCAL_SHARED_EXPERT,
         gate_mode,
     )
 
@@ -292,8 +294,9 @@ def _check_settings_agree(gate_mode: Any) -> None:
     if any(settings != gathered[0] for settings in gathered):
         raise RuntimeError(
             "MEGA_DISPATCH_WIRE, ATOM_MEGA_STAGE1_FUSED, ATOM_MEGA_STAGE2_FUSED, "
-            "ATOM_MEGA_COMBINE_WIRE, ATOM_MEGA_DECODE_COMBINE_QUANT and "
-            "ATOM_MOE_GU_ITLV must be the same on every EP rank; per rank: "
+            "ATOM_MEGA_COMBINE_WIRE, ATOM_MEGA_DECODE_COMBINE_QUANT, "
+            "ATOM_MEGA_LOCAL_SHARED_EXPERT and ATOM_MOE_GU_ITLV must be the same "
+            "on every EP rank; per rank: "
             f"{gathered}"
         )
     _SETTINGS_AGREED = True
@@ -715,6 +718,7 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         topk_ids: torch.Tensor,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        shared_experts: Any = None,
         **kwargs,
     ) -> torch.Tensor:
         """``shared_add``, the shared expert's output handed down by
@@ -723,11 +727,22 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         it and is waited on before the add. MegaMoE's own forward does both
         inside its combine. The ``triton_mega_moe`` branch drives MegaMoE's
         internals rather than its forward, so there the wait and the add both
-        happen after the combine."""
+        happen after the combine.
+
+        ``shared_experts`` (aiter's ``SharedExperts``, from
+        ``local_shared_experts``) is a shared expert MegaMoE runs itself; it
+        excludes ``shared_add``."""
         # Bound in init_prepare_finalize; there is no path without it.
         mega = self.prepare_finalize.mega
         assert mega is not None, "MegaMoE was not bound"
         triton_experts = (kwargs.get("moe_extra_args") or {}).get("triton_experts")
+        if shared_experts is not None and (
+            triton_experts is not None or shared_add is not None
+        ):
+            raise RuntimeError(
+                "a shared expert MegaMoE runs itself takes neither the Triton "
+                "experts nor a shared output to add"
+            )
 
         # MegaMoE as transport, with OUR experts, driven from one place.
         #
@@ -838,6 +853,8 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
             combine_wire=self.prepare_finalize.combine_wire_for_step(),
             shared_add=shared_add,
             shared_ready=shared_ready,
+            # Named only when there is one: an older aiter has no such argument.
+            **({} if shared_experts is None else {"shared_experts": shared_experts}),
         )
 
     @staticmethod

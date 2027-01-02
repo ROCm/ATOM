@@ -2766,6 +2766,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             if shared_add is None
             else {"shared_add": shared_add, "shared_ready": shared_ready}
         )
+        if layer._shared_in_expert is not None:
+            shared_kwargs.update(self._routed_call_shared_expert(layer, x))
         return self.fused_experts(
             hidden_states=x,
             w1=layer.w13_weight,
@@ -2791,6 +2793,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             x_scale=x_scale,
             **shared_kwargs,
         )
+
+    def _routed_call_shared_expert(self, layer: torch.nn.Module, x) -> dict:
+        """The routed kernel's arguments for the shared expert it computes
+        beside the routed ones (``layer._shared_in_expert``), on the rows ``x``."""
+        from atom.model_ops.fused_moe.mori_v2_shared_expert import local_shared_experts
+
+        shared_experts = local_shared_experts(layer, x)
+        return {} if shared_experts is None else {"shared_experts": shared_experts}
 
     def fused_moe_extra_args(
         self, layer: torch.nn.Module, activation: ActivationType
@@ -3001,6 +3011,10 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         holding CUs on one rank next to them deadlocks the group (EP4
         V4.1-Flash hung in decode-graph warm-up and serving)."""
         return False
+
+    def _routed_call_shared_expert(self, layer: torch.nn.Module, x) -> dict:
+        """None to pass: ``run_mega_moe`` reads it off the layer."""
+        return {}
 
     def _process_weight_layout_after_loading(self, layer) -> None:
         from atom.model_ops.fused_moe.flydsl_mega_experts import (
@@ -4010,8 +4024,9 @@ class FusedMoE(torch.nn.Module):
         Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None] | None
     ) = None
     # A shared expert the routed call also computes, its output then routed +
-    # shared (MegaMoE's shared_in, `attach_mega_shared_expert`); the model's
-    # forward then neither runs it nor adds a shared output.
+    # shared (MegaMoE's shared_in, `attach_mega_shared_expert`, or on gfx1250
+    # its shared_experts, `attach_mori_shared_expert`); the model's forward then
+    # neither runs it nor adds a shared output.
     _shared_in_expert: torch.nn.Module | None = None
 
     def __init__(
