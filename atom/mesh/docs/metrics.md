@@ -178,7 +178,9 @@ the least-loaded worker (`no_session`). Its branches:
   its whole prompt, in tokens or its routing text at 4 bytes a token, and a
   `hit` only what its prompt grew by since the session's previous request (a
   prompt that shrank is charged whole, and so is a request a vLLM engine reads no
-  cached block for). The PD routers charge these tokens to
+  cached block for; a session whose `cache_salt` changes is charged what its prompt
+  grew by all the same, though a vLLM engine shares no block between two salts).
+  The PD routers charge these tokens to
   the prefill worker and release them when the prefill leg ends;
 - `inherit`: first request of a session whose `x-dynamo-parent-session-id`
   header names another session that is pinned, not idle for too long, has no

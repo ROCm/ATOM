@@ -37,7 +37,9 @@
 //!   prompt grew by since the session's previous request, which the worker's
 //!   prefix cache does not hold; a hit whose prompt shrank is charged whole,
 //!   and so is one of a request its engine reads no cached block for
-//!   ([`super::PrefixCacheUse::is_read`]).
+//!   ([`super::PrefixCacheUse::is_read`]). A binding records no salt: a hit
+//!   under another `cache_salt` than the session's last is charged what the
+//!   prompt grew by, though a vLLM engine shares no block between two salts.
 //!   The PD routers charge these tokens to the prefill worker and release
 //!   them when the prefill leg ends. With a rebalance factor
 //!   (`--dp-sticky-rebalance-factor`), an established session that was not

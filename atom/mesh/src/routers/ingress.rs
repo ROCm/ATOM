@@ -869,7 +869,9 @@ impl IngressRouting {
         };
         // The text tree keeps the prompts of one salt apart from another's, as the engine
         // keeps their blocks: the request's text, where it has one, follows its salt's
-        // digest. The tokens are the prompt's own: they size the request.
+        // digest. The tokens are the prompt's own: they size the request. So the digest
+        // leads the text only now that the tokens are taken: a request that is no chat is
+        // encoded from this text.
         if let Some(salt_digest) = salt_digest {
             metadata.lead_with_salt_digest(&salt_digest);
         }

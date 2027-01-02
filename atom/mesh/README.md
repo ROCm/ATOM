@@ -462,11 +462,12 @@ tree, where its text follows a digest of its salt and a match counts from after 
 digest: a request is matched to what the requests of its salt left, and to no other's.
 One that asks for prompt logprobs (`prompt_logprobs`, a chat's `echo`, or a
 completion's `echo` with `logprobs`): the engine reads no cached block for it, on its
-device or from a store. `cache_aware` and `agentic` credit it nothing a worker holds,
-place it by load and charge its whole prompt; the tree learns where its text went,
-behind its salt's digest where it has a salt too. `dp_sticky` keeps its session on
-its worker and, in a prefill pool, charges it its whole prompt. Both keep their
-tokens, which size them. The router reads these fields from a request as it is sent
+device or from a store. `cache_aware` and `agentic` credit it nothing a worker holds
+and place it by load, and `agentic` charges its whole prompt; the tree learns where
+its text went, behind its salt's digest where it has a salt too. `dp_sticky` keeps
+its session on its worker and, in a prefill pool, charges it its whole prompt; a
+session whose salt changes is charged what its prompt grew by, as before. Both keep
+their tokens, which size them. The router reads these fields from a request as it is sent
 over HTTP; over gRPC it sends an engine none of them. It reads neither kind of an
 SGLang backend's request: one with a `cache_salt` or an `extra_key`, which that
 engine keys its radix cache by, is matched across them, and a `/generate` request
