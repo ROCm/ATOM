@@ -175,9 +175,12 @@ limitations** are in [the DSpark guide](deepseek_v41_dspark.md). Packed
 speculative caches and multimodal speculation are rejected, as are
 PP/CP, DP without DP attention, decode TBO, KV transfer other than `lmcache_mp`,
 `mooncake_store` or `umbp_pool` (both with encoder SWA bounded replay),
-`mooncake` or standalone `moriio` with `moriio_backend: fabric` (both with an
+`mooncake` or `moriio` with `moriio_backend: fabric` (both with an
 explicit `kv_role`, and consumer `moriio_mode: write` on MoRIIO), or `multi`
-combining `mooncake` with `lmcache_mp` or `mooncake_store`,
+combining a V4.1 P/D producer (`mooncake` or `moriio` with
+`moriio_backend: fabric`) with `lmcache_mp` or `mooncake_store` (except
+`moriio` fabric alongside `lmcache_mp`, whose `FabricPoolMemory` VMM pool
+cannot be exported over CUDA IPC),
 and RapidServe — all before loading. EPLB is supported with expert parallelism:
 under decoder bounded replay it places only layers before `decoder_start`
 (0..19 on V4.1-Flash), whose prefills run every row. Later layers keep the

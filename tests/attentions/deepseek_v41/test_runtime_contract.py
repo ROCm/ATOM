@@ -374,9 +374,11 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
             validate_runtime_config(
                 runtime_config(kv_transfer_config={"kv_connector": connector})
             )
-    # MoRIIO is admitted standalone with `moriio_backend` fabric, an explicit
-    # `kv_role`, and consumer `moriio_mode` `write`; RDMA MoRIIO, consumer
-    # `read` mode, and `multi` with MoRIIO stay refused.
+    # MoRIIO is admitted with `moriio_backend` fabric, an explicit `kv_role`,
+    # and consumer `moriio_mode` `write`; under `multi`, a V4.1 P/D producer
+    # composes with `lmcache_mp` or `mooncake_store` except `moriio` fabric
+    # alongside `lmcache_mp` (CUDA IPC), while RDMA MoRIIO and consumer `read`
+    # mode stay refused.
     fab = {"kv_connector": "moriio", "moriio_backend": "fabric"}
     cons = {**fab, "kv_role": "kv_consumer"}
     with pytest.MonkeyPatch.context() as mp:
@@ -399,7 +401,10 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
                         {"kv_connector": "lmcache_mp"},
                     ],
                 },
-                "multi: mooncake plus one offload tier",
+                (
+                    r"moriio with moriio_backend fabric alongside lmcache_mp "
+                    r"\(FabricPoolMemory cannot be exported over CUDA IPC\)"
+                ),
             ),
         ):
             with pytest.raises(ValueError, match=pattern):
@@ -411,8 +416,14 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
             validate_runtime_config(
                 runtime_config(kv_transfer_config={**cons, "moriio_mode": "write"})
             )
-    # `multi` is admitted only as mooncake plus one offload tier.
-    with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
+    # `multi` admits one V4.1 P/D leg plus `lmcache_mp` or `mooncake_store`.
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"multi: one of mooncake or moriio with moriio_backend fabric "
+            r"plus lmcache_mp or mooncake_store"
+        ),
+    ):
         validate_runtime_config(
             runtime_config(kv_transfer_config={"kv_connector": "multi"})
         )
@@ -956,3 +967,115 @@ def test_pd_store_requires_bounded_replay_for_the_offload_leaf():
             kv_cache_block_size=256,
         )
     )
+
+
+def test_moriio_fabric_producer_is_admitted_beside_the_store_only():
+    from atom.kv_transfer.disaggregation.multi.multi_connector import (
+        validate_multi_config,
+    )
+    from atom.models.deepseek_v41.config import validate_runtime_config
+
+    fab_prod = {
+        "kv_connector": "moriio",
+        "kv_role": "kv_producer",
+        "moriio_backend": "fabric",
+    }
+    mooncake_prod = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+    store = {"kv_connector": "mooncake_store", "kv_role": "offload"}
+    mp_offload = {"kv_connector": "lmcache_mp", "kv_role": "offload"}
+    umbp_pool = {
+        "kv_connector": "umbp_pool",
+        "kv_connector_extra_config": {"address": "unix:///unused"},
+    }
+    replay = {"enable_encoder_swa_bounded_replay": True, "kv_cache_block_size": 256}
+
+    for connectors in ([fab_prod, store], [store, fab_prod]):
+        transfer = {"kv_connector": "multi", "connectors": connectors}
+        validate_multi_config(transfer)
+        validate_runtime_config(runtime_config(kv_transfer_config=transfer, **replay))
+
+    # A P/D consumer beside an offload tier is refused by `validate_multi_config`
+    # before `validate_runtime_config` runs (same contract as Mooncake + Store).
+    consumer_transfer = {
+        "kv_connector": "multi",
+        "connectors": [
+            {
+                "kv_connector": "moriio",
+                "kv_role": "kv_consumer",
+                "moriio_backend": "fabric",
+                "moriio_mode": "write",
+            },
+            store,
+        ],
+    }
+    with pytest.raises(ValueError, match="P/D consumer with an offload tier"):
+        validate_multi_config(consumer_transfer)
+
+    # An omitted kv_role defaults to producer in `multi`, then is refused here.
+    no_role = {
+        "kv_connector": "multi",
+        "connectors": [
+            {"kv_connector": "moriio", "moriio_backend": "fabric"},
+            store,
+        ],
+    }
+    validate_multi_config(no_role)
+    with pytest.raises(ValueError, match="without an explicit kv_role"):
+        validate_runtime_config(runtime_config(kv_transfer_config=no_role, **replay))
+
+    # Bounded replay is still required for the Store leaf.
+    with pytest.raises(ValueError, match="Mooncake Store without encoder SWA"):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config={
+                    "kv_connector": "multi",
+                    "connectors": [fab_prod, store],
+                }
+            )
+        )
+
+    # `moriio_fabric` + `lmcache_mp` passes `validate_multi_config` and hits
+    # V4.1's explicit CUDA IPC refusal.
+    fab_mp = {"kv_connector": "multi", "connectors": [fab_prod, mp_offload]}
+    validate_multi_config(fab_mp)
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"moriio with moriio_backend fabric alongside lmcache_mp "
+            r"\(FabricPoolMemory cannot be exported over CUDA IPC\)"
+        ),
+    ):
+        validate_runtime_config(runtime_config(kv_transfer_config=fab_mp, **replay))
+
+    # Every clause of the `multi` rule: 1-leaf, 3-leaf, 2-PD, 2-non-PD, RDMA.
+    refused = (
+        r"KV transfer other than lmcache_mp, mooncake_store, mooncake, "
+        r"umbp_pool or moriio with moriio_backend fabric \(multi: one of "
+        r"mooncake or moriio with moriio_backend fabric plus lmcache_mp or "
+        r"mooncake_store\)"
+    )
+    for connectors in (
+        [fab_prod],
+        [fab_prod, mooncake_prod, store],
+        [fab_prod, mooncake_prod],
+        [store, umbp_pool],
+        [{"kv_connector": "moriio", "kv_role": "kv_producer"}, store],
+        [
+            {
+                "kv_connector": "moriio",
+                "kv_role": "kv_producer",
+                "moriio_backend": "rdma",
+            },
+            store,
+        ],
+    ):
+        with pytest.raises(ValueError, match=refused):
+            validate_runtime_config(
+                runtime_config(
+                    kv_transfer_config={
+                        "kv_connector": "multi",
+                        "connectors": connectors,
+                    },
+                    **replay,
+                )
+            )

@@ -294,9 +294,12 @@ V4.1 hands each request's PAGE units (main KV + index planes) plus its whole
 STATE slot to the decode node: every layer's window ring (including the
 decoder's bounded-replay tail and the DSpark context layers), the compressor
 rings and the cursor, written straight into the consumer's slot. Mooncake and
-standalone MoRIIO over the scale-up fabric (`"moriio_backend": "fabric"`, equal
-TP on prefill and decode, and `"moriio_mode": "write"` on the consumer; RDMA
-MoRIIO and `multi` with MoRIIO are refused) are admitted, and `kv_role` must be
+MoRIIO over the scale-up fabric (`"moriio_backend": "fabric"`, equal TP on
+prefill and decode, and `"moriio_mode": "write"` on the consumer; under
+`multi`, a V4.1 P/D producer may compose with `lmcache_mp` or `mooncake_store`,
+except `moriio` fabric alongside `lmcache_mp` whose `FabricPoolMemory` VMM pool
+cannot be exported over CUDA IPC, while RDMA MoRIIO stays refused) are
+admitted, and `kv_role` must be
 explicit on both sides. Prefill and decode must run the same model and spec
 config (DSpark widens the rings): on Mooncake, the consumer validates the
 peer's PAGE/SLOT layout on first contact; on MoRIIO fabric write mode, the
