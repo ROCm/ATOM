@@ -28,6 +28,7 @@ from atom.model_engine.prefill_delayer import (
     PrefillProbe,
 )
 from atom.model_engine.scheduler import (
+    KV_NOT_ARRIVED,
     ScheduledBatch,
     ScheduledBatchOutput,
     Scheduler,
@@ -574,7 +575,7 @@ class TestSchedule:
         )
 
         assert seq.status == SequenceStatus.FINISHED
-        assert seq.leave_reason == "aborted"
+        assert seq.leave_reason == KV_NOT_ARRIVED
         assert sched.take_rejected() == [seq]
         assert seq not in sched.waiting
         assert sched.failed_recving_kv_req_ids == []
