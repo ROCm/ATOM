@@ -1145,6 +1145,11 @@ class Scheduler:
     # Admission past a head it cannot admit yet, as the KV connector supplies
     # it; None: FIFO admission.
     blocked_head_walk: BlockedHeadWalk | None = None
+    # `_pp_adaptive_tokens`: (lo, div); the requests it last counted, and when; the
+    # average of the new tokens of those admitted so far.
+    _pp_adapt: tuple[int, int] | None = None
+    _pp_adapt_count = _pp_adapt_at = 0.0
+    _pp_adapt_new: float | None = None
 
     def __init__(
         self,
@@ -1378,6 +1383,12 @@ class Scheduler:
         self._detailed_annotation_enabled = envs.ATOM_ENABLE_DETAILED_ANNOTATION
 
         self.enable_chunked_prefill = config.enable_chunked_prefill
+        if (spec := envs.ATOM_PP_ADAPTIVE_BUDGET) and pp_size > 1:
+            lo, _, div = spec.partition(",")
+            if not (lo.isdigit() and div.isdigit() and int(div) > 0):
+                raise ValueError(f"ATOM_PP_ADAPTIVE_BUDGET={spec!r} is not 'lo,div'")
+            if self.enable_chunked_prefill:
+                self._pp_adapt = max(int(lo), self._chunk_alignment()), int(div)
         self.enable_mixed_prefill_decode = config.enable_mixed_prefill_decode
         self.dynamic_chunking_smooth_factor = config.dynamic_chunking_smooth_factor
         self.dynamic_chunking_min_chunk_size = config.dynamic_chunking_min_chunk_size
@@ -1706,6 +1717,28 @@ class Scheduler:
         for seq in self.waiting:
             if self._is_admittable_prefill(seq):
                 yield seq
+
+    def _pp_adaptive_tokens(self, cap: int) -> int:
+        """A pass's token budget under ATOM_PP_ADAPTIVE_BUDGET=lo,div: 1/div of the new
+        tokens expected of the requests without a first token, rounded up to a power of
+        two and kept within [lo, cap]. A short queue then still makes enough passes to
+        keep every pipeline stage busy, and a deep one gets full passes.
+
+        Expected is their number, held up for about a second after it falls, times a
+        moving average of the new tokens seen at admission: what a waiting request
+        finds cached is not known yet (`cap` each before the first admission)."""
+        count = sum(seq.num_tokens == seq.num_prompt_tokens for seq in self.running)
+        for seq in self._waiting_prefills():
+            if self._requires_atomic_prefill(seq):
+                return cap  # it prefills whole or not at all
+            count += 1
+        lo, div = self._pp_adapt
+        now = time.monotonic()
+        count = max(count, self._pp_adapt_count * math.exp(self._pp_adapt_at - now))
+        self._pp_adapt_count, self._pp_adapt_at = count, now
+        new = cap if self._pp_adapt_new is None else self._pp_adapt_new
+        tokens = math.ceil(count * new / div)
+        return min(cap, max(lo, 1 << max(tokens - 1, 0).bit_length()))
 
     def _tier_loaded_tokens(self, seq: Sequence) -> int:
         """Tokens of `seq` its tier load covers: the planned load boundary, or 0
@@ -3762,6 +3795,8 @@ class Scheduler:
         # The 1/8 prefill floor can truncate decode; FCFS tails wait until
         # preceding requests finish or the prefill demand falls.
         prefill_budget = limits.tokens
+        if self._pp_adapt is not None:
+            prefill_budget = self._pp_adaptive_tokens(prefill_budget)
 
         # ---- Phase 1: resume partial prefills from running ----
         # Gated by `delayer_allows` so cross-DP alignment still holds when one
@@ -5431,6 +5466,9 @@ class Scheduler:
         self._note_dp_reuse(seq)
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
         num_batched_tokens += chunk
+        if self._pp_adapt is not None:
+            new, seen = seq.num_tokens - seq.num_cached_tokens, self._pp_adapt_new
+            self._pp_adapt_new = new if seen is None else 0.8 * seen + 0.2 * new
         # Admitted: its walked-past window ends.
         if self.blocked_head_walk is not None:
             self.blocked_head_walk.forget(seq.id)
