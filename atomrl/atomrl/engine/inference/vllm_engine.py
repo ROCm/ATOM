@@ -89,7 +89,8 @@ def _kill_proc_tree(pid: int) -> None:
 _WORKER_SCRIPT = textwrap.dedent("""\
 import gc, json, os, sys, logging
 
-os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+for key in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF"):
+    os.environ.pop(key, None)
 for key in list(os.environ.keys()):
     if any(key.startswith(p) for p in [
         "MASTER_ADDR", "MASTER_PORT", "RANK", "LOCAL_RANK",
@@ -347,7 +348,14 @@ class VLLMEngine:
         # vLLM auto-loads; on aiter API drift its import crashes our (vanilla)
         # vLLM rollout. Disable the ATOM vLLM plugin for this native path.
         env.setdefault("ATOM_DISABLE_VLLM_PLUGIN", "1")
-        env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+        # Expandable segments, under any name torch reads, break vLLM's custom
+        # all-reduce, which shares its CUDA-graph buffers through IPC.
+        for key in (
+            "PYTORCH_ALLOC_CONF",
+            "PYTORCH_CUDA_ALLOC_CONF",
+            "PYTORCH_HIP_ALLOC_CONF",
+        ):
+            env.pop(key, None)
         for key in list(env.keys()):
             if any(
                 key.startswith(p)

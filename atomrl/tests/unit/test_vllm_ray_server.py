@@ -118,6 +118,48 @@ def make_manager(capabilities):
     return manager, server
 
 
+def test_replica_engines_take_pytorchs_default_allocator(monkeypatch):
+    # What run_grpo.sh exports before it starts the node's Ray, and the name
+    # ROCm's torch also reads.
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    monkeypatch.setenv("PYTORCH_HIP_ALLOC_CONF", "expandable_segments:True")
+    install_fake_ray(monkeypatch)
+    ray = sys.modules["ray"]
+    options = []
+
+    class RemoteClass:
+        def options(self, **kwargs):
+            options.append(kwargs)
+            return SimpleNamespace(
+                remote=lambda **_: SimpleNamespace(launch=RemoteMethod())
+            )
+
+    ray.remote = lambda cls: RemoteClass()
+    ray.get_runtime_context = lambda: SimpleNamespace(get_job_id=lambda: "01000000")
+    strategies = ModuleType("ray.util.scheduling_strategies")
+    strategies.NodeAffinitySchedulingStrategy = lambda **kwargs: kwargs
+    monkeypatch.setitem(sys.modules, "ray.util", ModuleType("ray.util"))
+    monkeypatch.setitem(sys.modules, "ray.util.scheduling_strategies", strategies)
+    infos = [{"node_id": "node", "gpu_ids": [str(gpu)]} for gpu in range(2)]
+    manager = VLLMReplicaManager(
+        SimpleNamespace(num_workers=2, execute_all_sync=lambda method: infos),
+        "model",
+        {"tensor_parallel_size": 2},
+    )
+
+    manager.create()
+
+    [env] = [o["runtime_env"]["env_vars"] for o in options]
+    assert env["CUDA_VISIBLE_DEVICES"] == "0,1"
+    assert (
+        env["PYTORCH_ALLOC_CONF"]
+        == env["PYTORCH_CUDA_ALLOC_CONF"]
+        == env["PYTORCH_HIP_ALLOC_CONF"]
+        == ""
+    )
+
+
 def test_server_collects_rdma_capabilities_from_all_tp_workers():
     calls = []
 

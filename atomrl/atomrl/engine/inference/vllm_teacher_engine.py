@@ -374,7 +374,14 @@ class VllmTeacherEngine:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in self._gpu_ids)
         env.pop("HIP_VISIBLE_DEVICES", None)
         env.pop("ROCR_VISIBLE_DEVICES", None)
-        env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+        # Expandable segments, under any name torch reads, break vLLM's custom
+        # all-reduce, which shares its CUDA-graph buffers through IPC.
+        for key in (
+            "PYTORCH_ALLOC_CONF",
+            "PYTORCH_CUDA_ALLOC_CONF",
+            "PYTORCH_HIP_ALLOC_CONF",
+        ):
+            env.pop(key, None)
         for key in list(env.keys()):
             if any(
                 key.startswith(p)
