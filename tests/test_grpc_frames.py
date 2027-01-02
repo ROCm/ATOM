@@ -203,6 +203,15 @@ def _stop_strings() -> pb.SamplingParams:
     return sampling
 
 
+def test_a_preload_instruction_decodes_as_one():
+    specs = [
+        pb.RequestSpec(seq_id=seq_id, prompt_token_ids=ref(1, 8), preload=preload)
+        for seq_id, preload in ((1, True), (2, False))
+    ]
+    _, requests = frames.decode_client(submit(specs, le32(7, 8)))
+    assert [(r.seq_id, r.preload) for r in requests] == [(1, True), (2, False)]
+
+
 @pytest.mark.parametrize(
     "fields, name",
     [

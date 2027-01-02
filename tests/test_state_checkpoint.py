@@ -1419,6 +1419,46 @@ class TestPagedCopyCheckpoint:
         # adopted as the request's kernel-visible slot.
         assert bm.paged_state_checkpoints.store.contains(h)
 
+    def _computed(self, bm, tokens):
+        """A finished request that left `tokens` cached with its boundary's
+        image READY: the image's hash."""
+        seq = self._admitted(bm, tokens)
+        bm.hash_blocks(seq, bm.checkpoint_limit(seq) - seq.num_cached_tokens)
+        h = boundary_hash(bm, seq)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        bm.deallocate(seq)
+        assert bm.paged_state_checkpoints.store.contains(h)
+        return h
+
+    def test_a_preload_answers_what_a_follow_up_resumes(self):
+        """`resident_prefix_tokens` (a Preload instruction's answer): what a
+        request that goes on from the prompt reuses, the prompt's last full
+        block included, which a request for the prompt itself would recompute."""
+        bm = make_block_manager(paged_copy_config(), state_runtime=PAGED_COPY_RUNTIME)
+        tokens = list(range(40))
+        self._computed(bm, tokens)
+        follower = stateful_seq([*tokens, *range(100, 108)])
+        hit = bm.can_allocate(follower)
+        assert hit == len(tokens) // BLOCK
+
+        assert bm.resident_prefix_tokens(stateful_seq(tokens)) == hit * BLOCK
+
+    def test_blocks_no_image_resumes_from_are_not_answered(self):
+        """No request resumes from them: the cache holds nothing of the prompt
+        a later request finds."""
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=0),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        seq = self._admitted(bm)
+        bm.hash_blocks(seq, seq.num_prompt_tokens)
+        bm.deallocate(seq)
+        instruction = stateful_seq(list(range(40)))
+        assert bm._walk_resident_prefix(instruction).ids  # the blocks are there
+
+        assert bm.resident_prefix_tokens(instruction) == 0
+
     def test_a_resumed_turns_image_demotes_the_one_it_superseded(self):
         """BlockManager wiring: `allocate` restores with the request,
         `deallocate` re-ranks what it stored, and the next restore demotes."""

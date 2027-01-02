@@ -7,6 +7,9 @@ from typing import Any
 # A finish reason that starts so says the server ended the request itself, and
 # why after it: the client is answered an error, not a completion cut short.
 SERVER_ABORT_REASON = "server_abort: "
+# The finish reason of a Preload instruction (engine_v1's `RequestSpec.preload`):
+# it ended as told, having forwarded nothing.
+PRELOAD_REASON = "preload"
 
 
 def server_abort(finish_reason) -> str | None:

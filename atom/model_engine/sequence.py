@@ -301,6 +301,12 @@ class Sequence:
     # to, set on the front end's copy after its add frame is pickled. A class
     # default, so an unset rank adds nothing to the pickled state.
     pd_routed_dp_rank: int | None = None
+    # A Preload instruction (engine_v1's `RequestSpec.preload`): the rank loads
+    # what the offload tier holds of the prompt into its device cache and ends
+    # the request, forwarding nothing for it (`Scheduler._settle_preloads`).
+    preload_only = False
+    # What the rank's device cache held of a preload's prompt when it ended.
+    preloaded_tokens = 0
 
     def __init__(
         self,

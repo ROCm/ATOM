@@ -79,7 +79,7 @@ from atom.model_engine.engine_utility import (
     weight_sync_feature,
 )
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
-from atom.model_engine.request import RequestOutput, server_abort
+from atom.model_engine.request import PRELOAD_REASON, RequestOutput, server_abort
 from atom.model_engine.sequence import Sequence
 from atom.observability import tracing
 from atom.structured_output import is_structured
@@ -1995,6 +1995,8 @@ class CoreManager:
                     output_tokens=[],
                     finished=True,
                     finish_reason=reason,
+                    # A Preload instruction's answer; 0 for any other request.
+                    num_cached_tokens=int(getattr(seq, "preloaded_tokens", 0)),
                 )
             )
         except Exception as e:
@@ -2005,7 +2007,7 @@ class CoreManager:
             return False
         # A stop counts the ones it ends; those a closed stop ends later, as
         # they come, are not logged.
-        if server_abort(reason) is None:
+        if server_abort(reason) is None and reason != PRELOAD_REASON:
             logger.info(
                 "%s: seq %s returned without running: %s", self.label, seq.id, reason
             )
