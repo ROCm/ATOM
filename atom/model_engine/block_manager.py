@@ -461,6 +461,15 @@ class BlockManager:
         self.state_checkpoint_interval_tokens = max(
             -1, int(getattr(config, "state_checkpoint_interval_tokens", 0) or 0)
         )
+        # Which rungs a prompt leaves (`_ladder_rung`), and whether generation
+        # leaves any (`checkpointers_at`).
+        self.state_checkpoint_ladder_min_new_tokens = (
+            envs.ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS
+        )
+        self.state_checkpoint_ladder_max_rungs = (
+            envs.ATOM_STATE_CHECKPOINT_LADDER_MAX_RUNGS
+        )
+        self.state_checkpoint_ladder_decode = envs.ATOM_STATE_CHECKPOINT_LADDER_DECODE
         # See ATOM_STATE_CHECKPOINT_END_MARGIN and `_record_checkpoint_end`.
         self.state_checkpoint_end_margin = envs.ATOM_STATE_CHECKPOINT_END_MARGIN
         # Independent of the interval, because the demand rung is not part of
@@ -1045,6 +1054,8 @@ class BlockManager:
         interval = self.state_checkpoint_interval_tokens
         if isinf(room):
             interval, room = 0, 0
+        elif interval > 0 and self.state_checkpoint_ladder_min_new_tokens:
+            interval = -1  # some prompts leave no rung, so none can be credited
         room = anchor_room(
             room, self.min_final_prefill_rows, self.state_checkpoint_end_margin
         )
@@ -3431,6 +3442,25 @@ class BlockManager:
         seq.state_fork_src = -1
         return True
 
+    def _ladder_rung(self, seq: Sequence, end: int, hit: int | None = None) -> int:
+        """The last rung at or below `end` that `seq`'s prompt leaves an image at,
+        0 for none. The cut, the midstep snapshot and the keep all ask here, so the
+        `ATOM_STATE_CHECKPOINT_LADDER_*` limits cannot reach one and miss another.
+        `hit`: what it resumes from, for a request admission has yet to record it on.
+        """
+        limit = self.checkpoint_limit(seq)
+        min_new_tokens = self.state_checkpoint_ladder_min_new_tokens
+        if hit is None:
+            hit = seq.prefix_cache_hit_tokens
+        if not limit or (
+            min_new_tokens and seq.num_prompt_tokens - hit < min_new_tokens
+        ):
+            return 0
+        interval = self.state_checkpoint_interval_tokens
+        rung = min(end, limit) // interval * interval
+        max_rungs = self.state_checkpoint_ladder_max_rungs
+        return 0 if max_rungs and rung <= limit - max_rungs * interval else rung
+
     def checkpoint_limit(self, seq: Sequence) -> int:
         """Rightmost prompt position any state class may checkpoint at, 0 none.
 
@@ -3806,14 +3836,10 @@ class BlockManager:
         """
         if not self._midstep_applies(seq):
             return []
-        interval = self.state_checkpoint_interval_tokens
         hbs = self.hash_block_size
         grid, min_offset = self.midstep_grid, self.midstep_min_offset
         hashes = seq.block_hashes
-        rung = 0
-        if limit := self.checkpoint_limit(seq):
-            rung = min(end, limit)
-            rung -= rung % interval
+        rung = self._ladder_rung(seq, end)
         out = {}
         for pos in sorted(
             {p for p in (rung, seq.checkpoint_demand_pos, seq.checkpoint_end_pos) if p}
@@ -3952,7 +3978,13 @@ class BlockManager:
         return seq.offload_joint.state_floor
 
     def checkpoint_cut(
-        self, seq: Sequence, start: int, end: int, *, record: bool = True
+        self,
+        seq: Sequence,
+        start: int,
+        end: int,
+        *,
+        record: bool = True,
+        hit: int | None = None,
     ) -> int:
         """Earliest ladder position in `(start, end]`, or 0 if there is none.
 
@@ -3990,13 +4022,8 @@ class BlockManager:
         applicable = [c for c in self.state_caches if c.applies(seq)]
         if all(c.readable_midstep for c in applicable):
             return 0
-        rung = 0
-        if limit := self.checkpoint_limit(seq):
-            # `limit` is itself a multiple of the interval, so a chunk cut at
-            # it needs no special case.
-            rung = min(end, limit)
-            rung -= rung % self.state_checkpoint_interval_tokens
-        # A demand is capped by neither the grid nor `limit`. `limit` is the
+        rung = self._ladder_rung(seq, end, hit)
+        # A demand is capped by neither the grid nor `checkpoint_limit`, the
         # last position on the *grid* that leaves the widest class its room; a
         # demand carries that room by construction, so it may sit to the right
         # of the last rung — or, on a prompt too short for the grid to place a
@@ -4182,19 +4209,16 @@ class BlockManager:
         interval = self.state_checkpoint_interval_tokens
         if interval == 0 or pos <= 0 or pos < self.state_floor(seq):
             return []
-        # -1: no grid, so `pos % interval` has nothing to say and asking it
-        # would be a ZeroDivisionError's less honest cousin — -1 divides
-        # everything, admitting every position as a rung. The demand and the
-        # anchor are then the only two placements, which is the whole point.
-        on_grid = interval > 0 and not pos % interval
         if aimed:
-            if (
-                not on_grid
-                and pos != seq.checkpoint_demand_pos
-                and pos != seq.checkpoint_end_pos
+            # Under -1 there is no rung: the demand and the anchor are then the
+            # only two placements, which is the whole point.
+            if pos not in (
+                self._ladder_rung(seq, pos),
+                seq.checkpoint_demand_pos,
+                seq.checkpoint_end_pos,
             ):
                 return []
-        elif interval < 0:
+        elif interval < 0 or not self.state_checkpoint_ladder_decode:
             # Decode-side spacing has no grid to fall back on either. The two
             # aimed placements are both prompt positions, so nothing here is
             # reachable and generation keeps no checkpoints under -1.

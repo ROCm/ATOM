@@ -589,13 +589,9 @@ class Sequence:
         # kv_transfer params
         self.kv_transfer_params = kv_transfer_params
         self.kv_transfer_params_output = None
-        if kv_transfer_params:
-            self.prefix_cache_hit_tokens = kv_transfer_params.get(
-                "prefix_cache_hit_tokens", 0
-            )
-
-        self.prefix_cache_hit_tokens = (kv_transfer_params or {}).get(
-            "prefix_cache_hit_tokens", 0
+        # A client may send anything here, null included.
+        self.prefix_cache_hit_tokens = int(
+            (kv_transfer_params or {}).get("prefix_cache_hit_tokens") or 0
         )
 
         # accepted tokens for spec decode

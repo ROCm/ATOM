@@ -29,7 +29,8 @@ class PrefixResume:
     brings KV alone (`replay_kv_load`) and is refused at an HBM hit off the
     chunk grid (`replay_unaligned_hbm`).
     `checkpoint_interval`: the snapped `state_checkpoint_interval_tokens`; 0
-    also when some state class can keep no checkpoint at all.
+    also when some state class can keep no checkpoint at all, -1 also when some
+    prompts leave no rung (`ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS`).
     `rebuild_tail_tokens`: a joint tier load can instead rebuild the state on
     a fresh slot at a boundary this far before the prompt's end
     (`_rebuild_boundary`); 0 when it cannot.

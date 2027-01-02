@@ -45,7 +45,8 @@ class StateCheckpointPlacement:
     ``interval``: >0 a rung every N tokens, 0 no state checkpoint is published (so no
     prefix hit: vLLM reports one only with every state checkpoint group cached; the
     groups still allocate working blocks), -1 no rungs but the anchor and the demand
-    rung still place state checkpoints (native semantics).
+    rung still place state checkpoints (native semantics). Native alone applies
+    ``ATOM_STATE_CHECKPOINT_LADDER_*``.
     """
 
     interval: int

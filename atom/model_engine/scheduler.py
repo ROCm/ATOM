@@ -2553,7 +2553,11 @@ class Scheduler:
         if self._requires_atomic_prefill(seq):
             return chunk
         target = self.block_manager.checkpoint_cut(
-            seq, _cut_floor(seq, start, resume), start + chunk, record=False
+            seq,
+            _cut_floor(seq, start, resume),
+            start + chunk,
+            record=False,
+            hit=None if seq.is_partial_prefill else resume,
         )
         if target:
             return target - start
@@ -3876,16 +3880,16 @@ class Scheduler:
                 seq.num_cached_tokens = decision.resume
                 replayed = self.block_manager.tier_resume_replays(seq)
                 self._resume_prefill(seq, start, hit=replayed)
-                chunk = self._finalize_prefill_chunk(seq, start, chunk)
-                self._assert_positive_prefill_chunk(
-                    chunk, num_new_tokens, budget_remaining
-                )
                 # `_mark_offload_load_ready` raised `num_cached_tokens` to the
                 # post-load hit, and the stale field is what reaches the API as
                 # `cached_tokens`. The tier's own figure, not the rolled-back
                 # one; a replay recomputes the rows below it: they are not a hit.
                 seq.prefix_cache_hit_tokens = (
                     seq.num_cached_tokens if replayed else tier_hit
+                )
+                chunk = self._finalize_prefill_chunk(seq, start, chunk)
+                self._assert_positive_prefill_chunk(
+                    chunk, num_new_tokens, budget_remaining
                 )
                 num_seqs_prefill, num_batched_tokens = self._schedule_prefill_seq(
                     seq,

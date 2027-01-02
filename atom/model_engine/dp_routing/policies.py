@@ -69,7 +69,7 @@ def narrowed_move_tier(
         logger.warning(
             "Session moves (%s) credit no offload tier load: the tier keeps "
             "state images on its chunk grid only, and no checkpoint interval "
-            "places one there",
+            "places one there on every prompt",
             key,
         )
     return narrowed
@@ -421,6 +421,6 @@ class PrefixCredit:
             logger.warning(
                 "Shared-prefix DP routing credits no offload tier load: the "
                 "tier keeps state images on its chunk grid only, and no "
-                "checkpoint interval places one there"
+                "checkpoint interval places one there on every prompt"
             )
         return credit

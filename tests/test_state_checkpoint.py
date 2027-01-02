@@ -5148,6 +5148,74 @@ class TestMidstepCheckpoints:
         assert bm.midstep_positions(cold, 0, 44) == []
 
 
+class TestLadderLimits:
+    """`ATOM_STATE_CHECKPOINT_LADDER_*`, through `Scheduler.schedule` and
+    `postprocess`. Rungs every 16 tokens, anchors on the last 4-token block."""
+
+    def _scheduler(self, midstep_grid=0, demand=False, **overrides):
+        transfer = StateTransfer.fork(1, bool(midstep_grid), midstep_grid)
+        config = demand_config(state_checkpoint_demand=demand, **overrides)
+        return make_scheduler(config, state_runtime=StateRuntime(transfer=transfer))
+
+    def _serve(self, sched, tokens, max_tokens=1):
+        """Where the prefill's chunks ended, and how many images the request left."""
+        params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
+        seq = Sequence(tokens, BLOCK, params, has_per_req_cache=True)
+        kept = sched.block_manager.state.checkpoints_kept
+        sched.add(seq)
+        ends = []
+        while not seq.is_finished:
+            batch, active = sched.schedule()
+            if batch.total_seqs_num_prefill:
+                ends.append(int(batch.context_lens[0]))
+            output = ScheduledBatchOutput(
+                [seq.id], [(7,)], None, None, None, is_deferred_out=False
+            )
+            sched.postprocess(list(active.values()), output, batch=batch)
+        return ends, sched.block_manager.state.checkpoints_kept - kept
+
+    @pytest.mark.parametrize(
+        "min_tokens, ends", [("20", [48, 56, 60]), ("21", [56, 60])]
+    )
+    def test_a_prompt_computing_too_little_leaves_no_rung(
+        self, monkeypatch, min_tokens, ends
+    ):
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS", min_tokens)
+        sched = self._scheduler()
+        assert self._serve(sched, PROMPT) == ([32, 40, 44], 2)
+        # Resumes at 40 of its 60 tokens.
+        assert self._serve(sched, CONTINUATION) == (ends, len(ends) - 1)
+        # The router may not count on a rung in every prompt.
+        assert sched.block_manager.prefix_resume.checkpoint_interval == -1
+
+    def test_a_demand_checkpoint_is_placed_all_the_same(self, monkeypatch):
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS", "45")
+        sched = self._scheduler(demand=True)
+        assert self._serve(sched, PROMPT) == ([40, 44], 1)
+        # Shares 28 tokens with it, where there is no image.
+        assert self._serve(sched, BRANCH) == ([28, 40, 44], 2)
+
+    @pytest.mark.parametrize(
+        "budget, grid, ends",
+        [
+            (24, 0, [24, 48, 64, 72, 76]),
+            (16, 0, [16, 32, 48, 64, 72, 76]),  # ends on 16 and 32 all the same
+            (24, BLOCK, [24, 48, 72, 76]),
+        ],
+    )
+    def test_only_the_last_rungs_are_kept(self, monkeypatch, budget, grid, ends):
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_LADDER_MAX_RUNGS", "2")
+        sched = self._scheduler(grid, max_num_batched_tokens=budget)
+        # 48, 64 and the anchor at 72.
+        assert self._serve(sched, list(range(76))) == (ends, 3)
+
+    def test_generation_can_leave_none(self, monkeypatch):
+        ends, kept = self._serve(self._scheduler(), PROMPT, max_tokens=20)
+        assert kept == 3  # the prompt's two and one 16 tokens past its anchor
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_LADDER_DECODE", "0")
+        assert self._serve(self._scheduler(), PROMPT, max_tokens=20) == (ends, 2)
+
+
 def test_fates_report_every_counter():
     """checkpoint_fates() must expose all four fate counters.
 
@@ -5752,12 +5820,12 @@ class _OffloadConnector:
         return None  # an offload tier receives no P/D KV
 
 
-def _state_only_park(stale):
+def _state_only_park(stale, **config):
     """A request admitted onto a state-only tier load at rung r, carrying the
     fields `stale` left over from an earlier restore. HBM still holds the KV
     below r; only the state image is a tier load. -> (scheduler, seq, r)"""
     sched = make_scheduler(
-        ckpt_config(num_kvcache_blocks=160, pool_entries={"state": 8}),
+        ckpt_config(num_kvcache_blocks=160, pool_entries={"state": 8}, **config),
         state_runtime=PAGED_COPY_RUNTIME,
     )
     sched.kv_connector = _OffloadConnector()
@@ -5809,6 +5877,21 @@ def test_a_state_only_repark_after_a_restore_is_not_woken_past_its_rung():
     sched._resolve_offload_load(seq)
 
     assert seq.num_cached_tokens == r, "rows r..44 were never filled"
+
+
+@pytest.mark.parametrize("min_tokens, end", [("24", 36), ("25", 38)])
+def test_a_tier_resume_counts_its_new_tokens_from_the_load(
+    monkeypatch, min_tokens, end
+):
+    monkeypatch.setenv("ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS", min_tokens)
+    sched, seq, r = _state_only_park(
+        {"kv_transfer_params": {"prefix_cache_hit_tokens": 0}},
+        enable_chunked_prefill=True,
+        max_num_batched_tokens=14,
+    )
+    assert (r, seq.num_prompt_tokens) == (24, 48)
+    sched.finished_recving_kv_req_ids.append(seq.id)
+    assert int(sched.schedule()[0].context_lens[0]) == end
 
 
 def test_an_abort_after_a_failed_load_and_repark_waits_for_the_new_load():
