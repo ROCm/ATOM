@@ -715,6 +715,7 @@ def start_engine(monkeypatch):
     constructor. A worker is a thread here, without what sets its process up, and
     only the side channel has sockets."""
     rpcs, replies, sides = (queue.Queue(), queue.Queue()), queue.Queue(), []
+    replies.get = partial(replies.get, timeout=5)  # no monitor reports a dead rank
 
     def started(side):
         side.still_running = True
@@ -763,49 +764,47 @@ def start_engine(monkeypatch):
 
 def test_a_rank_ends_the_forward_that_rank_0_has_replied_for_first(start_engine, waits):
     """Rank 0 replies for its TP group. A load sent then may go into a block or a slot
-    that the forward uses, and on a rank that still launches it nothing says so yet."""
+    that the forward uses, and on a rank that still launches it nothing says so yet.
+    The load is sent while the next forward is awaited, and runs beside that one."""
     ran, go_on = (queue.Queue(), queue.Queue()), threading.Event()
 
     def runner(rank, _config):
-        def forward():
-            assert rank == 0 or go_on.wait(5)
-            ran[rank].put("forward")
+        loaded = threading.Event()
+
+        def forward(batch):
+            if batch == "second":
+                loaded.wait(5)
+            elif rank == 1:
+                go_on.wait(5)
+            ran[rank].put(batch)
             return "reply"
+
+        def load(meta):
+            ran[rank].put(meta)
+            loaded.set()
 
         return SimpleNamespace(
             still_running=True,
             get_num_blocks=lambda: "reply",
             dummy_execution=lambda: "reply",
             forward=forward,
-            process_kvconnector_output=ran[rank].put,
+            process_kvconnector_output=load,
         )
 
     mgr = start_engine(runner)[0]
-    for rpc in ("get_num_blocks", "dummy_execution", "forward"):  # two forwards
-        mgr.call_func(rpc, wait_out=True)
-    mgr.side_channel.send("load")
-    assert [ran[0].get(timeout=5) for _ in range(2)] == ["forward", "load"]
+    for rpc in (["get_num_blocks"], ["dummy_execution"], ["forward", "first"]):
+        mgr.call_func(*rpc, wait_out=True)
+    mgr.while_forward = lambda: mgr.side_channel.send("load")
+    mgr.wake()  # runs the pass before the second reply is read
+    mgr.call_func("forward", "second", wait_out=True)
+    order = ["first", "load", "second"]
+    assert [ran[0].get(timeout=5) for _ in order] == order
     assert waits.wait(5) and ran[1].empty()
     go_on.set()
-    assert [ran[1].get(timeout=5) for _ in range(2)] == ["forward", "load"]
+    assert [ran[1].get(timeout=5) for _ in order] == order
     mgr.call_func("exit")
     mgr.exit()
     assert all(sock.closed for sock in mgr.side_channel.sockets)
-
-
-def test_a_load_sent_while_a_forward_is_awaited_does_not_wait_for_it(start_engine):
-    def runner(_rank, _config):
-        loaded = threading.Event()
-        return SimpleNamespace(
-            still_running=True,
-            forward=lambda: loaded.wait(5),
-            process_kvconnector_output=lambda _meta: loaded.set(),
-        )
-
-    mgr = start_engine(runner)[0]
-    mgr.while_forward = lambda: mgr.side_channel.send("load")
-    mgr.wake()  # runs the pass before the reply is read
-    assert mgr.call_func("forward", wait_out=True)
 
 
 def test_without_the_switch_there_is_no_side_channel(start_engine, monkeypatch):
