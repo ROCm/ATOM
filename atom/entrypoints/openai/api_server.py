@@ -1223,7 +1223,7 @@ EARLY_HANDOFF_VERSION = 1
 _early_handoff_endpoint_cache: list[dict[str, Any] | None] = []
 _early_answer_listener: list[EarlyAnswerListener] = []
 _early_answer_listener_lock = threading.Lock()
-# The token-queue item `_early_answers` posts when P schedules the request.
+# The token-queue item `_early_answers` posts when the answer is due.
 _EARLY_SCHEDULED = "pd_early_scheduled"
 
 
@@ -1274,7 +1274,7 @@ def _early_handoff_endpoint() -> dict[str, Any] | None:
 
 
 def _early_answers() -> EarlyAnswerListener:
-    """Where P's scheduler connectors say an early request was scheduled;
+    """Where P's scheduler connectors say an early request's answer is due;
     bound on first use (an early request implies `_early_handoff_endpoint`)."""
     if not _early_answer_listener:
         # The HTTP routes' loop and the gRPC server's thread both get here: bound once.
@@ -1385,8 +1385,8 @@ def _prefill_succeeded(finish_reason: str | None) -> bool:
 
 
 async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) -> None:
-    """Hold the early answer until P's scheduler schedules the request's
-    prefill (`_early_answers` posts `_EARLY_SCHEDULED`). A request that ends
+    """Hold the early answer until P's scheduler says it is due
+    (`_early_answers` posts `_EARLY_SCHEDULED`). A request that ends
     first and handed its KV off was scheduled, its notice still on the way:
     answer it, and line 2 follows at once. One that ends otherwise was not
     prefilled to the point of the answer (with

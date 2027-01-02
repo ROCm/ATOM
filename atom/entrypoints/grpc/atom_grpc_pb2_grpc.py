@@ -101,7 +101,8 @@ class AtomEngineServicer(object):
         sibling. An error, when there is one, is the last message. An unstreamed prefill
         asked for an early handoff (kv_transfer_params.early_handoff) answers twice: a
         chunk with its handoff (kv_transfer_params_json) once P's scheduler schedules the
-        prefill, then its complete, or an error, when the prefill ends. The Session answers such
+        prefill or, with ATOM_PD_EARLY_HANDOFF_LAST_PASS, once the end of the prompt is
+        near, then its complete, or an error, when the prefill ends. The Session answers such
         a request the same way; a streamed Generate takes no early handoff.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)

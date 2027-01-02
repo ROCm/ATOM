@@ -1172,9 +1172,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         ATOM_PD_EARLY_HANDOFF_LAST_PASS hand over the requests whose prompt the batch
         ends instead, each answered then or some passes later (`_note_last_passes`).
 
-        Allocation has already charged pins and protected the source, even
-        for an early Store load on a HOLD tick. Empty/zero-work ticks expose
-        no request to D and start no admission or lookup timeout.
+        Without that setting allocation has already charged pins and protected
+        the source, even for an early Store load on a HOLD tick. Empty/zero-work
+        ticks expose no request to D and start no admission or lookup timeout.
         """
         if self._last_pass_ahead is not None:
             self._note_last_passes(scheduled_seqs, num_scheduled_tokens)
