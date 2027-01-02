@@ -232,7 +232,7 @@ pub struct CliArgs {
     #[arg(
         long,
         default_value = "cache_aware",
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load", "share_cache"],
         help_heading = "Routing Policy"
     )]
     pub policy: String,
@@ -283,6 +283,25 @@ pub struct CliArgs {
     /// --dp-sticky-rebalance-factor before the session moves
     #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
     pub dp_sticky_rebalance_slack: u64,
+
+    /// Tokens the share_cache policy charges per in-flight request; keep it equal to
+    /// the engine's ATOM_DP_LB_REQ_EQUIV
+    #[arg(long, default_value_t = 512, help_heading = "Routing Policy")]
+    pub share_cache_request_token_equivalent: u64,
+
+    /// Chunk size, in tokens, of the store the share_cache policy's workers share (the
+    /// engines' mooncake_store.chunk_tokens); 0 if they share no store
+    #[arg(long, default_value_t = 256, help_heading = "Routing Policy")]
+    pub share_cache_store_chunk_tokens: usize,
+
+    /// The fewest tokens an engine loads from that store rather than recomputes
+    #[arg(long, default_value_t = 512, help_heading = "Routing Policy")]
+    pub share_cache_store_min_load_tokens: usize,
+
+    /// Tokens per block of the share_cache policy's prefix record: the engines' prefix
+    /// cache hash block (KV cache block size times the DCP world size)
+    #[arg(long, default_value_t = 16, help_heading = "Routing Policy")]
+    pub share_cache_block_tokens: usize,
 
     /// What least_load compares first: `tokens` (the prompt tokens charged to a
     /// worker's decode plus the request-equivalent per in-flight request, the
@@ -409,7 +428,7 @@ pub struct CliArgs {
     /// Specific policy for prefill nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load", "share_cache"],
         help_heading = "PD Disaggregation"
     )]
     pub prefill_policy: Option<String>,
@@ -417,7 +436,7 @@ pub struct CliArgs {
     /// Specific policy for decode nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load", "share_cache"],
         help_heading = "PD Disaggregation"
     )]
     pub decode_policy: Option<String>,
@@ -736,6 +755,12 @@ impl CliArgs {
             "least_load" => PolicyConfig::LeastLoad {
                 request_token_equivalent: self.agentic_request_token_equivalent,
                 order: self.least_load_order,
+            },
+            "share_cache" => PolicyConfig::ShareCache {
+                request_token_equivalent: self.share_cache_request_token_equivalent,
+                store_chunk_tokens: self.share_cache_store_chunk_tokens,
+                store_min_load_tokens: self.share_cache_store_min_load_tokens,
+                block_tokens: self.share_cache_block_tokens,
             },
             _ => PolicyConfig::RoundRobin,
         }
@@ -1583,6 +1608,25 @@ mod tests {
             "atomesh --pd-disaggregation --decode-policy least_load --least-load-order rows";
         assert!(Cli::try_parse_from(flags.split_whitespace()).is_err());
     }
+
+    #[test]
+    fn cli_accepts_share_cache_with_its_store() {
+        let flags = "atomesh --pd-disaggregation --prefill-policy share_cache \
+                     --share-cache-request-token-equivalent 64 \
+                     --share-cache-store-chunk-tokens 128 \
+                     --share-cache-store-min-load-tokens 256 \
+                     --share-cache-block-tokens 128";
+        let cli = Cli::try_parse_from(flags.split_whitespace());
+        let args = cli.expect("share_cache is a prefill policy").router_args;
+        let expected = PolicyConfig::ShareCache {
+            request_token_equivalent: 64,
+            store_chunk_tokens: 128,
+            store_min_load_tokens: 256,
+            block_tokens: 128,
+        };
+        let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
+        assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
+    }
 }
 
 impl Default for CliArgs {
@@ -1609,6 +1653,10 @@ impl Default for CliArgs {
             least_load_order: LeastLoadOrder::Tokens,
             dp_sticky_migrate_gap: None,
             dp_sticky_migrate_prefix_tokens: None,
+            share_cache_request_token_equivalent: 512,
+            share_cache_store_chunk_tokens: 256,
+            share_cache_store_min_load_tokens: 512,
+            share_cache_block_tokens: 16,
             dp_aware: false,
             dp_aware_pools: Vec::new(),
             kv_events: false,
