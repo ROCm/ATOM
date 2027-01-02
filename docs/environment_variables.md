@@ -919,7 +919,7 @@ use different `group`s.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_SHUTDOWN_TIMEOUT_S** | float | 5 | Seconds that shutdown waits for child processes to exit on their own before terminating them (SIGTERM, then SIGKILL): the server process waits this long for its EngineCores, and each EngineCore for its ModelRunner workers. All the children of one process share the same deadline. Must be finite and positive. Raise it when workers need longer to finish on exit, for example to write a profiler's output (`rocprofv3` writing a thread trace can take minutes). Set it before starting the server; every process reads it. |
+| **ATOM_SHUTDOWN_TIMEOUT_S** | float | 5 | Seconds that shutdown waits for child processes to exit on their own before terminating them (SIGTERM, then SIGKILL): the server process waits this long for its EngineCores, and each EngineCore for its ModelRunner workers. When an engine that the others cannot run without dies (pipeline parallelism, data parallelism whose ranks step together, DWDP, the intra-GPU prefill/decode pair), the server also terminates any other EngineCore still running this long after it sent them SHUTDOWN. Under data parallelism across nodes, this watch and this termination cover only the EngineCores on the coordinator's node. All the children of one process share the same deadline. Must be finite and positive. Raise it when workers need longer to finish on exit, for example to write a profiler's output (`rocprofv3` writing a thread trace can take minutes). Set it before starting the server; every process reads it. |
 
 ## Profiling & debugging
 

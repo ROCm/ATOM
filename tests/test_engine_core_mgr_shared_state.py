@@ -18,11 +18,15 @@ thread reads off `self`, both managers must provide.
 """
 
 import ast
+import os
 import pathlib
 import pickle
+import signal
+import time
 import unittest
 import uuid
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import zmq
@@ -55,8 +59,8 @@ def _self_attributes_read_by(func_name: str) -> set[str]:
     raise AssertionError(f"{func_name} not found in {SOURCE}")
 
 
-def _calls_shared_initialiser(cls) -> bool:
-    """Whether `cls.__init__` routes through `_init_shared_state`."""
+def _calls_shared_initialiser(cls, method="_init_shared_state") -> bool:
+    """Whether `cls.__init__` calls `method` (by default `_init_shared_state`)."""
     for node in ast.walk(TREE):
         if isinstance(node, ast.ClassDef) and node.name == cls.__name__:
             for fn in node.body:
@@ -64,7 +68,7 @@ def _calls_shared_initialiser(cls) -> bool:
                     return any(
                         isinstance(c, ast.Call)
                         and isinstance(c.func, ast.Attribute)
-                        and c.func.attr == "_init_shared_state"
+                        and c.func.attr == method
                         for c in ast.walk(fn)
                     )
     raise AssertionError(f"{cls.__name__}.__init__ not found")
@@ -82,6 +86,8 @@ def _bare_manager(cls, **kwargs):
             asyncio_mode=kwargs.get("asyncio_mode", False),
             kv_events_config=KVEventsConfig(),
             enable_dwdp=kwargs.get("enable_dwdp", False),
+            pipeline_parallel_size=kwargs.get("pp", 1),
+            parallel_config=SimpleNamespace(data_parallel_size=kwargs.get("dp", 1)),
         ),
         label=cls.__name__,
         local_engine_count=kwargs.get("local_engine_count", 2),
@@ -212,15 +218,54 @@ class OutputThreadStateTest(unittest.TestCase):
 
 class RankDeathTest(unittest.TestCase):
     """One engine's death stops only that engine -- except under DWDP, where
-    every engine reads the others' experts and all of them must stop."""
+    every engine reads the others' memory, under pipeline parallelism, where
+    no stage runs without the others, under lockstep data parallelism, where
+    every rank enters a collective each step, and in the prefill/decode pair:
+    there all of them must stop."""
 
-    def _manager(self, enable_dwdp):
-        mgr = _bare_manager(CoreManager, local_engine_count=4, enable_dwdp=enable_dwdp)
+    def _manager(self, enable_dwdp, pp=1, cls=CoreManager, engines=4, dp=1):
+        mgr = _bare_manager(
+            cls, local_engine_count=engines, enable_dwdp=enable_dwdp, pp=pp, dp=dp
+        )
         self.addCleanup(mgr.ctx.term)
-        mgr.input_sockets = [object()] * 4
+        mgr.input_sockets = [object()] * engines
         stopped = []
         mgr._shutdown_engine_core_rank = stopped.append
         return mgr, stopped
+
+    def _sleepers(self, count, ignore_sigterm=False):
+        """`count` spawned processes, each sleeping once it is up."""
+        import multiprocessing
+
+        ctx = multiprocessing.get_context("spawn")
+        ready = [ctx.Event() for _ in range(count)]
+        # `exec` keeps the child from importing this module (and atom, whose
+        # SIGTERM handler would decide how the child dies).
+        code = (
+            "import signal, time\n"
+            + (
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                if ignore_sigterm
+                else ""
+            )
+            + "ready.set()\n"
+            "time.sleep(60)\n"
+        )
+        procs = [ctx.Process(target=exec, args=(code, {"ready": r})) for r in ready]
+        for proc in procs:
+            proc.start()
+
+        def reap():
+            for proc in procs:
+                try:
+                    proc.kill()
+                    proc.join()
+                except ValueError:  # already released by close()
+                    pass
+
+        self.addCleanup(reap)
+        self.assertTrue(all(r.wait(timeout=60) for r in ready))
+        return procs
 
     def _send_shutdown_from_rank(self, mgr, rank):
         url = f"inproc://rank-death-{uuid.uuid4().hex}"
@@ -237,17 +282,57 @@ class RankDeathTest(unittest.TestCase):
         finally:
             sender.close(linger=0)
 
-    def test_a_rank_that_reports_its_death_stops_every_rank_only_under_dwdp(self):
-        for enable_dwdp, expected in ((False, [2]), (True, [0, 1, 2, 3])):
-            mgr, stopped = self._manager(enable_dwdp)
+    def test_a_rank_that_reports_its_death_stops_every_rank_under_dwdp_or_dp(self):
+        for enable_dwdp, dp, expected in (
+            (False, 1, [2]),
+            (True, 4, [0, 1, 2, 3]),
+            # Lockstep DP: the survivors would wait in a collective forever.
+            (False, 4, [0, 1, 2, 3]),
+        ):
+            mgr, stopped = self._manager(enable_dwdp, dp=dp)
             self._send_shutdown_from_rank(mgr, 2)
             self.assertFalse(mgr.is_healthy())
             self.assertEqual(stopped, expected)
 
+    def test_a_pipeline_stage_that_reports_its_death_stops_every_stage(self):
+        """The head would otherwise wait on batches no stage will finish."""
+        mgr, stopped = self._manager(enable_dwdp=False, pp=4)
+        self._send_shutdown_from_rank(mgr, 2)
+        self.assertFalse(mgr.is_healthy())
+        self.assertEqual(stopped, [0, 1, 2, 3])
+
+    def test_a_dead_prefill_engine_stops_its_decode_engine_too(self):
+        """Decode would otherwise hold its handed-over requests forever."""
+        mgr, stopped = self._manager(
+            enable_dwdp=False, cls=DisaggCoreManager, engines=2
+        )
+        self._send_shutdown_from_rank(mgr, 0)
+        self.assertFalse(mgr.is_healthy())
+        self.assertEqual(stopped, [0, 1])
+
+    def test_the_prefill_decode_pair_arms_the_process_watch(self):
+        self.assertTrue(
+            _calls_shared_initialiser(DisaggCoreManager, "_start_rank_death_watch")
+        )
+
+    def test_a_death_reported_during_close_stops_nothing_more(self):
+        mgr, stopped = self._manager(enable_dwdp=False, pp=4)
+        mgr._closed = True
+        mgr._on_engine_rank_dead(2)
+        self.assertEqual(stopped, [])
+
+    def test_repeated_death_reports_start_one_reaper(self):
+        # Each survivor's SHUTDOWN frame and the process watch report again.
+        mgr, stopped = self._manager(enable_dwdp=False, pp=4)
+        with mock.patch("atom.model_engine.engine_core_mgr.Thread") as thread:
+            for rank in (2, 0, 1, 2):
+                mgr._on_engine_rank_dead(rank)
+        self.assertEqual(thread.call_count, 1)
+        self.assertEqual(stopped, [0, 1, 2, 3])
+
     def test_a_killed_engine_process_stops_every_rank_under_dwdp(self):
         # SIGKILL leaves no SHUTDOWN frame; only the process exit says so.
         import multiprocessing
-        import time
 
         ctx = multiprocessing.get_context("spawn")
         procs = [ctx.Process(target=time.sleep, args=(60,)) for _ in range(4)]
@@ -265,7 +350,62 @@ class RankDeathTest(unittest.TestCase):
         self.assertFalse(mgr.is_healthy())
         self.assertEqual(stopped, [0, 1, 2, 3])
 
-    def test_without_dwdp_no_process_watch_is_started(self):
+    def test_an_engine_that_ignores_shutdown_is_terminated_after_the_grace(self):
+        # e.g. a stage blocked on a send to its dead peer never reads SHUTDOWN.
+        procs = self._sleepers(4)
+        mgr, stopped = self._manager(enable_dwdp=False, pp=4)
+        mgr.engine_core_processes = procs
+        with mock.patch.dict(os.environ, {"ATOM_SHUTDOWN_TIMEOUT_S": "0.2"}):
+            mgr._on_engine_rank_dead(2)
+            mgr._reaper.join(timeout=15)
+        self.assertEqual(stopped, [0, 1, 2, 3])
+        # SIGTERM, not the SIGKILL fallback, stopped these sleepers.
+        self.assertEqual([p.exitcode for p in procs], [-signal.SIGTERM] * 4)
+
+    def test_close_waits_for_the_reaper_before_releasing_the_processes(self):
+        procs = [_StuckEngineProcess(), _StuckEngineProcess()]
+        mgr, _ = self._manager(enable_dwdp=False, pp=2, engines=2)
+        mgr.engine_core_processes = procs
+        with mock.patch.dict(os.environ, {"ATOM_SHUTDOWN_TIMEOUT_S": "1"}):
+            mgr._on_engine_rank_dead(1)  # the reaper now sits in a 1 s join
+        mgr.input_sockets = []  # stand-ins: close() would close them
+        with mock.patch.dict(os.environ, {"ATOM_SHUTDOWN_TIMEOUT_S": "0.1"}):
+            mgr.close()
+        self.assertFalse(mgr._reaper.is_alive())
+        self.assertTrue(all(proc.closed for proc in procs))
+
+    def test_an_engine_that_survives_sigterm_is_killed_after_the_grace(self):
+        # An EngineCore traps SIGTERM (exit() and return); blocked on a dead
+        # peer it would then live on until the server closes.
+        procs = self._sleepers(2, ignore_sigterm=True)
+        mgr, _ = self._manager(enable_dwdp=False, pp=2)
+        mgr.engine_core_processes = procs
+        with mock.patch.dict(os.environ, {"ATOM_SHUTDOWN_TIMEOUT_S": "1"}):
+            mgr._on_engine_rank_dead(1)
+            mgr._reaper.join(timeout=15)
+        self.assertEqual([p.is_alive() for p in procs], [False] * 2)
+
+    def test_the_reaper_stops_once_close_begins(self):
+        """close() joins the processes itself: the reaper neither waits on the
+        rest nor terminates any once `_closed` is set."""
+        for closing_join in (0, 1):  # close() begins during this process's join
+            mgr, _ = self._manager(enable_dwdp=False, pp=2, engines=2)
+            procs = [_StuckEngineProcess(), _StuckEngineProcess()]
+            joins = []
+
+            def join(i, mgr=mgr, joins=joins, closing_join=closing_join):
+                joins.append(i)
+                mgr._closed = mgr._closed or i == closing_join
+
+            for i, proc in enumerate(procs):
+                proc.join = lambda timeout=None, i=i: join(i)
+            mgr.engine_core_processes = procs
+            mgr._on_engine_rank_dead(1)
+            mgr._reaper.join(timeout=15)
+            self.assertEqual(joins, list(range(closing_join + 1)))
+            self.assertEqual([p.alive for p in procs], [True, True])
+
+    def test_without_dwdp_pp_or_dp_no_process_watch_is_started(self):
         import threading
 
         mgr, _ = self._manager(enable_dwdp=False)
@@ -274,6 +414,38 @@ class RankDeathTest(unittest.TestCase):
         self.assertFalse(
             [t for t in threading.enumerate() if t.name.endswith("-rank-death")]
         )
+
+
+class _StuckEngineProcess:
+    """Ignores SHUTDOWN until terminated; `join` blocks for its whole timeout
+    while alive, and a closed handle raises as `multiprocessing` does."""
+
+    pid = 0
+
+    def __init__(self):
+        self.alive, self.closed = True, False
+
+    def _check(self):
+        if self.closed:
+            raise ValueError("process object is closed")
+
+    def is_alive(self):
+        self._check()
+        return self.alive
+
+    def join(self, timeout=None):
+        self._check()
+        if self.alive and timeout:
+            time.sleep(timeout)
+
+    def terminate(self):
+        self._check()
+        self.alive = False
+
+    kill = terminate
+
+    def close(self):
+        self.closed = True
 
 
 class _FakeEngineProcess:
@@ -295,10 +467,14 @@ class _FakeSocket:
         pass
 
 
-@pytest.mark.parametrize("enable_dwdp", [False, True])
-def test_launch_starts_the_rank_death_watch_only_under_dwdp(monkeypatch, enable_dwdp):
+@pytest.mark.parametrize(
+    "enable_dwdp,pp,dp", [(False, 1, 1), (True, 1, 2), (False, 2, 1), (False, 1, 2)]
+)
+def test_launch_starts_the_rank_death_watch_only_under_dwdp_pp_or_dp(
+    monkeypatch, enable_dwdp, pp, dp
+):
     """`CoreManager.__init__` arms the process watch once its engines are up;
-    the watch starts a thread under DWDP only."""
+    the watch starts a thread under DWDP, pipeline or data parallelism only."""
     import torch
 
     from atom.model_engine import engine_core_mgr as ecm
@@ -338,8 +514,8 @@ def test_launch_starts_the_rank_death_watch_only_under_dwdp(monkeypatch, enable_
         lambda self, *a: SimpleNamespace(start=lambda: None),
     )
     config = SimpleNamespace(
-        pipeline_parallel_size=1,
-        parallel_config=SimpleNamespace(is_multinode_dp=False, data_parallel_size=2),
+        pipeline_parallel_size=pp,
+        parallel_config=SimpleNamespace(is_multinode_dp=False, data_parallel_size=dp),
         enable_dp_attention=False,
         is_multinode_tp=False,
         dp_load_balance="round_robin",
@@ -353,9 +529,9 @@ def test_launch_starts_the_rank_death_watch_only_under_dwdp(monkeypatch, enable_
     )
     mgr = CoreManager(config)
     try:
-        assert len(mgr.engine_core_processes) == 2
+        assert len(mgr.engine_core_processes) == 2 * pp
         assert [n for n in started if n.endswith("-rank-death")] == (
-            ["Engine Core Mgr-rank-death"] if enable_dwdp else []
+            ["Engine Core Mgr-rank-death"] if enable_dwdp or pp > 1 or dp > 1 else []
         )
     finally:
         mgr._finalizer.detach()
