@@ -141,6 +141,17 @@ def test_a_registered_layer_is_freed_with_its_model():
     assert gone() is None
 
 
+def test_nodes_of_different_sizes_are_refused_on_every_rank():
+    live = eplb.ExpertLocationMetadata.from_trivial(
+        num_layers=1, num_logical_experts=8, ep_size=8, ep_rank=5
+    )
+    others = torch.tensor([2, 2, 2, 2, 4, 0, 4, 4])
+    monitor = SimpleNamespace(all_reduce_counts=lambda mine: mine + others)
+    policy = eplb.make_placement_policy("node_swap")
+    with _config(4), pytest.raises(RuntimeError, match=r"\[2, 2, 2, 2, 4, 4, 4, 4\]"):
+        policy.start(monitor, live)
+
+
 @pytest.mark.parametrize("policy", ["naive", "biased", "swap"])
 def test_another_policy_refuses_the_layers_of_an_own_launch(policy):
     layer = _Layer(1, 0, 32)

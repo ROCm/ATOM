@@ -94,6 +94,21 @@ class NodeSwapPolicy(PlacementPolicy):
                 "ATOM_EPLB_DECODE_STATS=1"
             )
 
+    def start(self, monitor: Any, live: Any) -> None:
+        """Refuse nodes of different sizes, on every rank: one rank plans a layer,
+        and takes all nodes to be of its own's size."""
+        local = get_current_atom_config().parallel_config.data_parallel_size_local
+        sizes = torch.zeros(
+            live.ep_size, dtype=torch.int64, device=live.logical_to_physical_map.device
+        )
+        sizes[live.ep_rank] = local
+        sizes = monitor.all_reduce_counts(sizes).tolist()
+        if len(set(sizes)) > 1:
+            raise RuntimeError(
+                "EPLB placement_policy 'node_swap' needs nodes of the same size; the "
+                f"ranks' nodes have {sizes} ranks"
+            )
+
     def plan(self, monitor: Any, ctx: PlanContext) -> PlacementPlan | None:
         live = ctx.live
         load = monitor.dump_global_logical_load().cpu().numpy()

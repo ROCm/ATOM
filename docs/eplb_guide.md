@@ -121,6 +121,10 @@ refuses the other policies) and needs no all-to-all backend for it. The extensio
   starts;
 - takes the routes of `quant_method.select_experts` (`place_experts` would map
   and count them). A padding row's routes are -1: the launch neither runs nor
+  counts them. Where the layout routes the fused shared experts too
+  (`layer.expert_layout.shared_is_routed`) they are not among these routes: the
+  launch adds them to every row that is no padding, at their logical ids, which
+  follow the routed experts', with the weight `layer.shared_expert_weight`, and
   counts them;
 - reads the tables of `eplb_route_tables(layer, device)`. The launch puts an
   expert on the slot in its row of `l2p`; with `n` slots a rank, rank `r` holds
