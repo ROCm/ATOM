@@ -351,6 +351,20 @@ fn media_digest(kind: &str, url: &str) -> String {
     )
 }
 
+/// Whether the engine's request model reads `value` as true in a field it types as a
+/// bool: `true`, the number 1, or one of the strings it takes for true, in any case.
+/// Every other value it reads as false, or refuses the request for.
+fn reads_as_true(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Bool(set) => *set,
+        serde_json::Value::Number(number) => number.as_f64() == Some(1.0),
+        serde_json::Value::String(text) => ["true", "1", "yes", "on", "t", "y"]
+            .iter()
+            .any(|set| text.eq_ignore_ascii_case(set)),
+        _ => false,
+    }
+}
+
 /// What an engine's prefix cache is to a request whose `cache_salt` is `cache_salt`,
 /// which the engine reads cached blocks for or not, and the salt's digest
 /// ([`PrefixCacheUse::salt_digest`]): salted where it is a string that is not empty, as
@@ -607,8 +621,9 @@ impl ParsedInference {
     /// `prompt_logprobs`; with a chat's `echo`, under which the chat's `top_logprobs` is
     /// its prompt's too (0 where left out, and in `8a13616` where null; 0.31.0 keeps a
     /// null, and such a chat is taken as unread for both); or with a completion's `echo`
-    /// and `logprobs`. `echo` is set unless false or null, as the engine reads it. A
-    /// request that is both is both: the blocks its engine then holds are its salt's, so
+    /// and `logprobs`. `echo` is set where the engine reads it as true
+    /// ([`reads_as_true`]), which a 0 or a `"false"` is not. A request that is both is
+    /// both: the blocks its engine then holds are its salt's, so
     /// its digest is returned for it too. The body is read as sent: the typed chat keeps
     /// neither the salt nor `prompt_logprobs` nor `echo`. Of a field the body gives more
     /// than once, which the typed request accepts, the last counts
@@ -626,10 +641,7 @@ impl ParsedInference {
         };
         let fields = serde_json::from_slice::<VllmCacheFields>(body)
             .unwrap_or_else(|_| VllmCacheFields::last_given(body));
-        let echo = !matches!(
-            fields.echo,
-            serde_json::Value::Null | serde_json::Value::Bool(false)
-        );
+        let echo = reads_as_true(&fields.echo);
         let is_read =
             fields.prompt_logprobs.is_null() && !(echo && (chat || !fields.logprobs.is_null()));
         prefix_cache_use(&fields.cache_salt, is_read)
@@ -1027,9 +1039,13 @@ mod tests {
             (chats, chat(r#","cache_salt":"tenant-a""#), Salted),
             (chats, chat(r#","cache_salt":"""#), ByTokens),
             // Prompt logprobs are asked for with 0 of them too. A chat's `echo` is set by
-            // whatever is not false or null; a completion's takes its `logprobs` too.
+            // what the engine reads as true, so not by a 0 or a "false"; a completion's
+            // takes its `logprobs` too.
             (chats, chat(r#","prompt_logprobs":0"#), Unread),
             (chats, chat(r#","echo":1"#), Unread),
+            (chats, chat(r#","echo":"Yes""#), Unread),
+            (chats, chat(r#","echo":0"#), ByTokens),
+            (chats, chat(r#","echo":"false""#), ByTokens),
             (completions, completion(r#","echo":true"#), ByTokens),
             (completions, echoed, Unread),
             // Both, with a salt and prompt logprobs.
@@ -1045,8 +1061,11 @@ mod tests {
             assert_eq!(salt.is_some(), prefix_cache.is_salted(), "{body}");
         }
         // The digest is the salt's, read or not; of a salt given twice, the last counts.
+        // It is as long as what a policy takes off the front of a salted text.
         let digest = |fields: &str| told(chats, &chat(fields)).1;
-        let salt_a = Some(PrefixCacheUse::salt_digest("tenant-a"));
+        let digest_a = PrefixCacheUse::salt_digest("tenant-a");
+        assert_eq!(digest_a.len(), PrefixCacheUse::SALT_DIGEST_CHAR_COUNT);
+        let salt_a = Some(digest_a);
         assert_eq!(digest(both), salt_a);
         let repeated = digest(r#","cache_salt":"tenant-b","cache_salt":"tenant-a""#);
         assert_eq!(repeated, salt_a);
