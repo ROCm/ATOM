@@ -11,10 +11,6 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from types import SimpleNamespace
-
-import pytest
-from aiter_stub import atom_under_stubs
 
 MODEL_RUNNER = Path(__file__).resolve().parents[1] / "atom/model_engine/model_runner.py"
 EAGLE_PROPOSER = (
@@ -248,42 +244,3 @@ def test_a_served_steps_spec_counts_share_the_status_mirror():
         "mirror[0][:2]",
         "mirror[1]",
     ]
-
-
-@pytest.mark.parametrize(
-    "stages, lead, waits",
-    [(8, 1, [None, 0, 1, 2]), (8, 3, [None, None, None, 0]), (8, 0, []), (1, 1, [])],
-)
-def test_a_stage_launches_no_further_ahead_than_the_lead(
-    monkeypatch, stages, lead, waits
-):
-    """Forward N waits until the GPU has begun forward N - lead, ahead of its host
-    writes, and marks its own beginning behind its uploads."""
-    log = []
-
-    def event():
-        marks = [None]
-        return SimpleNamespace(
-            record=lambda: (marks.append(now), log.append("mark")),
-            synchronize=lambda: log.append(("wait", marks[-1])),
-        )
-
-    monkeypatch.setenv("ATOM_PP_LAUNCH_LEAD", str(lead))
-    with atom_under_stubs() as load:
-        cls = load("atom.model_engine.model_runner").ModelRunner
-        monkeypatch.setattr("torch.cuda.Event", event)
-        runner = cls.__new__(cls)
-        runner.config = SimpleNamespace(pipeline_parallel_size=stages)
-        runner.enforce_eager, runner.forward_vars = True, {}
-        runner.h2d_owner = SimpleNamespace(
-            begin=lambda: log.append("begin"), finish=lambda: log.append("finish")
-        )
-        runner._init_forward_vars_ring()
-        for now in range(4):
-            runner._gate_staging_reuse()
-            runner._mark_staging_h2d_enqueued()
-    step = ["begin", "finish"]
-    if waits:
-        step = ["wait", *step, "mark"]
-    assert [e if isinstance(e, str) else e[0] for e in log] == step * 4
-    assert [e[1] for e in log if not isinstance(e, str)] == waits

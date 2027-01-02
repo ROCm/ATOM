@@ -2028,7 +2028,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         _optional_int_env("ATOM_PP_MAX_INFLIGHT", min_value=0) or 0
     ),
     # Forwards a pipeline stage launches ahead of the one its GPU has begun
-    # (`ModelRunner._gate_staging_reuse`). 0 (default): what its slots allow, one fewer
+    # (`pp_launch_lead.py`). 0 (default): what its slots allow, one fewer
     # than the stages.
     "ATOM_PP_LAUNCH_LEAD": lambda: (
         _optional_int_env("ATOM_PP_LAUNCH_LEAD", min_value=0) or 0
