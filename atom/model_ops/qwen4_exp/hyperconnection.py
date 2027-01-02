@@ -68,6 +68,35 @@ logger = logging.getLogger("atom")
 
 
 @functools.cache
+def _aiter_gr():
+    """aiter's FlyDSL gated-residual op, if it takes packed decode weights."""
+    try:
+        from aiter.ops.flydsl.kernels import hyper_connection_gated_residual as gr
+    except ImportError:
+        return None
+    return gr if hasattr(gr, "pack_gr_decode_weights") else None
+
+
+@functools.cache
+def _aiter_gr_fits(hidden_size: int, hc_count: int, hc_lowrank: int) -> bool:
+    """Whether aiter's op covers this geometry here. Its split-K decode path
+    is routed on 80-CU gfx942 (MI308X) only."""
+    if torch.version.hip is None or not torch.cuda.is_available():
+        return False
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+
+    return (
+        get_gfx() == "gfx942"
+        and get_cu_num() == 80
+        and hc_count in (1, 2, 4)
+        and hidden_size % 512 == 0
+        and hc_lowrank % 32 == 0
+        and 0 < hc_lowrank <= 512
+        and _aiter_gr() is not None
+    )
+
+
+@functools.cache
 def _mfma_target() -> bool:
     """Whether this process may build MFMA mixes: the switch and the arch,
     read once (`hc_mfma` is compiled for gfx950)."""
@@ -81,6 +110,21 @@ def _log_no_row_kernel(hidden_size: int, hc_count: int) -> None:
         "small batches take norm + GEMMs",
         hc_count,
         hidden_size,
+    )
+
+
+@functools.cache
+def _log_aiter_hc(on: bool, hidden_size: int, hc_count: int, hc_lowrank: int) -> None:
+    logger.info(
+        "Hyper-connection of %d x %d, low rank %d: aiter gated-residual mix %s",
+        hc_count,
+        hidden_size,
+        hc_lowrank,
+        (
+            f"up to {envs.ATOM_QWEN4_EXP_AITER_HC_ROWS} rows"
+            if on
+            else "off (needs 80-CU gfx942, this geometry and pack_gr_decode_weights)"
+        ),
     )
 
 
@@ -134,6 +178,13 @@ class Qwen4ExpHyperConnection(nn.Module):
         self.rows_max = HC_ROWS_MAX if self.row_chunks else 0
         if not self.row_chunks:
             _log_no_row_kernel(hidden_size, hc_count)
+        # (rows_max, aiter_rows_max] take aiter's op; see `_mix_aiter`.
+        rows = envs.ATOM_QWEN4_EXP_AITER_HC_ROWS
+        fits = rows and _aiter_gr_fits(hidden_size, hc_count, hc_lowrank)
+        self.aiter_rows_max = rows if fits else 0
+        if rows:
+            _log_aiter_hc(bool(fits), hidden_size, hc_count, hc_lowrank)
+        self.aiter_weights = None
         # The MFMA mix's weights (`process_weights_after_loading`), and the
         # most tokens `_mix_fused` routes off the norm + GEMMs (`_bind_route`).
         self._mfma = None
@@ -227,12 +278,37 @@ class Qwen4ExpHyperConnection(nn.Module):
         self.fused_w_cat = torch.cat(parts, 0).contiguous()
         self._bind_fused_rows(rank)
         self.fused_rank = rank
+        if self.aiter_rows_max and fused.dtype == torch.bfloat16:
+            # ~15 MB at hidden 2048: the op reads only these.
+            self.aiter_weights = self._aiter_copies()
         self._bind_route()
+
+    def _aiter_copies(self):
+        """aiter's op weights: the folded merged `[down | inject]` weight, and
+        its MFMA-packed copies with the up weight's."""
+        gr = _aiter_gr()
+        inject = self.block_inject_weight
+        folded = gr.fold_norm_weight(
+            gr.merge_gr_two_stage_weight(
+                self.input_mix_weight_down.weight,
+                None if inject is None else inject.weight,
+                self.hc_count,
+            ),
+            self.hc_norm.weight,
+            self.hc_count,
+        )
+        packed = gr.pack_gr_decode_weights(
+            folded, self.input_mix_weight_up.weight, self.hc_count
+        )
+        return folded, packed
 
     def _bind_route(self) -> None:
         """The route of a mix by its token count, set once at load:
 
         - 1 .. `rows_max` (2; 0 without row kernels): `hc_rows`.
+        - `rows_max` + 1 .. `aiter_rows_max` (ATOM_QWEN4_EXP_AITER_HC_ROWS) on
+          80-CU gfx942 with aiter's packed weights: aiter's gated-residual op
+          (`_mix_aiter`), eager or graph, set in `__init__`.
         - `rows_max` + 1 .. `HC_MFMA_ROWS_MAX` (36): `hc_mfma` in CUDA-graph
           forwards, for a hyper-connection built with `_mfma`; eager forwards
           take the norm + GEMMs.
@@ -285,6 +361,15 @@ class Qwen4ExpHyperConnection(nn.Module):
         mfma = self._mfma
         if mfma is not None and mfma.hc_norm.weight is not None:
             mfma.hc_norm.weight.copy_(self.hc_norm.weight.data)
+        if self.aiter_weights is not None:
+            # aiter's copies too, where its captured mixes read them.
+            (folded, packed), (new_folded, new_packed) = (
+                self.aiter_weights,
+                self._aiter_copies(),
+            )
+            folded.copy_(new_folded)
+            for old, new in zip(packed, new_packed):
+                old.copy_(new)
 
     post_load = after_weight_update
 
@@ -355,6 +440,13 @@ class Qwen4ExpHyperConnection(nn.Module):
 
     def _mix_fused(self, hyper_input, pending, quant_dtype, h_out=None, mixed_out=None):
         block_out, raw_prev = pending if pending is not None else (None, None)
+        if (
+            self.aiter_weights is not None
+            and self.rows_max < hyper_input.shape[0] <= self.aiter_rows_max
+            and h_out is None
+            and mixed_out is None
+        ):
+            return self._mix_aiter(hyper_input, block_out, raw_prev)
         has_inject = self.block_inject_weight is not None
         w_up = self.input_mix_weight_up.weight
         eps = self.hc_norm.variance_epsilon
@@ -416,6 +508,30 @@ class Qwen4ExpHyperConnection(nn.Module):
             quantized = (mixed_q, mixed_scale)
         raw = d[:, rank : rank + self.hc_count] if has_inject else None
         return mixed, quantized, (h, raw)
+
+    def _mix_aiter(self, hyper_input, block_out, raw_prev):
+        """`_mix_fused` as aiter's gated-residual op: the pending combine, norm,
+        both low-rank GEMMs and the gated mean in two or three launches. The
+        consumer quantizes the mixed activation itself."""
+        gr = _aiter_gr()
+        folded, packed = self.aiter_weights
+        inject = self.block_inject_weight
+        args = (
+            self.hc_norm.weight,
+            self.input_mix_weight_down.weight,
+            self.input_mix_weight_up.weight,
+            None if inject is None else inject.weight,
+            self.hc_count,
+            self.hc_norm.variance_epsilon,
+        )
+        kwargs = {"w_down_merged": folded, "fold_w": True, "packed_weights": packed}
+        if block_out is None:
+            h, mixed, raw = gr.flydsl_gr_two_stage_mix(hyper_input, *args, **kwargs)
+        else:
+            h, mixed, raw = gr.flydsl_gr_two_stage_combine_and_mix(
+                hyper_input, block_out.contiguous(), raw_prev, *args, **kwargs
+            )
+        return mixed, None, (h, raw)
 
     def _mix_mfma(self, hyper_input, pending):
         from atom.model_ops.qwen4_exp.ops import hc_mfma
