@@ -644,6 +644,8 @@ def test_context_cap_counts_cached_prefixes(monkeypatch, seq_factory):
     bm.allocate(before)
     bm.hash_blocks(before, 316)
     first, cached = _prompts(sched, seq_factory, 100, 320)
+    probe = sched._probe_local_prefill_work(sched._prefill_limits())
+    assert probe == (True, 104, 1, False)
     assert _capped_step(sched) == [first]
     assert _capped_step(sched) == [cached] and cached.prefix_cache_hit_tokens == 316
 
@@ -758,15 +760,21 @@ def test_no_tokens_are_kept_for_a_head_the_context_cap_leaves_out(
     # Chunks of 40: the hit's ends at 80 and the long prompt's at 296, so all fit.
     sched.long_prefill_token_threshold = 40
     assert _reserve(sched, 256) == 40
-    # Without that, a long hit's first chunk is a step at most: 512 + 296 + 60.
-    monkeypatch.setenv(CAP, "868")
-    sched = _sched(256, reserve=128)
-    (long,) = _prompts(sched, seq_factory, 2000)
-    assert _capped_step(sched) == [long]
-    hit, _ = _prompts(sched, seq_factory, 1000, 60)
-    sched.block_manager.can_allocate_memoized = lambda seq: 10
-    hit.offload_joint.kv_prefix_tokens = 900
-    assert _reserve(sched, 256) == 20
+    # Without that, a long hit's first chunk is a step at most, from where it starts:
+    # 512 + 296 + 60. Behind another head both count: 512 + 64 + 80.
+    for cap, lengths, kept in (
+        (868, (1000, 60), 20),
+        (800, (1000, 60), 0),
+        (640, (60, 80, 60), 20),
+    ):
+        monkeypatch.setenv(CAP, str(cap))
+        sched = _sched(256, reserve=128)
+        (long,) = _prompts(sched, seq_factory, 2000)
+        assert _capped_step(sched) == [long]
+        hit = _prompts(sched, seq_factory, *lengths)[-2]
+        sched.block_manager.can_allocate_memoized = lambda seq: 10
+        hit.offload_joint.kv_prefix_tokens = hit.num_tokens - 10
+        assert _reserve(sched, 256) == kept
 
 
 @pytest.mark.parametrize("receives", [True, False])

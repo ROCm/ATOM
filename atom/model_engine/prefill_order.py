@@ -124,7 +124,8 @@ class ShortFirstOrder(ArrivalOrder):
     serves it now, a partial prefill has its own progress.
 
     A step overtakes a request when it gives prefill to a later arrival and
-    none to the request, which had prefill left and could have been admitted.
+    none to the request, which had prefill left and waited for neither KV nor a
+    load.
     A step that gives it prefill, or gives none to anybody after it, does not
     count: a queue of short requests alone never reaches the bound.
 
