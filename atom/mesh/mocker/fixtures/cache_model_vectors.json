@@ -1,0 +1,307 @@
+{
+  "format": 1,
+  "about": "Test vectors of the cache model of the mocker's virtual workers (cache_model.rs). Run each case's steps in order on a fresh model; every `start` step must return its `expect`, in blocks per tier. Blocks of the chain past gpu + group + store are misses. Hashes are unsigned 64-bit integers.",
+  "rules": [
+    "1. A unit has a device tier of `capacity` blocks; a unit without `capacity` has no bound. A block is named by its hash. A request holds every block of its chain on its unit from `start` to `finish`.",
+    "2. `start(request, unit, chain)` first counts the hit. `gpu` is the longest run of blocks, from the first block of the chain, that are all in the unit's device tier. From there on, block by block: a block in the device tier of another unit of the same `group` counts as `group`; otherwise a block in the unit's `lower` tier counts as `store` and becomes that tier's most recently used block; otherwise counting stops, and no later block counts, wherever it is.",
+    "3. Then the request takes hold of the chain. Each block already in the unit's device tier gets one more holder, and is no longer evictable if it was. After that the other blocks are inserted, in chain order. An insertion into a unit at or over its capacity first evicts one block if one is evictable; if none is, the unit goes over its capacity.",
+    "4. `finish(request)` takes the request's hold away, from the last block of the chain to the first. A block left without a holder becomes evictable and joins the end of the unit's eviction queue. Then the unit evicts while it is over its capacity and has an evictable block.",
+    "5. Eviction takes the block at the front of the queue. So blocks leave in the order their last holder finished, and of the blocks one request releases, the last of its chain leaves first.",
+    "6. An evicted block goes to the unit's lower tier, if it names one, as that tier's most recently used block; a lower tier over its capacity drops its least recently used block. Units may name the same lower tier. Without a lower tier the block is gone.",
+    "7. Counting a hit in another unit of the group changes nothing there. Blocks counted as `group` or `store` are inserted into the unit's own device tier like missed ones.",
+    "8. `extend(request, blocks)`: a running request takes hold of more blocks, as in rule 3, and they join the end of its chain. Decode output enters the cache this way (the case marked `optional`), and so do the blocks a request computes (rule 9).",
+    "9. For callers, not the model: rule 3 puts a request's whole chain into the cache at `start`, which is right for a caller without times. A caller that knows when blocks are computed calls `start` with the prefix the request reuses and `extend` with the rest when it exists (a replay of a recorded run: at the request's first token).",
+    "10. For callers: the block that holds the prompt's last token never counts as reused, as an engine computes that token again. The caller leaves it out of the chain it looks up and adds it with `extend`.",
+    "11. For callers: decode output joins a request's chain as the blocks that prompt and answer together fill beyond the prompt's own, (prompt + answer) // block - prompt // block, not answer // block: the answer first completes the block the prompt left partial. The next prompt of the session is cut into blocks from the start of prompt + answer."
+  ],
+  "cases": [
+    {
+      "name": "prefix_and_divergence",
+      "about": "Two chains share a prefix and diverge. A hit is a prefix: blocks after the first missing one do not count. Blocks a running request holds count like any others.",
+      "units": [{"name": "a"}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [11, 12, 13, 14], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [11, 12, 13, 14, 15, 16], "expect": {"gpu": 4, "group": 0, "store": 0}},
+        {"op": "start", "request": "r3", "unit": "a", "chain": [11, 12, 21, 22], "expect": {"gpu": 2, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "finish", "request": "r3"},
+        {"op": "start", "request": "r4", "unit": "a", "chain": [11, 12, 21, 22, 23], "expect": {"gpu": 4, "group": 0, "store": 0}},
+        {"op": "start", "request": "r5", "unit": "a", "chain": [31, 12, 13], "expect": {"gpu": 0, "group": 0, "store": 0}}
+      ]
+    },
+    {
+      "name": "lru_order_follows_finish",
+      "about": "r2 starts after r1 and finishes before it, so r2's blocks leave first. r3 needs two blocks and takes 6 and 5; r1's chain is whole, r2's has lost its tail.",
+      "units": [{"name": "a", "capacity": 6}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [1, 2, 3], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [4, 5, 6], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r3", "unit": "a", "chain": [7, 8], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r3"},
+        {"op": "start", "request": "r4", "unit": "a", "chain": [1, 2, 3], "expect": {"gpu": 3, "group": 0, "store": 0}},
+        {"op": "start", "request": "r5", "unit": "a", "chain": [4, 5, 6], "expect": {"gpu": 1, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r4"},
+        {"op": "finish", "request": "r5"}
+      ]
+    },
+    {
+      "name": "tail_first",
+      "about": "Blocks of a finished request leave from the tail of its chain: one block of room costs block 6, three more cost 6, 5 and 4.",
+      "units": [{"name": "a", "capacity": 6}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [1, 2, 3, 4, 5, 6], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [9], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "start", "request": "r3", "unit": "a", "chain": [1, 2, 3, 4, 5, 6], "expect": {"gpu": 5, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r3"},
+        {"op": "start", "request": "r4", "unit": "a", "chain": [7, 8, 9], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r4"},
+        {"op": "start", "request": "r5", "unit": "a", "chain": [1, 2, 3, 4, 5, 6], "expect": {"gpu": 3, "group": 0, "store": 0}}
+      ]
+    },
+    {
+      "name": "insertion_evicts_at_capacity",
+      "about": "A unit at its capacity evicts before it inserts: r2's one block costs block 2 at once, while r2 is still running.",
+      "units": [{"name": "a", "capacity": 2}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [1, 2], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [3], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "start", "request": "r3", "unit": "a", "chain": [1, 2], "expect": {"gpu": 1, "group": 0, "store": 0}}
+      ]
+    },
+    {
+      "name": "hit_refreshes",
+      "about": "r3 reuses the older chain 1, 2 and finishes after r2, so the room r4 needs comes from 4 and 3.",
+      "units": [{"name": "a", "capacity": 4}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [1, 2], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [3, 4], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "start", "request": "r3", "unit": "a", "chain": [1, 2], "expect": {"gpu": 2, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r3"},
+        {"op": "start", "request": "r4", "unit": "a", "chain": [5, 6], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r4"},
+        {"op": "start", "request": "r5", "unit": "a", "chain": [1, 2], "expect": {"gpu": 2, "group": 0, "store": 0}},
+        {"op": "start", "request": "r6", "unit": "a", "chain": [3, 4], "expect": {"gpu": 0, "group": 0, "store": 0}}
+      ]
+    },
+    {
+      "name": "held_blocks_are_not_evicted",
+      "about": "With every block held the unit goes over its capacity of 4. It shrinks when a request finishes, taking that request's tail, and never a block another request holds.",
+      "units": [{"name": "a", "capacity": 4}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [1, 2, 3], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [4, 5, 6], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "start", "request": "r3", "unit": "a", "chain": [1, 2, 3], "expect": {"gpu": 3, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r3"},
+        {"op": "finish", "request": "r2"},
+        {"op": "start", "request": "r4", "unit": "a", "chain": [4, 5, 6], "expect": {"gpu": 1, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "finish", "request": "r4"},
+        {"op": "start", "request": "r5", "unit": "a", "chain": [1, 2, 3], "expect": {"gpu": 1, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r5"},
+        {"op": "start", "request": "r6", "unit": "a", "chain": [4, 5, 6], "expect": {"gpu": 1, "group": 0, "store": 0}}
+      ]
+    },
+    {
+      "name": "shared_group",
+      "about": "a and b are one group, c is in none. b reuses a's blocks as `group` hits and then holds copies of its own; a sees the blocks b's running request holds.",
+      "units": [
+        {"name": "a", "capacity": 8, "group": "g"},
+        {"name": "b", "capacity": 8, "group": "g"},
+        {"name": "c", "capacity": 8}
+      ],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [1, 2, 3, 4], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "b", "chain": [1, 2, 3, 4, 5], "expect": {"gpu": 0, "group": 4, "store": 0}},
+        {"op": "start", "request": "r3", "unit": "c", "chain": [1, 2, 3], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "finish", "request": "r3"},
+        {"op": "start", "request": "r4", "unit": "b", "chain": [1, 2, 3, 4, 5, 6], "expect": {"gpu": 5, "group": 0, "store": 0}},
+        {"op": "start", "request": "r5", "unit": "a", "chain": [1, 2, 3, 4, 5, 6, 7], "expect": {"gpu": 4, "group": 2, "store": 0}},
+        {"op": "finish", "request": "r4"},
+        {"op": "finish", "request": "r5"}
+      ]
+    },
+    {
+      "name": "groups_are_separate",
+      "about": "a and b are group g, c and d are group h, e is in none. A unit counts `group` hits only in the units of its own group: c does not see a's blocks, b sees a's but not block 4 in c, d sees c's, and e sees nobody's.",
+      "units": [
+        {"name": "a", "capacity": 8, "group": "g"},
+        {"name": "b", "capacity": 8, "group": "g"},
+        {"name": "c", "capacity": 8, "group": "h"},
+        {"name": "d", "capacity": 8, "group": "h"},
+        {"name": "e", "capacity": 8}
+      ],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [1, 2, 3], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "c", "chain": [1, 2, 3, 4], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "start", "request": "r3", "unit": "e", "chain": [1, 2, 3], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "start", "request": "r4", "unit": "b", "chain": [1, 2, 3, 4], "expect": {"gpu": 0, "group": 3, "store": 0}},
+        {"op": "start", "request": "r5", "unit": "d", "chain": [1, 2, 3, 4, 5], "expect": {"gpu": 0, "group": 4, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "finish", "request": "r3"},
+        {"op": "finish", "request": "r4"},
+        {"op": "finish", "request": "r5"},
+        {"op": "start", "request": "r6", "unit": "e", "chain": [1, 2, 3, 4], "expect": {"gpu": 3, "group": 0, "store": 0}}
+      ]
+    },
+    {
+      "name": "group_lookup_leaves_peer_untouched",
+      "about": "b's group hit on 1, 2 does not refresh them in a: the room r4 needs in a still comes from 2 and 1, the blocks released first, and 3, 4 stay.",
+      "units": [
+        {"name": "a", "capacity": 4, "group": "g"},
+        {"name": "b", "capacity": 4, "group": "g"}
+      ],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [1, 2], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [3, 4], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "start", "request": "r3", "unit": "b", "chain": [1, 2], "expect": {"gpu": 0, "group": 2, "store": 0}},
+        {"op": "finish", "request": "r3"},
+        {"op": "start", "request": "r4", "unit": "a", "chain": [5, 6], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r4"},
+        {"op": "start", "request": "r5", "unit": "a", "chain": [3, 4], "expect": {"gpu": 2, "group": 0, "store": 0}},
+        {"op": "start", "request": "r6", "unit": "a", "chain": [1, 2], "expect": {"gpu": 0, "group": 2, "store": 0}},
+        {"op": "finish", "request": "r5"},
+        {"op": "finish", "request": "r6"}
+      ]
+    },
+    {
+      "name": "lower_tier",
+      "about": "Blocks evicted from a fall into s, which holds 6. r3 finds 1, 2, 3 there; loading them pushes 8 to 5 down and block 4, the least recently used of s, out. r5 therefore finds 1, 2, 3 and not 4.",
+      "units": [{"name": "a", "capacity": 4, "lower": "s"}],
+      "lower_tiers": [{"name": "s", "capacity": 6}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [1, 2, 3, 4], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [5, 6, 7, 8], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "start", "request": "r3", "unit": "a", "chain": [1, 2, 3, 9], "expect": {"gpu": 0, "group": 0, "store": 3}},
+        {"op": "finish", "request": "r3"},
+        {"op": "start", "request": "r4", "unit": "a", "chain": [5, 6, 7, 8], "expect": {"gpu": 0, "group": 0, "store": 4}},
+        {"op": "finish", "request": "r4"},
+        {"op": "start", "request": "r5", "unit": "a", "chain": [1, 2, 3, 4], "expect": {"gpu": 0, "group": 0, "store": 3}}
+      ]
+    },
+    {
+      "name": "store_hit_refreshes",
+      "about": "The lower tier holds exactly 2 blocks. b's store hit makes block 1 the most recently used, so the next block falling in pushes block 2 out, not block 1.",
+      "units": [
+        {"name": "a", "capacity": 2, "lower": "s"},
+        {"name": "b", "capacity": 4, "lower": "s"}
+      ],
+      "lower_tiers": [{"name": "s", "capacity": 2}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [1], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [2], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "start", "request": "r3", "unit": "a", "chain": [3, 4], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r3"},
+        {"op": "start", "request": "r4", "unit": "b", "chain": [1], "expect": {"gpu": 0, "group": 0, "store": 1}},
+        {"op": "finish", "request": "r4"},
+        {"op": "start", "request": "r5", "unit": "a", "chain": [5], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r5"},
+        {"op": "start", "request": "r6", "unit": "a", "chain": [1], "expect": {"gpu": 0, "group": 0, "store": 1}},
+        {"op": "finish", "request": "r6"},
+        {"op": "start", "request": "r7", "unit": "b", "chain": [2], "expect": {"gpu": 0, "group": 0, "store": 0}}
+      ]
+    },
+    {
+      "name": "shared_lower_tier",
+      "about": "a and b name the same lower tier and are in no group. b finds what a evicted; block 3 is still in a's device tier, which b does not see. Later a finds block 3 in the tier, put there by b.",
+      "units": [
+        {"name": "a", "capacity": 2, "lower": "s"},
+        {"name": "b", "capacity": 2, "lower": "s"}
+      ],
+      "lower_tiers": [{"name": "s", "capacity": 8}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [1, 2], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [3, 4], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "start", "request": "r3", "unit": "b", "chain": [1, 2, 3], "expect": {"gpu": 0, "group": 0, "store": 2}},
+        {"op": "finish", "request": "r3"},
+        {"op": "start", "request": "r4", "unit": "a", "chain": [1, 2, 3], "expect": {"gpu": 0, "group": 0, "store": 3}}
+      ]
+    },
+    {
+      "name": "tiers_in_order",
+      "about": "One chain through every tier: 1, 2 in a's device tier, 3 and 5 in b's (group), 4 in the lower tier (store), 6 nowhere. Block 7 is in the lower tier but comes after the miss and does not count.",
+      "units": [
+        {"name": "a", "capacity": 2, "group": "g", "lower": "s"},
+        {"name": "b", "capacity": 8, "group": "g"}
+      ],
+      "lower_tiers": [{"name": "s", "capacity": 8}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [4, 7], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [1, 2], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "start", "request": "r3", "unit": "b", "chain": [3, 5], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r3"},
+        {"op": "start", "request": "r4", "unit": "a", "chain": [1, 2, 3, 4, 5, 6, 7], "expect": {"gpu": 2, "group": 2, "store": 1}},
+        {"op": "finish", "request": "r4"}
+      ]
+    },
+    {
+      "name": "u64_hashes",
+      "about": "Hashes above 2^53. A parser that reads them as doubles merges 9007199254740992 with 9007199254740993 and reports a hit of 2 for r2.",
+      "units": [{"name": "a", "capacity": 3}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [9007199254740992, 18446744073709551615], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [9007199254740993, 18446744073709551615], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "start", "request": "r3", "unit": "a", "chain": [9007199254740992, 18446744073709551615, 18446744073709551614], "expect": {"gpu": 2, "group": 0, "store": 0}}
+      ]
+    },
+    {
+      "name": "blocks_added_when_computed",
+      "about": "How a caller that knows when blocks are computed uses the model (rule 9): `start` with the prefix the request reuses, `extend` with the rest once it exists. r1 and r2 want the same prompt and overlap, so r2 starts before r1's blocks exist and reuses nothing; r3 comes after and reuses all three. r4 shows the last block of a prompt left out of what may be reused (rule 10): the caller starts with blocks 1, 2 and adds 3.",
+      "units": [{"name": "a", "capacity": 8}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "extend", "request": "r1", "blocks": [1, 2, 3]},
+        {"op": "finish", "request": "r1"},
+        {"op": "extend", "request": "r2", "blocks": [1, 2, 3]},
+        {"op": "finish", "request": "r2"},
+        {"op": "start", "request": "r3", "unit": "a", "chain": [1, 2, 3], "expect": {"gpu": 3, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r3"},
+        {"op": "start", "request": "r4", "unit": "a", "chain": [1, 2], "expect": {"gpu": 2, "group": 0, "store": 0}},
+        {"op": "extend", "request": "r4", "blocks": [3]},
+        {"op": "finish", "request": "r4"},
+        {"op": "start", "request": "r5", "unit": "a", "chain": [4, 5, 6, 7, 8, 9], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r5"},
+        {"op": "start", "request": "r6", "unit": "a", "chain": [1, 2, 3], "expect": {"gpu": 2, "group": 0, "store": 0}}
+      ]
+    },
+    {
+      "name": "decode_output_extends_chain",
+      "optional": true,
+      "about": "Uses `extend` (rule 8). The blocks r1 adds while it runs join its chain: the next turn reuses them, and they leave from the tail like the rest.",
+      "units": [{"name": "a", "capacity": 6}],
+      "steps": [
+        {"op": "start", "request": "r1", "unit": "a", "chain": [1, 2, 3], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "extend", "request": "r1", "blocks": [4, 5]},
+        {"op": "finish", "request": "r1"},
+        {"op": "start", "request": "r2", "unit": "a", "chain": [1, 2, 3, 4, 5, 6], "expect": {"gpu": 5, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r2"},
+        {"op": "start", "request": "r3", "unit": "a", "chain": [7, 8, 9], "expect": {"gpu": 0, "group": 0, "store": 0}},
+        {"op": "finish", "request": "r3"},
+        {"op": "start", "request": "r4", "unit": "a", "chain": [1, 2, 3, 4], "expect": {"gpu": 3, "group": 0, "store": 0}}
+      ]
+    }
+  ]
+}

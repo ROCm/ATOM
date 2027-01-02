@@ -1,8 +1,11 @@
 use std::{path::PathBuf, time::Duration};
 
 use atomesh_mocker::{
-    MockCase, VirtualRequestMode, VirtualRequestPipeline, VirtualRequestPipelineConfig,
-    VirtualWorkerPool, VirtualWorkerPoolConfig, VirtualWorkerSpec,
+    service_model::{Calibration, Fingerprint},
+    virtual_workers::{engine::DEFAULT_CONTEXT_LENGTH, Backend, PdRole, StepGroup},
+    EngineConfig, KvEventConfig, MockCase, ServiceConfig, VirtualRequestMode,
+    VirtualRequestPipeline, VirtualRequestPipelineConfig, VirtualWorkerPool,
+    VirtualWorkerPoolConfig, VirtualWorkerSpec,
 };
 use clap::{Parser, Subcommand};
 
@@ -77,6 +80,249 @@ struct VirtualWorkersArgs {
     /// Fixture file paths. Workers cycle through these cases.
     #[arg(required = true)]
     fixtures: Vec<PathBuf>,
+
+    /// Serve in cache mode: model the KV cache of each worker, answer every prompt sent
+    /// to an endpoint that has a fixture, and report the prompt tokens reused.
+    #[arg(long, default_value_t = false, help_heading = "Cache model")]
+    cache_model: bool,
+
+    /// Tokens per cache block.
+    #[arg(
+        long,
+        requires = "cache_model",
+        default_value_t = 16,
+        help_heading = "Cache model"
+    )]
+    block_tokens: usize,
+
+    /// Blocks the device tier of each unit (a worker's DP rank) holds; 0 holds every block.
+    #[arg(
+        long,
+        requires = "cache_model",
+        default_value_t = 0,
+        help_heading = "Cache model"
+    )]
+    kv_capacity_blocks: usize,
+
+    /// Blocks the lower tier of each worker holds, which takes what the device tiers of
+    /// its units evict and which all of them read; 0 for no lower tier.
+    #[arg(
+        long,
+        requires = "cache_model",
+        default_value_t = 0,
+        help_heading = "Cache model"
+    )]
+    lower_capacity_blocks: usize,
+
+    /// DP ranks of each worker, each a unit with a cache of its own.
+    #[arg(
+        long,
+        requires = "cache_model",
+        default_value_t = 1,
+        help_heading = "Cache model"
+    )]
+    dp_size: usize,
+
+    /// The DP ranks of a worker are one group: each sees the device tiers of the others.
+    #[arg(
+        long,
+        requires = "cache_model",
+        default_value_t = false,
+        help_heading = "Cache model"
+    )]
+    shared_group: bool,
+
+    /// Tokens of the answer to a request that asks for no number of them.
+    #[arg(
+        long,
+        requires = "cache_model",
+        default_value_t = 16,
+        help_heading = "Cache model"
+    )]
+    output_tokens: usize,
+
+    /// Tokens of a prompt and its answer at most, reported as the workers' context_length:
+    /// a longer prompt is refused, and an answer ends there whatever its request asks for.
+    #[arg(
+        long,
+        requires = "cache_model",
+        default_value_t = DEFAULT_CONTEXT_LENGTH,
+        help_heading = "Cache model"
+    )]
+    context_length: usize,
+
+    /// The tokenizer.json, or the directory of one, the workers name to the router, to
+    /// model the prompts sent as text and the chats, which its template renders.
+    #[arg(long, requires = "cache_model", help_heading = "Cache model")]
+    tokenizer_path: Option<PathBuf>,
+
+    /// The chat template file the router is started with (its --chat-template), which
+    /// renders the chats instead of the tokenizer's own.
+    #[arg(long, requires = "tokenizer_path", help_heading = "Cache model")]
+    chat_template: Option<PathBuf>,
+
+    /// In cache mode, publish every change of a unit's cache as a KV event, as an ATOM
+    /// engine does, at the sources the worker reports at /kv_event_sources.
+    #[arg(
+        long,
+        default_value_t = false,
+        requires = "cache_model",
+        help_heading = "KV events"
+    )]
+    kv_events: bool,
+
+    /// Milliseconds after a change that its batch of KV events is published.
+    #[arg(
+        long,
+        requires = "kv_events",
+        default_value_t = 0,
+        help_heading = "KV events"
+    )]
+    kv_event_delay_ms: u64,
+
+    /// The share of KV event batches lost, 0 to 1. A lost batch takes its sequence
+    /// number, is not sent and cannot be replayed.
+    #[arg(long, requires = "kv_events", default_value_t = 0.0, value_parser = parse_share, help_heading = "KV events")]
+    kv_event_drop_rate: f64,
+
+    /// Decides which KV event batches are lost.
+    #[arg(
+        long,
+        requires = "kv_events",
+        default_value_t = 0,
+        help_heading = "KV events"
+    )]
+    kv_event_seed: u64,
+
+    /// In cache mode, time every request with this calibration table: a request waits for
+    /// a free slot of its unit, prefills the prompt tokens it missed in the unit's steps
+    /// and decodes its answer token by token. Without it a request takes no time.
+    #[arg(long, requires = "cache_model", help_heading = "Service time")]
+    service_calibration: Option<PathBuf>,
+
+    /// Requests a unit runs at once. With --parallelism, --max-num-batched-tokens,
+    /// --block-tokens and the fixture's model it is the serving configuration the workers
+    /// stand for, which the calibration table must have been measured on.
+    #[arg(
+        long,
+        requires = "service_calibration",
+        default_value_t = 8,
+        help_heading = "Service time"
+    )]
+    max_num_seqs: usize,
+
+    /// Prompt tokens a unit prefills in one step at most.
+    #[arg(
+        long,
+        requires = "service_calibration",
+        default_value_t = 2048,
+        help_heading = "Service time"
+    )]
+    max_num_batched_tokens: usize,
+
+    /// Tokens of one step a single prompt gets at most while its unit has other requests,
+    /// as vLLM's --long-prefill-token-threshold; 0 for no bound but the step's.
+    #[arg(
+        long,
+        requires = "service_calibration",
+        default_value_t = 0,
+        help_heading = "Service time"
+    )]
+    long_prefill_token_threshold: usize,
+
+    /// Units that run their steps together, so many in a row counted over the workers
+    /// and their DP ranks, as the DP ranks of one engine that step in lockstep: a step
+    /// then lasts as long as the longest of their batches. 1 for units that step on
+    /// their own.
+    #[arg(
+        long,
+        requires = "service_calibration",
+        default_value_t = 1,
+        help_heading = "Service time"
+    )]
+    step_group_units: usize,
+
+    /// How the model is spread over devices, as TP8.
+    #[arg(
+        long,
+        requires = "service_calibration",
+        default_value = "virtual",
+        help_heading = "Service time"
+    )]
+    parallelism: String,
+
+    /// The engine the workers stand for in a P/D pair, as the router's --backend: with
+    /// vllm or atom a worker in cache mode serves the legs the router sends it as that
+    /// engine's prefill and decode servers do. With sglang every request is served whole.
+    #[arg(long, requires = "cache_model", default_value = "sglang", value_parser = ["sglang", "vllm", "atom"], help_heading = "P/D")]
+    backend: String,
+
+    /// The workers' part in a P/D pair, which an ATOM server tells the router.
+    #[arg(long, requires = "cache_model", value_parser = ["prefill", "decode"], help_heading = "P/D")]
+    pd_role: Option<String>,
+}
+
+fn parse_share(value: &str) -> Result<f64, String> {
+    let share = value.parse::<f64>().map_err(|error| error.to_string())?;
+    match (0.0..=1.0).contains(&share) {
+        true => Ok(share),
+        false => Err("must be between 0 and 1".into()),
+    }
+}
+
+impl VirtualWorkersArgs {
+    /// The engine of the worker of `index`, of `model`, in cache mode, timed with `table`
+    /// if any; its units step in the `groups` of the process, by their numbers.
+    fn engine(
+        &self,
+        index: usize,
+        model: &str,
+        table: Option<&Calibration>,
+        groups: &[StepGroup],
+    ) -> Option<EngineConfig> {
+        let group = |rank: usize| (index * self.dp_size + rank) / self.step_group_units.max(1);
+        let step_groups = (0..self.dp_size).filter_map(|rank| groups.get(group(rank)));
+        let blocks = |blocks: usize| (blocks > 0).then_some(blocks);
+        let serving = || Fingerprint {
+            model: model.into(),
+            backend: self.backend.clone(),
+            parallelism: self.parallelism.clone(),
+            max_num_seqs: self.max_num_seqs,
+            max_num_batched_tokens: self.max_num_batched_tokens,
+            long_prefill_token_threshold: self.long_prefill_token_threshold,
+            block_tokens: self.block_tokens,
+        };
+        self.cache_model.then(|| EngineConfig {
+            block_tokens: self.block_tokens,
+            capacity_blocks: blocks(self.kv_capacity_blocks),
+            lower_capacity_blocks: blocks(self.lower_capacity_blocks),
+            dp_size: self.dp_size,
+            shared_group: self.shared_group,
+            output_tokens: self.output_tokens,
+            context_length: self.context_length,
+            tokenizer: self.tokenizer_path.clone(),
+            chat_template: self.chat_template.clone(),
+            kv_events: self.kv_events.then(|| KvEventConfig {
+                delay: Duration::from_millis(self.kv_event_delay_ms),
+                drop_rate: self.kv_event_drop_rate,
+                seed: self.kv_event_seed,
+            }),
+            service: table.map(|table| ServiceConfig {
+                table: table.clone(),
+                serving: serving(),
+            }),
+            backend: match self.backend.as_str() {
+                "vllm" => Backend::Vllm,
+                "atom" => Backend::Atom,
+                _ => Backend::Sglang,
+            },
+            role: self.pd_role.as_deref().map(|role| match role {
+                "prefill" => PdRole::Prefill,
+                _ => PdRole::Decode,
+            }),
+            step_groups: step_groups.cloned().collect(),
+        })
+    }
 }
 
 #[tokio::main]
@@ -165,8 +411,26 @@ async fn run_virtual_workers(args: VirtualWorkersArgs) -> Result<(), Box<dyn std
         .map(MockCase::from_fixture)
         .collect::<Result<Vec<_>, _>>()?;
     let worker_count = args.workers.max(1);
+    let table = args.service_calibration.as_ref();
+    let table = table.map(Calibration::load).transpose()?;
+    // A group for every `--step-group-units` units in a row; none where units step alone.
+    let units = worker_count * args.dp_size;
+    let groups: Vec<StepGroup> = match args.step_group_units {
+        0 | 1 => Vec::new(),
+        together => (0..units.div_ceil(together))
+            .map(|_| StepGroup::default())
+            .collect(),
+    };
     let specs = (0..worker_count)
-        .map(|index| VirtualWorkerSpec::from_case(cases[index % cases.len()].clone()))
+        .map(|index| {
+            let case = cases[index % cases.len()].clone();
+            let engine = args.engine(index, &case.model, table.as_ref(), &groups);
+            let spec = VirtualWorkerSpec::from_case(case);
+            match engine {
+                Some(config) => spec.with_engine(config),
+                None => spec,
+            }
+        })
         .collect();
 
     let mut workers = VirtualWorkerPool::start(
@@ -191,13 +455,74 @@ async fn run_virtual_workers(args: VirtualWorkersArgs) -> Result<(), Box<dyn std
 
 fn log_case_result(result: &atomesh_mocker::VirtualRequestPipelineResult) {
     println!(
-        concat!(
-            "endpoint={} status={} ",
-            "stream_events={} body={}"
-        ),
+        concat!("endpoint={} status={} ", "stream_events={} body={}"),
         result.endpoint.path(),
         result.response.status,
         result.response.stream_events.len(),
         result.response.body
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A flag of a mode is refused without the flag that turns the mode on: the workers
+    /// would start as plain fixture workers and drop it without a word.
+    #[test]
+    fn a_flag_of_a_mode_needs_the_mode() {
+        let parse = |flags: &[&str]| {
+            let start = ["atomesh-mocker", "virtual-workers", "--base-port", "1"];
+            let args = start.iter().chain(flags).chain(&["fixture.json"]);
+            Args::try_parse_from(args).map_err(|error| error.kind())
+        };
+        let missing = Err(clap::error::ErrorKind::MissingRequiredArgument);
+        let cache = [
+            &["--block-tokens", "8"][..],
+            &["--kv-capacity-blocks", "8"],
+            &["--lower-capacity-blocks", "8"],
+            &["--dp-size", "2"],
+            &["--shared-group"],
+            &["--output-tokens", "8"],
+            &["--context-length", "8"],
+            &["--tokenizer-path", "t"],
+            &["--backend", "vllm"],
+            &["--pd-role", "prefill"],
+            &["--kv-events"],
+            &["--service-calibration", "t.json"],
+        ];
+        let events = [
+            &["--kv-event-delay-ms", "8"][..],
+            &["--kv-event-drop-rate", "0.5"],
+            &["--kv-event-seed", "8"],
+        ];
+        let service = [
+            &["--max-num-seqs", "8"][..],
+            &["--max-num-batched-tokens", "8"],
+            &["--long-prefill-token-threshold", "8"],
+            &["--step-group-units", "2"],
+            &["--parallelism", "TP8"],
+        ];
+        // The flags of a mode, the mode below it, which does not turn it on, and the mode.
+        let table = &["--cache-model", "--service-calibration", "t"][..];
+        let modes = [
+            (&cache[..], &[][..], &["--cache-model"][..]),
+            (
+                &events[..],
+                &["--cache-model"],
+                &["--cache-model", "--kv-events"],
+            ),
+            (&service[..], &["--cache-model"], table),
+        ];
+        for (flags, below, mode) in modes {
+            for flag in flags {
+                let below = [below, flag].concat();
+                assert_eq!(parse(&below).map(|_| ()), missing, "{below:?}");
+                let with_mode = [mode, flag].concat();
+                assert!(parse(&with_mode).is_ok(), "{with_mode:?}");
+            }
+        }
+        // No flag of a mode: plain fixture workers, as before.
+        assert!(parse(&[]).is_ok());
+    }
 }

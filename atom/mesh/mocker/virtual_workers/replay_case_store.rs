@@ -38,6 +38,11 @@ impl ReplayCaseStore {
     pub fn first(&self) -> Option<&MockCase> {
         self.cases.first()
     }
+
+    /// The first fixture of an endpoint, whatever its prompt.
+    pub fn for_endpoint(&self, endpoint: &str) -> Option<&MockCase> {
+        self.cases.iter().find(|case| case.endpoint == endpoint)
+    }
 }
 
 fn prompt_text(value: &Value) -> Option<&str> {
