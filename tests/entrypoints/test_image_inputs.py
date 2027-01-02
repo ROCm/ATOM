@@ -373,6 +373,8 @@ def test_a_side_over_8192_px_or_4096_from_15_images_on_is_scaled_to_fit():
 
     assert size(_load(line(8192))) == (8192, 1)
     assert size(_load(line(8193))) == (8192, 1)
+    tall = _image(_data_url(_encoded(size=(1, 8193), mode="1")))
+    assert size(_load(tall)) == (1, 8192)
     # An OCRBench page, 1500x9007, keeps its aspect ratio.
     page = _image(_data_url(_encoded(size=(1500, 9007), mode="1")))
     assert size(_load(page)) == (1364, 8192)
