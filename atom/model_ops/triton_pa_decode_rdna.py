@@ -146,27 +146,18 @@ def _pa_decode_shuffle_stage1_kernel(
         ).to(tl.int64)
 
         k_base = k_cache_ptr + phys_blk * kc_s0 + pid_kvh * kc_s1
-        v_base = v_cache_ptr + phys_blk * vc_s0 + pid_kvh * vc_s1
-
         k_tile = tl.load(k_base + k_inner_offs)  # [BLOCK_SIZE, HEAD_DIM]
-        v_tile = tl.load(v_base + v_inner_offs)  # [BLOCK_SIZE, HEAD_DIM]
 
         if HAS_KV_SCALE:
             if PER_TOKEN_SCALE:
                 ks = tl.load(
                     k_scale_ptr + phys_blk * ks_s0 + pid_kvh * ks_s1 + t_offs * ks_s2
                 ).to(tl.float32)
-                vs = tl.load(
-                    v_scale_ptr + phys_blk * vs_s0 + pid_kvh * vs_s1 + t_offs * vs_s2
-                ).to(tl.float32)
                 k_f = (k_tile.to(tl.float32) * ks[:, None]).to(q.dtype)
-                v_f = (v_tile.to(tl.float32) * vs[:, None]).to(q.dtype)
             else:
                 k_f = (k_tile.to(tl.float32) * ks_scalar).to(q.dtype)
-                v_f = (v_tile.to(tl.float32) * vs_scalar).to(q.dtype)
         else:
             k_f = k_tile.to(q.dtype)
-            v_f = v_tile.to(q.dtype)
 
         # QK^T: [GQA_PAD, HEAD_DIM] @ [HEAD_DIM, BLOCK_SIZE] -> [GQA_PAD, BLOCK_SIZE]
         # Scale in FP32 after tl.dot to avoid BF16/FP16 pre-dot rounding or underflow.
@@ -184,6 +175,22 @@ def _pa_decode_shuffle_stage1_kernel(
 
         l_i = l_i * alpha + tl.sum(p, axis=1)
         acc = acc * alpha[:, None]
+
+        # Load V AFTER QK^T & softmax so k_tile VGPRs are freed before v_tile loads.
+        # Measured on gfx1201 (D=256, BF16): VGPR 240 -> 160, Scratch=0B.
+        v_base = v_cache_ptr + phys_blk * vc_s0 + pid_kvh * vc_s1
+        v_tile = tl.load(v_base + v_inner_offs)  # [BLOCK_SIZE, HEAD_DIM]
+        if HAS_KV_SCALE:
+            if PER_TOKEN_SCALE:
+                vs = tl.load(
+                    v_scale_ptr + phys_blk * vs_s0 + pid_kvh * vs_s1 + t_offs * vs_s2
+                ).to(tl.float32)
+                v_f = (v_tile.to(tl.float32) * vs[:, None]).to(q.dtype)
+            else:
+                v_f = (v_tile.to(tl.float32) * vs_scalar).to(q.dtype)
+        else:
+            v_f = v_tile.to(q.dtype)
+
         acc = tl.dot(p.to(q.dtype), v_f, acc, out_dtype=tl.float32)
         m_i = m_new
 
@@ -516,16 +523,14 @@ def pa_decode_triton_shuffle(
         PER_TOKEN_SCALE=per_token_scale,
         HAS_SINKS=has_sinks,
         DIRECT_OUTPUT=direct_output,
-        # Swept on AMD Radeon AI PRO R9700 (gfx1201, wave32, 64 KiB LDS/WGP, D=256,
-        # BS=16) over num_warps in {2,4,8} x num_stages in {1,2,3}:
-        # - num_warps=4 (128 threads/WG) consistently beats nw=2 (202-450 us) and
-        #   nw=8 (209-342 us at s>=2) on B=16 ctx=1024/2048.
-        # - Keep num_stages=2 (not 1): although s=1 is faster on BF16 (102.3 vs
-        #   123.8 us at B=16 ctx=1024), Triton 3.8.0 on gfx1201 miscompiles the
-        #   FP8 per-token KV dequant loop at num_stages=1 (emitting NaNs in
-        #   partial_out), whereas num_stages=2 passes both BF16 and FP8 cleanly.
-        num_warps=4,
-        num_stages=2,
+        # Measured on AMD Radeon AI PRO R9700 (gfx1201, wave32, D=256, BS=16,
+        # B=16 ctx=1024) after V-after-QK reordering:
+        # - BF16 (no KV scale): nw=8, ns=1 drops VGPR 240 -> 160 (0B scratch)
+        #   and cuts GPU kernel median 119.68 -> 90.76 us (1.32x).
+        # - FP8 KV (has_kv_scale): keep nw=4, ns=2 because Triton 3.8.0 on
+        #   gfx1201 miscompiles the FP8 per-token dequant loop at ns=1 (NaNs).
+        num_warps=4 if has_kv_scale else 8,
+        num_stages=2 if has_kv_scale else 1,
     )
 
     if not direct_output:

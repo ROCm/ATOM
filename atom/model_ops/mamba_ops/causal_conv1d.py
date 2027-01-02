@@ -14,6 +14,7 @@ import triton.language as tl
 from aiter.ops.triton.utils.fast_launch import fast_launch
 
 # from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from atom.model_ops.fla_ops.utils import is_validated_amd_wave32
 
 PAD_SLOT_ID = -1
 
@@ -1729,7 +1730,27 @@ def causal_conv1d_update(
         IS_SPEC_DECODING=num_accepted_tokens is not None,
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
-        BLOCK_N=256,
+        **(
+            # Measured on gfx1201 (B=16, dim=8192): BLOCK_N=1024, nw=4, ns=1
+            # cuts GPU kernel median 17.80 -> 3.80 us (4.68x, VGPR=64, Scr=0B).
+            {"BLOCK_N": 1024, "num_warps": 4, "num_stages": 1}
+            if (
+                is_validated_amd_wave32()
+                and dim % 1024 == 0
+                and k_dim_size % 1024 == 0
+                and v_dim_size % 1024 == 0
+            )
+            else (
+                {"BLOCK_N": 512, "num_warps": 2, "num_stages": 2}
+                if (
+                    is_validated_amd_wave32()
+                    and dim % 512 == 0
+                    and k_dim_size % 512 == 0
+                    and v_dim_size % 512 == 0
+                )
+                else {"BLOCK_N": 256}
+            )
+        ),
     )
     query = query.squeeze(-1)
     key = key.squeeze(-1)
