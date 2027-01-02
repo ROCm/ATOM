@@ -323,7 +323,7 @@ def test_gathered_rows_are_placed_after_the_gather_and_uncounted(
     ]
 
 
-def test_gathered_rows_pick_one_replica_on_every_rank(monkeypatch):
+def test_gathered_rows_are_hashed_by_the_row_alone(monkeypatch):
     """The forced-remote replica hash mixes in the DP rank only for a rank's
     own rows; gathered rows are hashed by the row alone."""
     monkeypatch.setattr(eplb, "_MANAGER", SimpleNamespace(replica_spread=(4, 3)))
