@@ -61,6 +61,9 @@ class PluginConfig:
     vllm_cache_config: Any = None
     vllm_quant_config: Any = None
     vllm_use_atom_attention: bool = True
+    # The Config of a standalone draft (EAGLE3, DSpark): it runs whole on its PP
+    # stage, so the target's layer split does not apply to it.
+    vllm_standalone_draft: bool = False
 
     # sglang specific
     sglang_model_opt_config: Any = None
