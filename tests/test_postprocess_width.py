@@ -692,10 +692,10 @@ def test_a_producer_skips_propose_on_either_output_path(
     )
 
     assert len(unread) == (ahead and producer)
+    assert len(proposed) == (0 if producer else 1)
     if unread:
         assert out == mod.PP_OUTPUT_PENDING and commits == [("step", [0, 1])]
         return
-    assert len(proposed) == (0 if producer else 1)
     assert out.draft_token_ids is (None if producer else drafts)
     # Propose commits for the others; it is faked here.
     assert commits == ([("step", [0, 1])] if producer else [])
