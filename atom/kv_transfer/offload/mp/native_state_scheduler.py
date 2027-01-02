@@ -336,6 +336,13 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
             return False
         return self._lookup_client.answered_hit(str(seq.id)) != 0
 
+    def loadable_tier_span(self, seq: Any, hbm_tokens: int) -> range | None:
+        # Under a bounded replay only admission, which weighs the reach
+        # (`BlockManager._replay_hit`), knows whether a load runs.
+        if self._page_only:
+            return None
+        return super().loadable_tier_span(seq, hbm_tokens)
+
     def _restore_slots_full(self) -> bool:
         return len(self._native_loads) >= restore_slot_count(self._max_pending_saves)
 

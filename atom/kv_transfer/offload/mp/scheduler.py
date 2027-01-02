@@ -327,6 +327,20 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
             del self._save_tracker[sid]
             self._forget_save_retries(sid, seq)
 
+    def _may_load(self, seq: Any) -> bool:
+        return super()._may_load(seq) and not self._lookups_off_for(seq)
+
+    def _loadable_hit(self, hit: int, num_prompt: int) -> int:
+        if (
+            self.virtual_block_size == 1
+            and hit == num_prompt
+            and num_prompt % self.chunk_size == 0
+        ):
+            # Allocating prompt-1 one-token blocks cannot provide a destination
+            # for the complete final LMCache chunk. Recompute instead.
+            return 0
+        return super()._loadable_hit(hit, num_prompt)
+
     def get_num_new_matched_tokens(self, seq: Any) -> tuple[int, bool]:
         sid = str(seq.id)
         if not self._lookups_enabled and self._lookups_off_for(seq):
@@ -346,11 +360,6 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         load_spec = self._load_specs.get(sid)
         if load_spec is None:
             return matched
-        if self.virtual_block_size == 1:
-            # Allocating prompt-1 one-token blocks cannot provide a destination
-            # for the complete final LMCache chunk. Recompute instead.
-            self._clear_pending_load(sid)
-            return 0, False
 
         load_spec.transfer_end_tokens = num_prompt
         self._hit_save_floors[sid] = num_prompt

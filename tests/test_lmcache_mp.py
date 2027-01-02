@@ -1181,10 +1181,10 @@ def test_block_size_one_full_prompt_hit_stays_declined_when_asked_again(monkeypa
     """The subclass has the last word on every call, including replayed ones.
 
     One-token blocks cannot host the final LMCache chunk, so a whole-prompt hit
-    is refused here and the armed load is cleared. Only the hit is remembered,
-    so the refusal is re-derived on the next call rather than replayed from it
-    -- which is what keeps the second call from parking the request for a
-    transfer nobody dispatches.
+    is refused here. Only the hit is remembered, so the refusal is re-derived on
+    the next call rather than replayed from it -- which is what keeps the second
+    call from parking the request for a transfer nobody dispatches. The prefill
+    order's probe refuses it too.
     """
 
     scheduler, lookup = _full_prompt_hit_scheduler(monkeypatch, chunk_size=4)
@@ -1194,6 +1194,7 @@ def test_block_size_one_full_prompt_hit_stays_declined_when_asked_again(monkeypa
 
     assert scheduler.get_num_new_matched_tokens(seq) == (0, False)
     assert scheduler.get_num_new_matched_tokens(seq) == (0, False)
+    assert scheduler.loadable_tier_span(seq, 0) == range(0)
     assert "7" not in scheduler._load_specs
     assert len(lookup._adapter.submissions) == 1
 

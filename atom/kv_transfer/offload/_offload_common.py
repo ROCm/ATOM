@@ -1018,7 +1018,7 @@ class OffloadSchedulerMixin(ABC):
         """The raw hit behind this step's answer -- before floor and caps.
 
         A subclass that has the last word on an answer (`_MPOffloadScheduler`
-        refuses a whole-prompt hit that its block size cannot host) needs the
+        loads a whole-prompt hit to the prompt's end) needs the
         length the tier reported, which the load spec no longer carries once
         `_loadable_hit` has floored it. Reading it back off the lookup client
         would only work on the steps that ran a lookup. Does not spend the

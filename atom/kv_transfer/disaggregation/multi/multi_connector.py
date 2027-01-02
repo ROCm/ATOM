@@ -506,6 +506,10 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         tier = self._prefetch_tier()
         return 0 if tier is None else int(tier.held_tier_hit(seq))
 
+    def loadable_tier_span(self, seq, hbm_tokens):
+        tier = self._prefetch_tier()
+        return None if tier is None else tier.loadable_tier_span(seq, hbm_tokens)
+
     def make_block_pool(
         self, config: Any, num_blocks: int, **kwargs: Any
     ) -> KVBlockPool | None:

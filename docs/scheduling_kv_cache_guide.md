@@ -130,9 +130,11 @@ The scheduler asks one object for that order, chosen when it is built
 `ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`, described here;
 or, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or `ATOM_SCHED_PARTIAL_RESERVE_TOKENS`,
 `ShortestFirstAdmission` (see their rows in `environment_variables.md`). It asks each
-step, before it admits from the waiting queue and after. `ShortFirstOrder` orders one
-rank's requests inside a step the group has already agreed on; the delayer's
-decision, the cost target and the long-prefill cap are untouched.
+step, before it admits from the waiting queue and after, and with
+`ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG` about each request while it admits.
+`ShortFirstOrder` orders one rank's requests inside a step the group has already
+agreed on; the delayer's decision, the cost target and the long-prefill cap are
+untouched.
 (`ShortestFirstAdmission` sorts `waiting` earlier, before the delayer reads the
 queue; it was measured only at DP=1 with an offload connector, and startup refuses
 DP > 1, mixed prefill-decode and P/D with it.) `ShortFirstOrder`'s order is:
@@ -604,7 +606,8 @@ The probes that run every tick (the delayer's head check and probe, the DP
 chunk-cost estimate, with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
 order's walk of the waiting queue, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` the
 shortest-first sort, and with `ATOM_SCHED_PARTIAL_RESERVE_TOKENS` the
-partial-reserve count) call `can_allocate_memoized`. It reuses a seq's walk until
+partial-reserve count and the check of `ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG`)
+call `can_allocate_memoized`. It reuses a seq's walk until
 a hash the walk read leaves the index or is remapped, or the hash at its first
 miss is published (`ATOM_PREFIX_WALK_MEMO` lists every trigger), and runs the
 same evaluation on every call, so it returns what `can_allocate` would. `allocate` revalidates only the ids it claims.

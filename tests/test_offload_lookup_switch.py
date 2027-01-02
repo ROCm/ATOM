@@ -179,6 +179,7 @@ def test_an_answer_held_from_before_the_switch_still_loads(monkeypatch):
 
     sched.set_offload_lookups(False)
     assert sched.get_num_new_matched_tokens(seq) == before
+    assert sched.loadable_tier_span(seq, 0) == range(HIT)
     assert sched._load_specs["7"].lmcache_cached_tokens == HIT
 
 
@@ -193,6 +194,7 @@ def test_a_plan_without_a_held_answer_is_dropped_by_the_switch(monkeypatch):
     sched.set_offload_lookups(False)
 
     assert sched.get_num_new_matched_tokens(seq) == (0, False)
+    assert sched.loadable_tier_span(seq, 0) == range(0)
     assert "7" not in sched._load_specs
     sched.update_state_after_alloc(seq)
     assert "7" not in sched._reqs_need_recv

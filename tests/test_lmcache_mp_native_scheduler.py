@@ -2,14 +2,18 @@
 
 """Native-state MP admission and PAGE-image lifetime contracts."""
 
+import time
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary
 
 import numpy as np
 import pytest
 from conftest import MockConfig, with_min_load
-from test_lmcache_mp_async_lookup import _Adapter, _Client
+from test_lmcache_mp_async_lookup import _Adapter, _Client, _Future
 
+from atom.kv_transfer.disaggregation.multi.multi_connector import (
+    MultiConnectorScheduler,
+)
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
     KVConnectorOutput,
@@ -1382,6 +1386,97 @@ def test_early_load_abort_gives_the_native_load_back(monkeypatch):
     assert engine._num_parked_remote_kv == 0
     assert not engine._early_load.entries
     assert engine.block_manager.kv.num_free == free
+
+
+@pytest.mark.parametrize("replay", [0, _REPLAY])
+def test_loadable_tier_span_follows_the_load_decision(monkeypatch, replay):
+    """The probe names the tokens the load would bring, by the rules the load is decided
+    with, before and after the answer is consumed: none is an answer too. Under a
+    bounded replay only admission can tell."""
+    engine, connector, _ = engine_scheduler(
+        monkeypatch,
+        adapter=_async_adapter(3)(),
+        offload_min_load_tokens=16,
+        state_replay_tokens=replay,
+    )
+    engine.set_prefill_delayer(_EarlyDelayer())
+    multi = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
+    multi._connectors = [connector]
+    seq = Sequence(list(range(25)), 4, has_per_req_cache=True)
+    assert connector.loadable_tier_span(seq, 0) is None  # nothing asked yet
+    engine.add(seq)
+    for _ in range(3):
+        engine.schedule()  # the lookup answers; the delayer holds
+    for _ in range(2):
+        for hbm, start in {0: 0, 4: 8, 8: 8, 12: 24}.items():  # 8 tokens: too few
+            span = None if replay else range(start, 24)
+            for probe in (connector, multi):
+                assert probe.loadable_tier_span(seq, hbm) == span
+        connector.get_num_new_matched_tokens(seq)  # consumes the answer
+
+
+@pytest.mark.parametrize(("hbm", "tokens"), [(0, [960]), (276, [768, 236])])
+def test_a_prompt_the_tier_holds_loads_beside_a_prefill(monkeypatch, hbm, tokens):
+    """ATOM_SCHED_SHORTEST_FIRST_TIER_HIT and ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG over
+    the connector's own answers: 1,400 tokens of which the tier holds 1,280 go before a
+    cold prompt of 800 and load in a step the prompt in progress would fill. With 276 of
+    them in HBM one chunk takes them to the tier's next chunk boundary first."""
+    for name, value in {
+        "ATOM_SCHED_SHORTEST_FIRST_AGE_S": "60",
+        "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": "512",
+        "ATOM_SCHED_SHORTEST_FIRST_TIER_HIT": "1",
+        "ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG": "1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    adapter = _async_adapter(0)()
+    adapter.lmcache_tokens_per_chunk = 256
+    engine, connector, _ = engine_scheduler(
+        monkeypatch,
+        adapter=adapter,
+        midstep=True,
+        state_checkpoint_interval_tokens=-1,
+        num_kvcache_blocks=2000,
+        max_num_batched_tokens=1024,
+        max_model_len=8192,
+        enable_rapidserve=False,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        kv_transfer_config={
+            "kv_connector": "lmcache_mp",
+            "kv_role": "offload",
+            "kv_connector_extra_config": {"lmcache.chunk_size": 256},
+        },
+    )
+    engine.set_prefill_delayer(delayer := _EarlyDelayer())
+    before, running, cold, held = (
+        Sequence(list(range(at, at + n)), 4, has_per_req_cache=True)
+        for at, n in ((20000, hbm + 4), (0, 6000), (10000, 800), (20000, 1400))
+    )
+    session = deployment._mp_session_id(connector._config, str(held.id))
+    monkeypatch.setattr(
+        adapter._client,
+        "query_prefetch_status",
+        lambda request_id: _Future(5 if request_id == session else 0),
+    )
+
+    def step(*arrivals):
+        for seq in arrivals:
+            engine.add(seq)
+            seq.arrive_time = time.time()
+        delayer.allow = False
+        for _ in range(3):
+            engine.schedule()  # the lookups answer; the delayer holds
+        order = list(engine.waiting)
+        delayer.allow = True
+        batch, seqs = engine.schedule()
+        engine.postprocess(list(seqs.values()), _deferred_out([]), batch=batch)
+        return order, [int(n) for n in batch.num_scheduled_tokens]
+
+    step(before)
+    engine.abort_request(before.id)  # its prefix stays in HBM
+    step(running)
+    assert step(cold, held) == ([held, cold], tokens)
+    step()
+    assert held.status == SequenceStatus.WAITING_FOR_REMOTE_KVS and not cold.block_table
 
 
 def test_the_shell_forwards_a_taken_back_admission_to_the_scheduler(monkeypatch):

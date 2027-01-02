@@ -1919,6 +1919,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": lambda: max(
         0, int(os.getenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "0") or "0")
     ),
+    # With ATOM_SCHED_SHORTEST_FIRST_AGE_S: a prefix that the offload tier has
+    # answered it holds is loaded, not computed, and does not count in the order.
+    # "0" (default) counts everything HBM lacks.
+    "ATOM_SCHED_SHORTEST_FIRST_TIER_HIT": lambda: _flag_env(
+        "ATOM_SCHED_SHORTEST_FIRST_TIER_HIT", "0"
+    ),
+    # With the two switches ATOM_SCHED_SHORTEST_FIRST_AGE_S and
+    # ATOM_SCHED_PARTIAL_RESERVE_TOKENS: while chunked prefills fill the step, a
+    # waiting request that would not finish in it is passed over, until it has
+    # waited the age, and a tier load can start. One that a tier load has brought
+    # in is not passed over. "0" (default) stops at it.
+    "ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG": lambda: _flag_env(
+        "ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG", "0"
+    ),
     # With an interval set and DP=1: the shorter interval armed instead after a
     # prefill-only forward while at least two requests wait (capped at the
     # interval), so a queue drains sooner. 0 (default) keeps one interval.
@@ -1936,7 +1950,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate, the short-first prefill order, the
-    # shortest-first sort and the partial-reserve count;
+    # shortest-first sort, the partial-reserve count and its check of long requests;
     # `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
     "ATOM_PREFIX_WALK_MEMO": lambda: os.getenv("ATOM_PREFIX_WALK_MEMO", "1") == "1",
