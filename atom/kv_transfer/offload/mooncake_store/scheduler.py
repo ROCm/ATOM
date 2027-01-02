@@ -575,8 +575,8 @@ class _StoreLookup(StoreLookupBase):
 
     # -- ATOM_STORE_IMAGE_PROBE_LASTHIT ------------------------------------
     def _lease_deepest_image(self, seq: Any, hit_tokens: int) -> list[int]:
-        """The images every holder has a part of at the boundaries within the
-        KV hit, shallowest first; only the deepest of them leased.
+        """The deepest image every holder has a part of at the boundaries
+        within the KV hit, leased; [] when none is.
 
         A group is one boundary's keys of every holder, the groups shallowest
         first, so the master's ``LastHitOnly`` -- it leases the last group it
@@ -588,8 +588,9 @@ class _StoreLookup(StoreLookupBase):
         deepest image's parts leased after with ``exists``; a part gone by
         then drops it, and the next image below is tried, a bounded number of
         times (`_IMAGE_LEASE_TRIES`), else none is reported. A failed try's
-        other parts keep their lease. The images below the leased one are
-        reported unleased: the engine resumes from the deepest within the hit.
+        other parts keep their lease. Only the leased image is reported: the
+        state index marks a reported image verified, and admission may resume
+        from a lower one (a capped hit), which must then not be unleased.
         """
         probe = self.image_probe
         num_holders = probe.num_holders
@@ -629,7 +630,7 @@ class _StoreLookup(StoreLookupBase):
             not found or images.index(found[-1]) < last_present_key // num_holders
         ):
             self.image_fallbacks += 1
-        return found
+        return found[-1:]
 
     def _probe_lasthit(
         self, pool: _PoolLookups, image_keys: list[str], num_holders: int

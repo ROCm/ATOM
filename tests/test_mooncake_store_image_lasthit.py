@@ -158,8 +158,9 @@ def test_on_leases_only_the_deepest_image_and_shallower_ones_can_be_removed(
     master = lookup._pools[0].client
     _fill(master)
     assert lookup.lookup(SEQ, "L") == 48
-    # Every complete image is reported; only the deepest is leased.
-    assert lookup.take_found_images("L") == IMAGES
+    # Only the deepest image is leased and reported: a reported image is
+    # marked verified, so none may be left unleased.
+    assert lookup.take_found_images("L") == IMAGES[-1:]
     assert master.leased() & _parts(*IMAGES) == _parts(IMAGES[-1])
     # One call each: KV chunks leased by `exists`, images grouped by boundary,
     # shallowest first, so "the last group" is the deepest.
@@ -189,7 +190,7 @@ def test_images_past_the_kv_hit_are_not_asked(monkeypatch, clock):
     master = lookup._pools[0].client
     _fill(master, kv_chunks=3)  # KV for 24 tokens; images up to 40
     assert lookup.lookup(SEQ, "L") == 24
-    assert lookup.take_found_images("L") == IMAGES[:3]
+    assert lookup.take_found_images("L") == [IMAGES[2]]
     [probe_call] = [c for c in master.calls if c[0] == "probe"]
     assert probe_call[3] == [_part(r, h) for h in IMAGES[:3] for r in HOLDERS]
     assert master.leased() & _parts(*IMAGES) == _parts(IMAGES[2])
@@ -243,7 +244,7 @@ def test_several_pools_a_part_gone_before_its_lease_is_not_reported(monkeypatch,
     assert lookup.lookup(SEQ, "L") == 48
     # The next image below is leased whole instead; the failed try's other
     # part keeps its lease.
-    assert lookup.take_found_images("L") == IMAGES[:-1]
+    assert lookup.take_found_images("L") == [IMAGES[-2]]
     assert lookup._pools[0].client.leased() & _parts(*IMAGES) == {
         _part(0, IMAGES[-2]),
         _part(0, IMAGES[-1]),
