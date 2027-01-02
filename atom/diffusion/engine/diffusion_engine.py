@@ -200,7 +200,8 @@ class DiffusionEngine:
                 return
 
             job.status = output.status or JobStatus.COMPLETED
-            job.current_step = output.current_step
+            # A pipeline that reports no progress gives its step count only here.
+            job.total_steps = output.total_steps or job.total_steps
             job.peak_memory_mb = output.peak_memory_mb
             self.scheduler.complete(job, output_path=output.output_path)
             logger.info(

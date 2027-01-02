@@ -23,6 +23,8 @@ from atom.utils import resolve_obj_by_qualname
 
 _MINIMAX_H3 = "atom.diffusion.models.minimax_h3.pipeline.MiniMaxH3Pipeline"
 
+_MAGI2 = "atom.diffusion.models.magi2.pipeline.Magi2Pipeline"
+
 _PIPELINE_ARCH_TO_CLASS: dict[str, str] = {
     # What the released checkpoint root declares.
     "MiniMaxH3ModularPipeline": _MINIMAX_H3,
@@ -30,6 +32,8 @@ _PIPELINE_ARCH_TO_CLASS: dict[str, str] = {
     # the documented way to serve one variant, so the manifest the server
     # actually reads is usually this one, not the root's.
     "MiniMaxH3Pipeline": _MINIMAX_H3,
+    # The release has no manifest: write one where its parts are put together.
+    "Magi2Pipeline": _MAGI2,
 }
 
 MODEL_INDEX_FILENAME = "model_index.json"

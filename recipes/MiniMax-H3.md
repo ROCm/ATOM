@@ -38,6 +38,7 @@ overrides it, which is what an out-of-tree pipeline needs.
 ```
 atom/diffusion/
   config.py request.py pipeline.py attention.py ulysses.py mux.py registry.py
+  host_staging.py latents.py
   engine/        job scheduler, ZMQ workers, per-GPU runner
   entrypoints/   diffusion_server.py, video_api.py
   models/minimax_h3/
@@ -48,14 +49,14 @@ atom/diffusion/
       conditioning.py  keyframes, references, noise aug, presentation
       denoise.py       the loop and its rectified-flow sampler
       pipeline.py      the 8 stages and the pipeline
+  models/magi2/        see MAGI-2.md
 ```
 
-Seven files per model, grouped by role. Deliberately *not* split further: the
+A model's files are grouped by role. Deliberately *not* split further: the
 generic-looking pieces (weight sharding, patchify, seeded noise,
-rectified-flow Euler) each sit alongside H3 specifics in the same module, and
-promoting them to a shared layer today would mean inventing an API with one
-caller. A component graduates when a *second* model uses it, not in
-anticipation.
+rectified-flow Euler) each sit alongside H3 specifics in the same module. A
+component moves to the top level when a *second* model uses it, as
+`host_staging.py` and `latents.py` did, not in anticipation.
 
 ## Preparing environment
 
@@ -71,8 +72,7 @@ ports, not two branches of one load.
 
 ```bash
 export HF_HOME=/data/hf_home
-hf download MiniMaxAI/MiniMax-H3 --include "FL2VA/*" "tokenizer/*" "processor/*" \
-  "scheduler/*" "audio_scheduler/*" "*.json" --local-dir /data/models/MiniMax-H3
+hf download MiniMaxAI/MiniMax-H3 --include "FL2VA/*" --local-dir /data/models/MiniMax-H3
 # ref2va only:
 hf download MiniMaxAI/MiniMax-H3 --include "Ref2VA/*" --local-dir /data/models/MiniMax-H3
 ```
@@ -111,8 +111,8 @@ paying it inside the first generation is not. `--no-warmup` skips it.
 Warmup uses the released 1344×768 / 5.17 s geometry. A request at another
 canvas still benefits — aiter JIT, allocator growth and RCCL setup are
 shape-independent — but re-pays the shape-dependent part of GEMM selection.
-A warmup failure is logged, not fatal: the same work reruns on the first
-request, where the error is attributable to a job.
+If warmup fails, for example because this geometry does not fit in memory, the
+server stops with the error; `--no-warmup` starts it for smaller requests.
 
 **Ulysses degree must divide both the head count (56) and the 64-aligned packed
 sequence.** 1, 2, 4 and 8 all work. 7 divides the heads but not the sequence
@@ -123,7 +123,8 @@ with no variant is equivalent. For `ref2va`, use `--model-variant Ref2VA` and a
 different port -- the two partitions are separate replicas.
 
 Install the extras once: `pip install -e ".[diffusion]"` (PyAV for the mux,
-Pillow for image conditioning, torchaudio for reference audio).
+Pillow for image conditioning, torchaudio for reference audio, diffusers for the
+VAE code in the checkpoint).
 
 ## Generating
 
@@ -314,7 +315,7 @@ and friends) carry attributed device time without being GPU work.
 ## Validation
 
 ```bash
-python -m pytest tests/diffusion/   # 235 tests, CPU only, no AITER needed
+python -m pytest tests/diffusion/   # CPU only, no AITER needed
 ```
 
 Against the sglang reference on the same box, same seed, `--attn-backend triton`:

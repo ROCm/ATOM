@@ -55,7 +55,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="sequence-parallel degree; defaults to --num-gpus",
     )
-    parser.add_argument("--num-inference-steps", type=int, default=50)
+    parser.add_argument(
+        "--num-inference-steps",
+        type=int,
+        default=None,
+        help="steps of a request that does not set its own; defaults to the model's",
+    )
     parser.add_argument("--max-queued-jobs", type=int, default=32)
     parser.add_argument("--output-dir", default="outputs")
     parser.add_argument("--seed", type=int, default=None)

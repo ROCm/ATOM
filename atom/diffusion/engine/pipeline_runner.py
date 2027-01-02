@@ -85,27 +85,15 @@ class PipelineRunner:
     def warmup(self) -> bool:
         """Run the pipeline's warmup, if it has one and config allows it.
 
-        A failure is logged, not raised: the same work reruns on the first
-        request, where the error is attributable to a job rather than killing a
-        replica that just spent minutes loading. The peak-memory reset keeps
-        the throwaway step out of the first job's accounting.
+        A failure raises, so a replica that cannot run its own warmup never
+        reports ready; ``warmup=False`` starts one anyway. The peak-memory reset
+        keeps the throwaway step out of the first job's accounting.
         """
         if not self.config.warmup or self.device is None:
             return False
 
         t0 = time.perf_counter()
-        try:
-            warmed = self.pipeline.warmup(self.device)
-        except Exception as exc:
-            logger.warning(
-                "warmup failed on rank %d (%s); the first request will pay "
-                "the first-forward cost instead",
-                self.ulysses.rank,
-                exc,
-                exc_info=True,
-            )
-            return False
-
+        warmed = self.pipeline.warmup(self.device)
         if warmed and self.ulysses.is_main:
             logger.info("warmup took %.1fs", time.perf_counter() - t0)
         self._reset_peak_memory()
@@ -148,6 +136,8 @@ class PipelineRunner:
         ``on_progress(step, total)`` travels on the batch rather than as a
         stage argument: the denoise loop is several stages deep.
         """
+        if job.num_inference_steps is None:
+            job.set_steps(self.config.num_inference_steps)
         self._reset_peak_memory()
         batch = DiffusionBatch(job=job, is_warmup=is_warmup)
         batch.meta["ulysses_world"] = self.ulysses.world_size

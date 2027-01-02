@@ -13,6 +13,7 @@ import queue
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from atom.diffusion.attention import (
     ATTENTION_BACKEND_ENV,
@@ -27,12 +28,14 @@ from atom.diffusion.engine.engine_core import (
     resolve_pipeline_class,
 )
 from atom.diffusion.engine.job_scheduler import AdmissionError
+from atom.diffusion.engine.pipeline_runner import PipelineRunner
 from atom.diffusion.engine.protocol import (
     EngineOutput,
     EngineRequest,
     OutputType,
     RequestType,
 )
+from atom.diffusion.examples.dummy_pipeline import DummyPipeline
 from atom.diffusion.request import DiffusionJob, JobStatus
 from atom.process_env import setup_diffusion_worker_process
 
@@ -536,6 +539,16 @@ def test_polling_reports_progress(client):
     assert payload["progress"] == pytest.approx(0.2)
 
 
+def test_a_result_without_progress_before_it_is_complete(client):
+    http, engine = client
+    body = {"prompt": "a dog", "task": "t2va"}
+    job_id = http.post("/v1/videos", json=body).json()["id"]
+    engine._apply(EngineOutput(type=OutputType.RESULT, job_id=job_id, total_steps=7))
+    payload = http.get(f"/v1/videos/{job_id}").json()
+    assert payload["status"] == "completed"
+    assert payload["progress"] == 1.0
+
+
 def test_unknown_job_is_404(client):
     http, _engine = client
     assert http.get("/v1/videos/ghost").status_code == 404
@@ -817,3 +830,66 @@ def test_a_malformed_index_is_a_missing_one(tmp_path):
 
     tmp_path.joinpath("model_index.json").write_text("{not json")
     assert pipeline_class_for_checkpoint(str(tmp_path)) is None
+
+
+# default step count: the pipeline's, unless the server or the request sets one
+
+
+class ShortPipeline(DummyPipeline):
+    default_inference_steps = 7
+
+
+def run_on_cpu(config, job):
+    pipeline = ShortPipeline(config)
+    pipeline.register_component("transformer", torch.nn.Identity())
+    PipelineRunner(config, pipeline).run_job(job)
+
+
+@pytest.mark.parametrize(
+    "flags, asked, steps",
+    [
+        ([], {}, 7),
+        (["--num-inference-steps", "9"], {}, 9),
+        (["--num-inference-steps", "9"], {"num_inference_steps": 4}, 4),
+    ],
+)
+def test_steps_come_from_the_request_then_the_flag_then_the_pipeline(
+    flags, asked, steps
+):
+    fastapi = pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    from atom.diffusion.entrypoints.diffusion_server import (
+        build_parser,
+        config_from_args,
+    )
+    from atom.diffusion.entrypoints.video_api import router
+
+    pipeline = f"{__name__}.ShortPipeline"
+    args = build_parser().parse_args(
+        ["--model", "/m", PIPELINE_ARG_NAME, pipeline, *flags]
+    )
+    config = config_from_args(args)
+    engine = DiffusionEngine(config, manager=FakeManager(config))
+    app = fastapi.FastAPI()
+    app.state.engine = engine
+    app.include_router(router)
+    client = TestClient(app)
+    body = {"prompt": "a dog", "task": "t2va"}
+    posted = client.post("/v1/videos", json={**body, **asked})
+    assert posted.status_code == 202
+    job = engine.get(posted.json()["id"])
+    assert job.num_inference_steps == asked.get("num_inference_steps")
+    run_on_cpu(config, job)
+    assert job.current_step == job.total_steps == steps
+    bad = {**body, "num_inference_steps": 0}
+    assert client.post("/v1/videos", json=bad).status_code == 422
+
+
+def test_an_offline_job_takes_the_pipelines_steps():
+    job = make_job()
+    run_on_cpu(make_config(pipeline_class=f"{__name__}.ShortPipeline"), job)
+    assert job.current_step == job.total_steps == 7
+    with pytest.raises(ValueError, match="num_inference_steps"):
+        make_job(num_inference_steps=0)

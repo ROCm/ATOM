@@ -49,7 +49,9 @@ class DiffusionJob:
     """
     conditions: list[dict[str, Any]] = field(default_factory=list)
     target: dict[str, Any] = field(default_factory=dict)
-    num_inference_steps: int = 50
+    num_inference_steps: int | None = None
+    """None: the replica's ``DiffusionConfig.num_inference_steps``, filled in when
+    the runner starts the job."""
     seed: int | None = None
 
     job_id: str = ""
@@ -69,11 +71,14 @@ class DiffusionJob:
     def __post_init__(self) -> None:
         if not self.job_id:
             self.job_id = f"job-{next(DiffusionJob.counter)}"
-        if self.num_inference_steps < 1:
-            raise ValueError(
-                f"num_inference_steps must be >= 1, got {self.num_inference_steps}"
-            )
-        self.total_steps = self.total_steps or self.num_inference_steps
+        if self.num_inference_steps is not None:
+            self.set_steps(self.num_inference_steps)
+
+    def set_steps(self, steps: int) -> None:
+        if steps < 1:
+            raise ValueError(f"num_inference_steps must be >= 1, got {steps}")
+        self.num_inference_steps = steps
+        self.total_steps = self.total_steps or steps
 
     @property
     def is_finished(self) -> bool:

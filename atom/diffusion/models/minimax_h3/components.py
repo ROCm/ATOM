@@ -4,7 +4,6 @@
 """MiniMax-H3 networks other than the DiT: both VAEs, the text encoder,
 and DiT weight loading."""
 
-import contextlib
 import json
 import logging
 import os
@@ -12,6 +11,8 @@ from typing import Any
 
 import torch
 
+from atom.diffusion.host_staging import HostStagedModel
+from atom.diffusion.latents import denormalize_latents
 from atom.diffusion.models.minimax_h3.layout import (
     unpack_audio_tokens,
     unpatchify_video_tokens,
@@ -112,35 +113,6 @@ def latent_stats(path: str) -> tuple[list[float], list[float]] | None:
     if mean is None or std is None:
         return None
     return list(mean), list(std)
-
-
-def denormalize_latents(
-    latents: torch.Tensor,
-    *,
-    mean: list[float] | torch.Tensor,
-    std: list[float] | torch.Tensor,
-    name: str = "vae",
-) -> torch.Tensor:
-    """``z * std + mean`` over the channel axis (dim 1). Returns a new tensor."""
-    mean_t = torch.as_tensor(mean, device=latents.device, dtype=latents.dtype)
-    std_t = torch.as_tensor(std, device=latents.device, dtype=latents.dtype)
-    if mean_t.ndim != 1 or std_t.ndim != 1:
-        raise ValueError(f"{name} latents_mean/std must be 1-D")
-    if mean_t.shape != std_t.shape:
-        raise ValueError(
-            f"{name} mean/std shape mismatch: {tuple(mean_t.shape)} vs "
-            f"{tuple(std_t.shape)}"
-        )
-    if latents.ndim < 2:
-        raise ValueError(f"{name} latents need a channel dimension")
-    if int(latents.shape[1]) != int(mean_t.shape[0]):
-        raise ValueError(
-            f"{name} channel mismatch: latents.shape[1]="
-            f"{int(latents.shape[1])} vs {int(mean_t.shape[0])} stats"
-        )
-    view = [1] * latents.ndim
-    view[1] = int(mean_t.shape[0])
-    return latents * std_t.view(*view) + mean_t.view(*view)
 
 
 def crop_to_canvas(frames: torch.Tensor, *, height: int, width: int) -> torch.Tensor:
@@ -246,7 +218,7 @@ MINIMAX_H3_SELECTED_LM_LAYER = 50
 MINIMAX_H3_TEXT_DIM = 5120
 
 
-class MiniMaxH3TextEncoder:
+class MiniMaxH3TextEncoder(HostStagedModel):
     """Wraps Qwen3-VL and returns H3's ``[T, 5120]`` conditioning rows."""
 
     def __init__(
@@ -257,12 +229,9 @@ class MiniMaxH3TextEncoder:
         device: torch.device | str,
         processor: Any | None = None,
     ):
-        self.model = model
+        super().__init__(model, device=device)
         self.tokenizer = tokenizer
         self.processor = processor
-        self.device = torch.device(device)
-        # Populated on first resident_on(): the pinned, authoritative host copy.
-        self._host_tensors: list[tuple[torch.Tensor, torch.Tensor]] | None = None
 
     @classmethod
     def from_pretrained(
@@ -329,65 +298,6 @@ class MiniMaxH3TextEncoder:
         """
         rows, _ = self.encode_with_tags(prompt, images)
         return rows
-
-    def _tensors(self):
-        yield from self.model.parameters()
-        yield from self.model.buffers()
-
-    def to(self, device: torch.device | str) -> "MiniMaxH3TextEncoder":
-        """Move the encoder and remember where it is."""
-        self.model = self.model.to(device)
-        self.device = torch.device(device)
-        return self
-
-    def prime_host_cache(self) -> None:
-        """Pin the host weights once, so no request pays for it.
-
-        Pinning 50 GiB takes ~11 s; done at load it is startup cost, done
-        lazily it lands on the first request.
-        """
-        if self._host_tensors is not None:
-            return
-        self._host_tensors = []
-        for tensor in self._tensors():
-            host = tensor.data
-            if host.device.type == "cpu" and not host.is_pinned():
-                try:
-                    host = host.pin_memory()
-                except RuntimeError:  # pragma: no cover - host-dependent
-                    logger.warning("could not pin host weights; uploads will be slower")
-            tensor.data = host
-            self._host_tensors.append((tensor, host))
-
-    @contextlib.contextmanager
-    def resident_on(self, device: torch.device | str):
-        """Hold the encoder on ``device`` for one encode, then release it.
-
-        H3 encodes once per request and never touches the encoder again, but at
-        50 GiB it is the largest resident tensor on the main rank -- leaving it
-        beside the DiT overflows a 192 GB card during denoise (measured: the
-        first served request died with 182 GiB allocated).
-
-        Weights are read-only under inference, so the host copy stays
-        authoritative and releasing is just dropping the device copy: no
-        copy-back. With the host side pinned that turns a 12.7 s round trip
-        into a ~2 s upload.
-        """
-        self.prime_host_cache()
-
-        for tensor, host in self._host_tensors:
-            tensor.data = host.to(device, non_blocking=True)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        self.device = torch.device(device)
-        try:
-            yield self
-        finally:
-            for tensor, host in self._host_tensors:
-                tensor.data = host
-            self.device = torch.device("cpu")
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
 
     @torch.no_grad()
     def encode_ids(

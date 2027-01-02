@@ -86,6 +86,18 @@ class DiffusionBatch:
     def set(self, key: str, value: Any) -> None:
         self.tensors[key] = value
 
+    def report_progress(self, step: int, total: int) -> None:
+        """Record denoise progress on the job and forward it to any listener.
+
+        The job fields are what an in-process caller polls; the listener is how
+        the serving worker pushes progress to the API process without the
+        denoise loop knowing a socket exists.
+        """
+        self.job.current_step, self.job.total_steps = step, total
+        sink = self.meta.get("on_progress")
+        if sink is not None:
+            sink(step, total)
+
 
 class PipelineStage(ABC):
     """Base class for a diffusion pipeline stage."""
@@ -144,6 +156,9 @@ class ComposedPipeline(ABC):
     """
 
     pipeline_name: str = "ComposedPipeline"
+
+    default_inference_steps: ClassVar[int] = 50
+    """Denoise steps when neither the server nor the request gives a number."""
 
     #: Component registry keys this pipeline cannot run without.
     required_components: tuple[str, ...] = ()
@@ -265,6 +280,29 @@ class ComposedPipeline(ABC):
             return True
         return self.ulysses.is_main
 
+    def _run_and_broadcast(
+        self, stage: PipelineStage, batch: DiffusionBatch
+    ) -> DiffusionBatch:
+        """Run ``stage`` on rank 0 and give every rank its outputs.
+
+        A failure is broadcast like a result. The other ranks are already
+        waiting, so rank 0 raising alone would leave them there.
+        """
+        if not self.ulysses.is_main:
+            outputs, failure = self.ulysses.broadcast_object(None)
+            if failure is not None:
+                raise RuntimeError(f"{stage.name} failed on rank 0: {failure}")
+            batch.tensors.update(outputs)
+            return batch
+        try:
+            batch = stage(batch, self.config)
+            outputs = {k: batch.tensors[k] for k in stage.produces}
+        except Exception as exc:
+            self.ulysses.broadcast_object((None, f"{type(exc).__name__}: {exc}"))
+            raise
+        self.ulysses.broadcast_object((outputs, None))
+        return batch
+
     def forward(self, batch: DiffusionBatch) -> DiffusionBatch:
         """Run every stage in order and return the final batch."""
         self.verify_components()
@@ -273,23 +311,10 @@ class ComposedPipeline(ABC):
         for stage in self.stages:
             t0 = time.perf_counter()
 
-            if self._should_run(stage):
-                batch = stage(batch, self.config)
-            elif stage.parallelism is StageParallelism.MAIN_RANK_BROADCAST:
-                # Non-main ranks still need the declared outputs, so they wait
-                # here rather than skipping ahead with a hollow batch.
-                pass
-
             if stage.parallelism is StageParallelism.MAIN_RANK_BROADCAST:
-                payload = (
-                    {k: batch.tensors.get(k) for k in stage.produces}
-                    if self.ulysses.is_main
-                    else None
-                )
-                payload = self.ulysses.broadcast_object(payload)
-                if not self.ulysses.is_main and payload:
-                    batch.tensors.update(payload)
-                stage.verify_outputs(batch)
+                batch = self._run_and_broadcast(stage, batch)
+            elif self._should_run(stage):
+                batch = stage(batch, self.config)
 
             self.last_stage_times[stage.name] = time.perf_counter() - t0
 

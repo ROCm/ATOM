@@ -52,10 +52,9 @@ class JobScheduler:
         job.status = JobStatus.QUEUED
         self.waiting.append(job)
         logger.info(
-            "queued %s (task=%s, steps=%d); depth now %d",
+            "queued %s (task=%s); depth now %d",
             job.job_id,
             job.task or "-",
-            job.num_inference_steps,
             depth + 1,
         )
         return job

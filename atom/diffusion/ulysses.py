@@ -92,6 +92,27 @@ class UlyssesGroup:
         # recv[i] is rank i's tokens for our head slice -> concatenate on tokens.
         return recv.reshape(w * s_local, h_local, dim)
 
+    def scatter_heads_many(self, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """``scatter_heads`` for several tensors in one all-to-all.
+
+        Head counts may differ (GQA); tokens, head dim and dtype must match.
+        """
+        w = self._world_size
+        if w == 1:
+            return tensors
+        for x in tensors:
+            self._check_rank3(x)
+            self._check("local sequence length", x.shape[0] * w, x.shape[1])
+        s_local, _, dim = tensors[0].shape
+        # Concatenate each destination rank's heads, not the whole head axes,
+        # so one equal split carries every tensor's slice for that rank.
+        per_rank = [x.shape[1] // w for x in tensors]
+        packed = torch.cat(
+            [x.reshape(s_local, w, h, dim) for x, h in zip(tensors, per_rank)], dim=2
+        )
+        out = self.scatter_heads(packed.view(s_local, w * sum(per_rank), dim))
+        return out.split(per_rank, dim=1)
+
     def gather_heads(self, x: torch.Tensor) -> torch.Tensor:
         """[S_total, H_local, D] -> [S_local, H, D] (post-attention)."""
         w = self._world_size
@@ -107,6 +128,14 @@ class UlyssesGroup:
         dist.all_to_all_single(recv, send, group=self._group)
         # recv[i] is head-group i for our token slice -> concatenate on heads.
         return recv.permute(1, 0, 2, 3).reshape(s_local, h_local * w, dim)
+
+    def gather_rows(self, x: torch.Tensor) -> torch.Tensor:
+        """[S_local, C] -> [S_total, C]: every rank's rows, on every rank."""
+        if self._world_size == 1:
+            return x
+        out = x.new_empty(self._world_size * x.shape[0], *x.shape[1:])
+        dist.all_gather_into_tensor(out, x.contiguous(), group=self._group)
+        return out
 
     def broadcast_object(self, obj, src: int = 0):
         """Share a Python object from ``src`` to the group.

@@ -9,10 +9,10 @@ loop over them, VAE decode, and text-encoder parity with the reference.
 import pytest
 import torch
 
+from atom.diffusion.latents import denormalize_latents
 from atom.diffusion.models.minimax_h3.arch import MiniMaxH3DiTArchConfig
 from atom.diffusion.models.minimax_h3.components import (
     crop_to_canvas,
-    denormalize_latents,
     denormalize_pixels,
 )
 from atom.diffusion.models.minimax_h3.conditioning import (
