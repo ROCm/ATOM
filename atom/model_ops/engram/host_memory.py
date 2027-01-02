@@ -41,7 +41,6 @@ import functools
 import logging
 import mmap
 import os
-import resource
 import sys
 import threading
 import time
@@ -51,6 +50,7 @@ import numpy as np
 import torch
 
 from atom.distributed.group_agreement import group_agree
+from atom.process_env import memlock_hint
 from atom.utils import envs, hip_runtime
 
 logger = logging.getLogger("atom")
@@ -1217,13 +1217,10 @@ def _warn_unlocked(err: int, nbytes: int) -> None:
     if _UNLOCKED_WARNED:
         return
     _UNLOCKED_WARNED.append(True)
-    hint = ""
-    soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
-    if err in (errno.EPERM, errno.ENOMEM) and soft != resource.RLIM_INFINITY:
-        hint = f"; RLIMIT_MEMLOCK is {soft / 1024**3:.2f} GiB, raise it"
+    hint = memlock_hint() if err in (errno.EPERM, errno.ENOMEM) else ""
     logger.warning(
-        "engram: mlock of %.2f GiB refused (%s)%s; reclaim can then stall "
-        "the GPU queues under host memory pressure",
+        "engram: mlock of %.2f GiB refused (%s); reclaim can then stall "
+        "the GPU queues under host memory pressure%s",
         nbytes / 1024**3,
         os.strerror(err),
         hint,

@@ -23,6 +23,7 @@ from atom.entrypoints.openai.tool_parser.registry import (
     TOOL_CALL_PARSER_HELP,
     validate_tool_call_parser,
 )
+from atom.utils import set_ulimit
 from atom.utils.gc_utils import (
     freeze_gc_heap,
     maybe_attach_gc_debug_callback,
@@ -407,6 +408,9 @@ def launch_atomesh(atomesh_runner: Any, raw_args: list[str]) -> None:
 
 
 def main() -> None:
+    # Before anything is started, so that the engine processes inherit it: many
+    # concurrent connections would exhaust the open files.
+    set_ulimit()
     raw_args = sys.argv[1:]
     for arg in raw_args:
         if arg in ("--version", "-V"):

@@ -35,6 +35,7 @@ from typing import Any
 import torch
 
 from atom.ec_transfer.base import EcStoreFull, dtype_name, handle_mismatch
+from atom.process_env import memlock_hint
 from atom.utils import envs, mooncake_hca
 from atom.utils.network import get_ip
 from atom.utils.pci_topology import gpu_pci_bdf
@@ -107,7 +108,9 @@ def _open_engine(
 def _register(engine: Any, buf: torch.Tensor) -> None:
     ret = engine.register_memory(buf.data_ptr(), buf.numel())
     if ret != 0:
-        raise RuntimeError(f"Mooncake register_memory failed (ret={ret})")
+        raise RuntimeError(
+            f"Mooncake register_memory failed (ret={ret}){memlock_hint()}"
+        )
 
 
 def _sync(buf: torch.Tensor) -> None:

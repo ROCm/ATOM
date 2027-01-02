@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from unittest import mock
+
 import pytest
 
 from atom.entrypoints.atomesh import server as atomesh_server
@@ -70,6 +72,13 @@ def test_a_backend_on_the_command_line_is_kept_alone(backend):
     """The command line's backend wins and is not given twice."""
     argv = _router_argv(["mesh-only", *WORKERS, *backend])
     assert argv == [*WORKERS, *backend]
+
+
+def test_the_open_file_limit_is_raised_first(monkeypatch):
+    stop = mock.Mock(side_effect=SystemExit("raised"))
+    monkeypatch.setattr(atomesh_server, "set_ulimit", stop)
+    with pytest.raises(SystemExit, match="raised"):
+        atomesh_server.main()
 
 
 def test_pd_launch_prints_the_encode_workers(capsys):

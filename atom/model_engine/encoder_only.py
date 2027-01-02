@@ -24,6 +24,7 @@ from atom.model_engine.multimodal_runtime import multimodal_cache_seed
 from atom.model_loader.loading_core import load_weights_into_model
 from atom.model_loader.weight_iterator import safetensors_weights_iterator
 from atom.models.registry import support_model_arch_dict
+from atom.process_env import raise_memlock_limit
 from atom.utils import resolve_obj_by_qualname
 
 logger = logging.getLogger("atom")
@@ -119,6 +120,7 @@ def create_encoder_only(config: Config) -> EncoderOnly:
     ``gpu_memory_utilization`` of the GPU leaves."""
     from atom.ec_transfer import create_writer
 
+    raise_memlock_limit()  # the writer registers the pool in this process
     arch = config.hf_config.architectures[0]
     qualname = support_model_arch_dict.get(arch)
     model_cls = resolve_obj_by_qualname(qualname) if qualname else None

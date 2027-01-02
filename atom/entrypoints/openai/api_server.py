@@ -93,7 +93,7 @@ from atom.structured_output.validation import (
     validate_responses_output,
     validate_tool_calls,
 )
-from atom.utils import envs
+from atom.utils import envs, set_ulimit
 from atom.utils.arg_parser import FlexibleArgumentParser
 from atom.utils.gc_utils import (
     arm_reclaim_watch,
@@ -5036,6 +5036,10 @@ async def set_offload_lookups(raw_request: Request):
 def main():
     """Main entry point for the server."""
     global engine, encoder, _stop_grpc_server
+
+    # Before anything is started, so that the engine processes inherit it: many
+    # concurrent connections would exhaust the open files.
+    set_ulimit()
 
     parser = FlexibleArgumentParser(description="ATOM OpenAI API Server")
     EngineArgs.add_cli_args(parser)

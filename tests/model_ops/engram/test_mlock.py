@@ -95,9 +95,7 @@ def test_refused_lock_registers_and_warns_once(
     fake_libc, monkeypatch, caplog, err, hint
 ):
     fake_libc.lock_errno = err
-    monkeypatch.setattr(
-        host_memory.resource, "getrlimit", lambda what: (64 << 10, 64 << 10)
-    )
+    monkeypatch.setattr(resource, "getrlimit", lambda what: (64 << 10, 64 << 10))
     runs, rt = host_memory._PageRuns(), Cudart()
     with caplog.at_level(logging.WARNING):
         held = [runs.acquire(rt, 0, 4 * PAGE)]

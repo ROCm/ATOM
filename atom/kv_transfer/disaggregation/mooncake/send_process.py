@@ -28,6 +28,7 @@ from atom.kv_transfer.disaggregation.pd_producer import (
     producer_chunked_transfer,
 )
 from atom.kv_transfer.disaggregation.staging_config import minimax_page_staging
+from atom.process_env import memlock_hint
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -432,7 +433,8 @@ def _connector_class():
                 sizes += chunks
             if self.transfer_engine.batch_register_memory(ptrs, sizes) != 0:
                 raise RuntimeError(
-                    "the send process could not register its staging and slot regions"
+                    "the send process could not register its staging and slot "
+                    f"regions{memlock_hint()}"
                 )
             self._local_metadata = self._make_local_metadata(num_slots=self._num_slots)
             self._warm_gathers()

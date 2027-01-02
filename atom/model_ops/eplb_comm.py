@@ -54,6 +54,7 @@ from typing import Any
 import torch
 
 from atom.distributed.group_agreement import group_agree, group_max, group_max_each
+from atom.process_env import memlock_hint
 from atom.utils.hip_runtime import clear_hip_last_error
 from atom.utils.network import get_ip
 
@@ -908,9 +909,14 @@ class _MoriIoSlabCommunicator(_MoriEplbCommunicator):
         )
 
     def _register(self, ptr: int, nbytes: int) -> Any:
-        return self._engine.register_memory(
-            ptr, nbytes, self._device_id, self._mori_io.MemoryLocationType.GPU
-        )
+        try:
+            return self._engine.register_memory(
+                ptr, nbytes, self._device_id, self._mori_io.MemoryLocationType.GPU
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"MoRIIO could not register {nbytes} bytes: {e}{memlock_hint()}"
+            ) from e
 
     def _acquire_engine(self, ip: str) -> tuple[Any, set[bytes]]:
         engine_key = (

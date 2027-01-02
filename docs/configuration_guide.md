@@ -499,6 +499,15 @@ anything else (including unset) as `False`, unless noted otherwise.
 | `ATOM_PROFILER_MORE` | `str` | `"0"` | `atom/model_engine/model_runner.py` | Set to `"1"` to enable detailed profiling (`record_shapes`, `with_stack`, `profile_memory`) |
 | `HF_TOKEN` | `str` | `None` | `atom/config.py` (`get_hf_config`) | HuggingFace authentication token for gated model downloads |
 
+## Process limits ATOM raises
+
+ATOM raises two soft limits, each in the process that needs it:
+
+- `RLIMIT_NOFILE`, to 65535 or the hard limit, whichever is lower: the OpenAI API server and the Python ATOMesh server at their start, for many concurrent connections. The engine processes inherit it.
+- `RLIMIT_MEMLOCK`, to the hard limit: every model runner worker, and the server with `--encoder-only`, before they register memory for RDMA. It holds for the whole process, not for RDMA alone. DeepSeek-V4.1's Engram tables, which are `mlock`ed while they are registered, are then locked too where the soft limit had refused it (a warning and possible queue stalls under host memory pressure). To cap locked memory, set the hard limit (`--ulimit memlock=<soft>:<hard>`) in a container without `CAP_IPC_LOCK`: a process that has it is not held to the limit.
+
+The `atomesh` binary and the diffusion server raise neither.
+
 ## Decision tree — choosing a compilation level
 
 ```

@@ -19,12 +19,13 @@ import msgpack
 import zmq
 
 from atom.kv_transfer.disaggregation.moriio.moriio_common import (
+    _MORIIO_AVAILABLE,
     MoRIIOConstants,
     Role,
-    _MORIIO_AVAILABLE,
     get_role,
 )
 from atom.kv_transfer.disaggregation.types import RemoteAllocInfo
+from atom.process_env import memlock_hint
 from atom.utils import make_zmq_path, make_zmq_socket
 
 if _MORIIO_AVAILABLE:
@@ -127,7 +128,9 @@ class MoRIIOWrapper:
             assert desc is not None, "register_memory returned None"
             packed = desc.pack()
         except Exception as e:
-            raise ValueError(f"Failed to register local memory: {e}") from e
+            raise ValueError(
+                f"Failed to register local memory: {e}{memlock_hint()}"
+            ) from e
         self.local_memory_descs.append(desc)
         self.local_memory_registered = True
         return packed
