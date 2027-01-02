@@ -384,7 +384,8 @@ def test_words_are_stored_before_the_next_step_writes_over_their_source(monkeypa
     proc.is_deferred_out, proc.use_spec, proc.num_spec_tokens = True, True, 15
     proc.clean()
     mirror, rng, expected = output_words(proc), torch.Generator().manual_seed(0), []
-    for n in [1, 3, BS, 2] * 10:
+
+    def send(n):
         rows = torch.randint(-1, 1 << 30, (n, 18), generator=rng, dtype=torch.int32)
         status = torch.randint(0, 16, (3, BS), generator=rng, dtype=torch.int32)
         at = 0 if n == 1 else slice(None)  # a prefill's ids have one dimension
@@ -397,11 +398,22 @@ def test_words_are_stored_before_the_next_step_writes_over_their_source(monkeypa
         proc.send_draft_token_ids_to_cpu(drafts)
         rows.fill_(STALE)
         status.fill_(STALE)
+
+    def receive():
+        got = *proc.recv_spec_status(), proc.recv_async_output(proc.token_ids_cpu)
+        got += (proc.recv_draft_token_ids(),)
+        for value, want in zip(got, expected.pop(0)):
+            assert torch.equal(torch.from_numpy(value), want)
+
+    for n in [1, 3, BS, 2] * 10:
+        send(n)
         if len(expected) > 2:  # two steps late, in words others have used before
-            got = *proc.recv_spec_status(), proc.recv_async_output(proc.token_ids_cpu)
-            got += (proc.recv_draft_token_ids(),)
-            for value, want in zip(got, expected.pop(0)):
-                assert torch.equal(torch.from_numpy(value), want)
-    behind = ParkedStream(torch.cuda.current_stream())
-    proc._wait_for_pending_copies()
-    assert behind.is_parked()  # the last words were seen while their stream still ran
+            receive()
+
+    def sees_the_last_words_while_their_stream_runs():
+        send(2)
+        behind = ParkedStream(torch.cuda.current_stream())
+        proc._wait_for_pending_copies()  # drops the outputs, too
+        return behind.is_parked(), None
+
+    run_until_staged(sees_the_last_words_while_their_stream_runs)
