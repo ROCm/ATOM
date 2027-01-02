@@ -98,13 +98,14 @@ fn without_userinfo(admin: &str) -> String {
 /// one with a user or password, a query or a fragment is refused. An http(s) URL that
 /// names no host does not parse. The request is built from the URL as declared: one
 /// with a space or a control character, which the parser drops and the request keeps,
-/// is refused. The reason never repeats the URL.
+/// or with a backslash, which the parser reads as a slash, is refused. The reason never
+/// repeats the URL.
 fn check_admin(admin: &str) -> Result<(), &'static str> {
     if !(admin.starts_with("http://") || admin.starts_with("https://")) {
         return Err("must be an http(s) URL");
     }
-    if admin.contains(|c: char| c.is_whitespace() || c.is_control()) {
-        return Err("must not hold a space or a control character");
+    if admin.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
+        return Err("must not hold a space, a control character or a backslash");
     }
     let url = url::Url::parse(admin).map_err(|_| "is not a URL")?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -799,6 +800,7 @@ mod tests {
             (one("10.0.0.9:9003"), Some("must be an http(s) URL")),
             (one("http://:9003"), Some("is not a URL")),
             (one("http://10.0.0.9:9003 "), Some("hold a space")),
+            (one("http://10.0.0.9:9003\\"), Some("or a backslash")),
             (one(secret), Some("carry a user")),
             (one("http://10.0.0.9:9003?keys=a"), Some("carry a query")),
             (one("http://10.0.0.9:9003/#top"), Some("carry a query")),
