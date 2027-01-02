@@ -514,16 +514,19 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         )
         if self._verify_kv:
             request["page_digests"] = self._region_digests(src, src_slot)
-        if not sizes:
+        if not sizes.size:
             return []
         posted_at = time.monotonic() if self._transfer_stats else 0.0
+        # mori's binding fills a vector from any sequence of ints, under the
+        # GIL. A memoryview is one without a list built of the array first, which
+        # takes as long again: a push can have hundreds of thousands of segments.
         status = self.moriio_wrapper.write_remote_data_status(
-            sizes, l_offs, r_offs, session
+            memoryview(sizes), memoryview(l_offs), memoryview(r_offs), session
         )
         if self._transfer_stats:
             request["_page_stats"] = _FabricTransferStats(
                 posted_at=posted_at,
-                num_bytes=sum(sizes),
+                num_bytes=int(sizes.sum()),
                 num_blocks=len(dst),
                 num_segments=len(sizes),
             )
