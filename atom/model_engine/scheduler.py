@@ -1801,7 +1801,7 @@ class Scheduler:
         if not self._partial_prefill_count:
             return chunks
         num_batched_tokens = 0
-        for seq in self.running:
+        for seq in self.prefill_order.partials(self):
             if not seq.is_partial_prefill:
                 continue
             # Phase 1 skips a held seq, so its chunk is not pending work.
@@ -2508,8 +2508,8 @@ class Scheduler:
         budget: int,
     ) -> tuple[int, int]:
         """Phase 1 of `_schedule`: the next chunk of every partial prefill in
-        `seqs` (`running`, or the part of it the prefill order names), until
-        one gets no room within `budget` (`_prefill_limits().tokens`)."""
+        `seqs` (`running`, or the prefill order's part or arrangement of it),
+        until one gets no room within `budget` (`_prefill_limits().tokens`)."""
         for seq in seqs:
             if num_seqs_prefill >= self.max_num_seqs:
                 break

@@ -7,8 +7,10 @@ A `Scheduler` chooses one order object when it is built (`choose_prefill_order`)
 and calls it three times in `Scheduler._schedule`: to arrange `waiting` before
 the remote-KV pass (`arrange_waiting`); for Phase 1 (`resume`), the partial
 prefills in progress, before Phase 2 admits from `waiting`; and once Phase 2 is
-done (`after_admission`). Those calls, and what the order sets for the Phase 2
-between them (`held`, `phase2_heads`), are all the scheduler knows of it.
+done (`after_admission`). Those calls, what the order sets for the Phase 2
+between them (`held`, `phase2_heads`), and the order it takes the partial
+prefills in (`partials`, which the prefill probes read), are all the scheduler
+knows of it.
 
 `ArrivalOrder`, the default, leaves `waiting` as it stands, resumes the partial
 prefills in the order they run in, ahead of every waiting request, bounds
@@ -16,8 +18,12 @@ Phase 2 by nothing and keeps no state.
 
 `ShortestFirstAdmission` (ATOM_SCHED_SHORTEST_FIRST_AGE_S,
 ATOM_SCHED_PARTIAL_RESERVE_TOKENS) sorts the head of `waiting` shortest prefill
-first and leaves part of Phase 1's budget to the waiting requests; unlike the
-order below it runs with a KV connector.
+first and leaves part of Phase 1's budget to the waiting requests; unlike
+`ShortFirstOrder` it runs with a KV connector.
+
+`TailFirstOrder` (ATOM_PREFILL_TAIL_FIRST) only reorders the partial prefills:
+the ones with little left before the longer ones. `ShortestFirstAdmission`
+takes it too.
 
 `ShortFirstOrder` (ATOM_PREFILL_SHORT_FIRST_ROWS) puts the requests with little
 prefill left ahead of the long prompts, inside a step the DP group has already
@@ -30,6 +36,7 @@ from __future__ import annotations
 import itertools
 import math
 import time
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from atom.model_engine.sequence import Sequence, SequenceStatus
@@ -54,6 +61,14 @@ class ArrivalOrder:
         """Order `waiting` for the step, before the remote-KV pass. Arrival
         order leaves it as it stands."""
 
+    def partials(self, sched: Scheduler) -> Iterable[Sequence]:
+        """The running requests in the order `resume` offers the step to the
+        partial prefills among them. `Scheduler._partial_prefill_chunks` reads
+        it too, so the prefill probes and the DP cost estimate size the chunks
+        that will run. `ShortFirstOrder` has a `resume` of its own and leaves
+        them on running order."""
+        return sched.running
+
     def resume(
         self,
         sched: Scheduler,
@@ -68,7 +83,7 @@ class ArrivalOrder:
         # The steady decode state has none: skip the scan of `running`.
         if sched._partial_prefill_count > 0:
             return sched._resume_partial_prefills(
-                sched.running,
+                self.partials(sched),
                 scheduled_seqs,
                 num_scheduled_tokens,
                 num_seqs_prefill,
@@ -352,16 +367,87 @@ class ShortFirstOrder(ArrivalOrder):
         return len(front) + len(short)
 
 
-class ShortestFirstAdmission(ArrivalOrder):
+class TailFirstOrder(ArrivalOrder):
+    """Partial prefills with at most `tokens` left to compute first, fewest
+    left first, then the others in the order they run in; 0 is running order.
+    Phase 2 is as in arrival order.
+
+    A prompt cut at a state checkpoint has a last chunk of a few dozen tokens.
+    In running order that chunk waits for every step a longer prefill ahead of
+    it fills by itself, and its request keeps its seat and its KV meanwhile.
+
+    A partial prefill that `max_skips` steps in a row passed over takes its next
+    chunk first. A cost target needs that bound (`Scheduler._prefill_room`): a
+    step without room for a prefill far into its prompt can still have some for
+    a fresh request, which then goes ahead of it in the next step.
+    """
+
+    max_skips = 32
+
+    def __init__(self, tokens: int) -> None:
+        self.tokens = tokens
+        # Steps in a row that gave prefill to others and none to it, by
+        # `Sequence.id`.
+        self._skips: dict[int, int] = {}
+
+    def partials(self, sched: Scheduler) -> Iterable[Sequence]:
+        if not self.tokens:
+            return sched.running
+        due: list[Sequence] = []
+        tails: list[Sequence] = []
+        rest: list[Sequence] = []
+        for seq in sched.running:
+            if not seq.is_partial_prefill:
+                continue
+            if self._skips.get(seq.id, 0) >= self.max_skips:
+                due.append(seq)
+            elif seq.num_tokens - seq.num_cached_tokens <= self.tokens:
+                tails.append(seq)
+            else:
+                rest.append(seq)
+        tails.sort(key=lambda seq: seq.num_tokens - seq.num_cached_tokens)
+        return due + tails + rest
+
+    def resume(
+        self,
+        sched: Scheduler,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        num_seqs_prefill: int,
+        num_batched_tokens: int,
+        budget: int,
+    ) -> tuple[int, int]:
+        counts = super().resume(
+            sched,
+            scheduled_seqs,
+            num_scheduled_tokens,
+            num_seqs_prefill,
+            num_batched_tokens,
+            budget,
+        )
+        # A step that gave no partial a chunk passed none over: no scan then.
+        if self.tokens and scheduled_seqs:
+            # Rebuilt, so a request that has left `running` leaves no entry.
+            self._skips = {
+                seq.id: self._skips.get(seq.id, 0) + 1
+                for seq in sched.running
+                if seq.is_partial_prefill and seq.id not in scheduled_seqs
+            }
+        return counts
+
+
+class ShortestFirstAdmission(TailFirstOrder):
     """Shortest prefill first in `waiting` (`age_s`, ATOM_SCHED_SHORTEST_FIRST_AGE_S)
     and a reserve of the budget running chunked prefills leave to the waiting
     requests (`reserve_tokens`, ATOM_SCHED_PARTIAL_RESERVE_TOKENS); 0 turns
-    either off. Partials still go first, in the order they run in."""
+    either off. Partials still go first, in the order they run in or tails first
+    (`tail_tokens`, ATOM_PREFILL_TAIL_FIRST)."""
 
     # How far into `waiting` the sort looks; the rest keeps its order.
     depth = 64
 
-    def __init__(self, age_s: float, reserve_tokens: int) -> None:
+    def __init__(self, age_s: float, reserve_tokens: int, tail_tokens: int = 0) -> None:
+        super().__init__(tail_tokens)
         self.age_s = age_s
         self.reserve_tokens = reserve_tokens
 
@@ -432,7 +518,7 @@ class ShortestFirstAdmission(ArrivalOrder):
         num_batched_tokens: int,
         budget: int,
     ) -> tuple[int, int]:
-        """As in arrival order, on the `budget` less the reserve."""
+        """In the order of `partials`, on the `budget` less the reserve."""
         if sched._partial_prefill_count > 0:
             budget -= self.reserve(sched, budget)
         return super().resume(
@@ -512,8 +598,9 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     """The order `sched` gives prefill out in: `ShortFirstOrder` with
     ATOM_PREFILL_SHORT_FIRST_ROWS set, `ShortestFirstAdmission` with
     ATOM_SCHED_SHORTEST_FIRST_AGE_S or ATOM_SCHED_PARTIAL_RESERVE_TOKENS set,
-    `ARRIVAL_ORDER` otherwise. Refuses at startup a setting that cannot work,
-    and a server the order is not for."""
+    `TailFirstOrder` with ATOM_PREFILL_TAIL_FIRST set, `ARRIVAL_ORDER`
+    otherwise. Refuses at startup a setting that cannot work, and a server the
+    order is not for."""
     rows = envs.ATOM_PREFILL_SHORT_FIRST_ROWS
     age_s = envs.ATOM_SCHED_SHORTEST_FIRST_AGE_S
     reserve_tokens = envs.ATOM_SCHED_PARTIAL_RESERVE_TOKENS
@@ -526,6 +613,21 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         )
         if value
     ]
+    tail_tokens = envs.ATOM_PREFILL_TAIL_FIRST
+    if tail_tokens:
+        # The short-first order has its own rule for them, RapidServe's schedulers
+        # ask no order, and none has been run with a delay factor (below).
+        for other, is_set in (
+            ("ATOM_PREFILL_SHORT_FIRST_ROWS", rows),
+            ("--enable-rapidserve", config.enable_rapidserve),
+            ("--scheduler-delay-factor", config.scheduler_delay_factor > 0),
+        ):
+            if is_set:
+                raise ValueError(
+                    f"ATOM_PREFILL_TAIL_FIRST does not apply with {other}; unset one"
+                )
+    if tail_tokens and not switches:
+        return TailFirstOrder(tail_tokens)
     if not switches:
         return ARRIVAL_ORDER
     if config.enable_rapidserve:
@@ -538,8 +640,9 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         # with it, and the reserve would be left for a Phase 2 it holds.
         refusal = "--scheduler-delay-factor"
     elif config.enable_mixed_prefill_decode:
-        # A step's prefill then shares its forward with the decodes: no order
-        # has been written or run for it.
+        # A step's prefill then shares its forward with the decodes: neither
+        # the short-first order nor the shortest-first admission was written or
+        # run for it.
         refusal = "--enable-mixed-prefill-decode"
     elif rows == 0:
         # Refused where it has not been run: it was measured only with DP=1
@@ -562,7 +665,7 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         ):
             refusal = "prefill/decode disaggregation (a P/D transfer connector)"
         else:
-            return ShortestFirstAdmission(age_s, reserve_tokens)
+            return ShortestFirstAdmission(age_s, reserve_tokens, tail_tokens)
     else:
         if age_s > 0 or reserve_tokens > 0:
             # The short-first order splits the step between waiting requests

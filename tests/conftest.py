@@ -60,6 +60,7 @@ os.environ.pop("ATOM_DP_LM_HEAD_MODE", None)
 # another order's, refuse) every Scheduler a test builds; a test of one sets it.
 for _name in (
     "ATOM_PREFILL_SHORT_FIRST_ROWS",
+    "ATOM_PREFILL_TAIL_FIRST",
     "ATOM_SCHED_SHORTEST_FIRST_AGE_S",
     "ATOM_SCHED_PARTIAL_RESERVE_TOKENS",
 ):
