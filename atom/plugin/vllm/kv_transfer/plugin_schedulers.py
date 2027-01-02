@@ -135,6 +135,9 @@ class PluginMPScheduler(PluginSchedulerMixin, LMCacheMPConnectorScheduler):
 
     # vLLM's requests (`SeqView`) carry no ATOM status or leave reason.
     _supports_defer_decode_save = False
+    # vLLM fails a request whose promised load is dropped, so a load that has
+    # lost its pin must be able to ask for it again.
+    _queues_unanswered = False
 
     def enforce_transfer_deadlines(self) -> None:
         self._enforce_transfer_deadlines()

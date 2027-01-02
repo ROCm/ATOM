@@ -37,6 +37,7 @@ from atom.model_engine.page_unit_checkpoint import (
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Replay, Sequence, SequenceStatus, SequenceType
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
+from atom.plugin.vllm.kv_transfer.plugin_schedulers import PluginMPScheduler
 from atom.sampling_params import SamplingParams
 from tests.lmcache_mp_support import shipped_tokens as _shipped_tokens
 
@@ -881,7 +882,9 @@ def test_engine_gates_a_prefetched_answer_while_every_restore_slot_is_taken(
 ):
     # Prefetched lookups answer in order: two 2-chunk hits, then `third` chunks.
     engine, _connector, _adapter = engine_scheduler(
-        monkeypatch, adapter=_AsyncAdapter(_Client(0, status=[2, 2, third]))
+        monkeypatch,
+        adapter=_AsyncAdapter(_Client(0, status=[2, 2, third])),
+        parallel_config=SimpleNamespace(data_parallel_size=2, data_parallel_rank=0),
     )
     seqs = [
         Sequence(list(range(100 * i, 100 * i + 24)), 4, has_per_req_cache=True)
@@ -894,28 +897,36 @@ def test_engine_gates_a_prefetched_answer_while_every_restore_slot_is_taken(
         SequenceStatus.WAITING_FOR_REMOTE_KVS
     ] * 2 + [SequenceStatus.RUNNING if runs else SequenceStatus.WAITING]
     assert scheduled == ({seqs[2].id: seqs[2]} if runs else {})
+    monkeypatch.setenv("OFFLOAD_LOOKUP_DEFER_S", "0")  # then the idle vote wants a pass
+    assert [engine.has_forward_work() for _ in range(2)] == [runs, True]
 
 
 @pytest.mark.parametrize(
-    "ranks, dwdp, place, end",
-    [(1, 0, 0, 1002.0), (2, 1, 0, 1002.0), (2, 0, 0, 1030.0), (2, 0, 1, 1030.0)],
+    "ranks, host, place, end",
+    [(1, "", 0, 1002.0), (2, "dwdp", 0, 1002.0), (2, "vllm", 0, 1002.0)]
+    + [(2, "", 0, 1030.0), (2, "", 1, 1030.0)],
 )
-def test_a_silent_server_does_not_stop_a_dp_group(monkeypatch, ranks, dwdp, place, end):
+def test_a_silent_server_does_not_stop_a_dp_group(monkeypatch, ranks, host, place, end):
     """One DP rank that waits for its answer on this thread stops them all: there the
-    request waits in the queue, to the lookup's timeout, and then just runs. So does
-    one past the prefetch's depth. DWDP engines step alone, and wait as one does."""
+    request waits in the queue, to the lookup's timeout, and then just runs, also past
+    the prefetch's depth. DWDP engines step alone; vLLM fails a dropped load."""
     now, slept = [1000.0], []
     monkeypatch.setattr("time.monotonic", lambda: now[0] + sum(slept))
     monkeypatch.setattr("time.sleep", slept.append)
     monkeypatch.setenv("OFFLOAD_ASYNC_LOOKUP_DEPTH", "1")
+    if host == "vllm":
+        own, flag = mp_scheduler.LMCacheMPConnectorScheduler, "_queues_unanswered"
+        monkeypatch.setattr(own, flag, getattr(PluginMPScheduler, flag))
     parallel = SimpleNamespace(data_parallel_size=ranks, data_parallel_rank=0)
     adapter = _AsyncAdapter(_Client(2, lookup_done=False))
     engine, connector, _ = engine_scheduler(
-        monkeypatch, adapter=adapter, parallel_config=parallel, enable_dwdp=bool(dwdp)
+        monkeypatch,
+        adapter=adapter,
+        parallel_config=parallel,
+        enable_dwdp=host == "dwdp",
     )
     seqs = [Sequence([i] * 24, 4, has_per_req_cache=True) for i in range(place + 1)]
     engine.extend(seqs)
-    sid = str(seqs[place].id)
     for now[0] in (1000.0, end):
         engine.schedule()
         assert seqs[place].status == SequenceStatus.WAITING and not slept
@@ -923,7 +934,9 @@ def test_a_silent_server_does_not_stop_a_dp_group(monkeypatch, ranks, dwdp, plac
     now[0] = end + 0.1
     _, scheduled = engine.schedule()
     assert seqs[place].id in scheduled and bool(slept) == (end == 1002.0)
-    assert sid not in connector._lookup_defer_since  # preempted, it waits anew
+    assert (
+        str(seqs[place].id) not in connector._lookup_defer_since
+    )  # preempted, it waits anew
     if not slept:  # nor is one asked here, which the adapter would wait for
         assert connector._lookup_client.lookup([9] * 24, "not sent") is None
 
@@ -935,8 +948,9 @@ def test_a_dp_rank_asks_where_nothing_is_sent_ahead(monkeypatch, sends, depth):
     if sends:
         vars(adapter).update(dict.fromkeys(mp_lookup._ASYNC_ADAPTER_ATTRS))
     ranks = SimpleNamespace(data_parallel_size=2, data_parallel_rank=0)
-    engine, *_ = engine_scheduler(monkeypatch, adapter=adapter, parallel_config=ranks)
-    start_engine_load(engine)  # parks on the hit it asked for
+    made = engine_scheduler(monkeypatch, adapter=adapter, parallel_config=ranks)
+    assert not made[1].sends_lookup_at_admission
+    start_engine_load(made[0])  # parks on the hit it asked for
 
 
 def test_unaligned_hbm_handoffs_do_not_reserve_past_the_restore_slots(monkeypatch):

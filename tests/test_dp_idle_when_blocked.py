@@ -270,8 +270,6 @@ def test_vote_bounds_a_lookup_the_tier_keeps_deferring(make, monkeypatch):
     assert s.has_forward_work()  # the vote's window has run out: a pass
     s.kv_connector.sends_lookup_at_admission = True
     assert not s.has_forward_work()  # which would pass over the lookup as well
-    s.kv_connector.lookup_ready = lambda seq: True
-    assert s.has_forward_work()  # held for a restore slot: that needs the pass
 
 
 def test_request_held_at_the_pd_admission_gate_is_blocked(make):

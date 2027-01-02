@@ -204,6 +204,9 @@ class LMCacheMPConnectorScheduler(KVConnectorSchedulerBase):
     def lookup_would_defer(self, seq: Any) -> bool:
         return self._require_impl().lookup_would_defer(seq)
 
+    def lookup_ready(self, seq: Any) -> bool:
+        return self._require_impl().lookup_ready(seq)
+
     # The base class defines these as defaults, which would shadow `__getattr__`
     # and leave the impl's own unreached: forward each explicitly.
     def cancel_pending_load(self, seq: Any) -> None:

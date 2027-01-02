@@ -1751,8 +1751,7 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         step, and the answer is then consumed from the client without a second
         round trip -- the prefetch ATOM's own scheduler already does, with the
         same bounds: `OFFLOAD_ASYNC_LOOKUP_DEPTH=0` keeps lookups synchronous,
-        and past `OFFLOAD_LOOKUP_DEFER_S` the lookup is waited for as before, but
-        for `lmcache_mp` with DP ranks, which never waits.
+        and past `OFFLOAD_LOOKUP_DEFER_S` the lookup is waited for as before.
         A client that cannot look up asynchronously never reports one pending.
 
         The depth is one budget per scheduling pass, as ATOM's own scheduler

@@ -374,7 +374,8 @@ class _MPLookupClient(LookupClient):
         try:
             return self._advance(lookup_id)
         except Exception:
-            # Let the synchronous path ask again and surface the error there.
+            # Let the synchronous path ask again and surface the error there. Where
+            # `lookup` never asks, the request runs without the tier.
             phase = self._drop_failed(lookup_id)
             logger.warning(_ASYNC_LOOKUP_FAILED, lookup_id, phase, exc_info=True)
             return True
