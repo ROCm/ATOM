@@ -77,7 +77,7 @@ def _per_token(out, cls):
 # token may see zero HCA groups and the rest exactly one. Seq 1 sits well past a
 # boundary so it exercises the un-straddled case in the same batch. The two
 # trailing `-1` rows are the CG pad. Sequence context ends one past each group's
-# last position (130 and 304) -- the `pos + 1 <= ctx` the builders rely on.
+# last position (130 and 304), as in ATOM's own steps (`pos + 1 <= ctx`).
 POSITIONS = [126, 127, 128, 129, 300, 301, 302, 303, 0, 0]
 BATCH_ID = [0, 0, 0, 0, 1, 1, 1, 1, -1, -1]
 T_PAD = len(BATCH_ID)

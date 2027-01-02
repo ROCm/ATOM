@@ -82,7 +82,7 @@ HCA_RATIO = 128
 # cannot bind while `pos < ctx`, which `require_step_within_full_q` keeps true
 # at ATOM's producers of per-seq step lengths. The plugin bridges inherit the
 # same premise from the host engine's `positions` and do not check it; SGLang's
-# draft graph alone steps past `ctx`, and wants the count of its position too.
+# draft steps do pass `ctx`, and want the count of their position too.
 #
 # Every host-side count comes from these two. The Triton kernels take the ratio
 # as a `constexpr` and divide inline; keep the spellings identical.
