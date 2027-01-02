@@ -693,10 +693,15 @@ def test_context_cap_counts_a_prompt_in_progress_once(
 def test_context_cap_ignores_a_prompt_that_cannot_run_yet(monkeypatch, seq_factory):
     """Under PP one waits for its checkpoint while later passes are built."""
     monkeypatch.setenv(CAP, "600")
-    sched = _sched(256)
+    sched = _sched(256, pipeline_parallel_size=2, enable_prefix_caching=True)
+    blocks = sched.block_manager
+    monkeypatch.setattr(
+        blocks, "checkpoint_cut", lambda seq, *_: 256 * (seq.num_prompt_tokens == 1000)
+    )
+    monkeypatch.setattr(blocks, "checkpoint_when_scheduled", lambda seq, end: False)
     (long,) = _prompts(sched, seq_factory, 1000)
-    assert _capped_step(sched) == [long]
-    sched._checkpoint_holds[long.id] = 256
+    assert list(sched.schedule()[1].values()) == [long]
+    assert sched._checkpoint_holds == {long.id: 256}
     head = seq_factory(list(range(50_000, 50_190)))
     sched.add(head)
     assert list(sched.schedule()[1].values()) == [head]

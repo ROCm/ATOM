@@ -1803,7 +1803,8 @@ class Scheduler:
     def _partial_prefill_chunks(self, budget: int) -> list[tuple[int, int]]:
         """`(start, chunk)` of each partial prefill Phase 1 would resume this
         tick within `budget`, as it sizes them (`_partial_prefill_chunk`); a
-        held seq runs nothing."""
+        held seq runs nothing. The step limit, at which Phase 1 stops too, is
+        not applied."""
         chunks: list[tuple[int, int]] = []
         if not self._partial_prefill_count:
             return chunks
@@ -2517,7 +2518,8 @@ class Scheduler:
     ) -> tuple[int, int]:
         """Phase 1 of `_schedule`: the next chunk of every partial prefill in
         `seqs` (`running`, or the part of it the prefill order names), until
-        one gets no room within `budget` (`_prefill_limits().tokens`)."""
+        one gets no room within `budget` (`_prefill_limits().tokens`) or the
+        step limit."""
         for seq in seqs:
             if num_seqs_prefill >= self.max_num_seqs:
                 break
@@ -5847,9 +5849,10 @@ class Scheduler:
         the load takes milliseconds.
 
         Here the blocks are allocated and the load submitted on any tick (HOLD
-        or FIRE), wherever the request waits; its load leaves with this tick's
-        batch (`build_connector_meta`) or the idle-dispatch path. Nothing else
-        moves earlier:
+        or FIRE), wherever the request waits, but not behind the one the step
+        limit last stopped at; its load leaves with this tick's batch
+        (`build_connector_meta`) or the idle-dispatch path. Nothing else moves
+        earlier:
           - the request stays where it is in `waiting`, and Phase 2 reaches
             it in that order (`_prioritize_ready_remote_kv_requests` moves a
             finished load up only when the head is blocked, a load in flight
@@ -5892,9 +5895,10 @@ class Scheduler:
         hbs = bm.hash_block_size
         parked = 0
         head = list(itertools.islice(self.waiting, 0, self._EARLY_LOAD_SCAN))
-        ids = [seq.id for seq in head]
-        if self.step_limit.held in ids:
-            head = head[: ids.index(self.step_limit.held) + 1]
+        if (held := self.step_limit.held) is not None:
+            ids = [seq.id for seq in head]
+            if held in ids:
+                head = head[: ids.index(held) + 1]
         for seq in head:
             if parked >= self._EARLY_LOAD_PER_TICK:
                 break
