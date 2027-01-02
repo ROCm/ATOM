@@ -30,7 +30,7 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
         )
         self._writer.start()
         # Not `atexit`: a multiprocessing child ends without it.
-        multiprocessing.util.Finalize(None, self._stop, exitpriority=-1)
+        self._at_exit = multiprocessing.util.Finalize(None, self._stop, exitpriority=-1)
         # A child forked during a write would wait for the stream's lock forever.
         os.register_at_fork(
             before=self._writing.acquire,
@@ -54,9 +54,11 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
         self.queue.put(None)
         self._writer.join()
         with self.lock:  # what was logged meanwhile goes ahead of any further line
+            self._writer = threading.current_thread()
+            while not self.queue.empty():  # a `__del__` may log while it is written
+                self.queue.put(None)
+                self._write()
             self._stopped = True
-            self.queue.put(None)
-            self._write()
 
     def emit(self, record: logging.LogRecord) -> None:
         if self._stopped:

@@ -97,9 +97,12 @@ def test_no_line_overtakes_a_queued_one_at_exit(log):
         logger.info("second")
 
     handler._writer.join = other_threads_log_meanwhile
-    handler._stop()
+    stream.flush = lambda: stream.text[-6:] == "first\n" and logger.warning("__del__")
+    start = time.monotonic()
+    handler._at_exit()
     logger.warning("third")
-    assert stream.text == "zero\nfirst\nsecond\nthird\n"
+    assert stream.text == "zero\nfirst\nsecond\n__del__\nthird\n"
+    assert time.monotonic() - start < 4
 
 
 def _child(path):
