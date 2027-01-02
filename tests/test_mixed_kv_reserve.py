@@ -470,6 +470,7 @@ def test_capture_priming_does_not_replay_released_decode_buckets(
         max_num_batched_tokens=32,
         enable_mixed_prefill_decode=True,
         enable_tbo_decode=False,
+        enforce_eager=False,
     )
     # A fresh startup has [0]; sleep/wake leaves the old ladder behind even
     # though the recordings were released. Exercise the real capture entry.
@@ -574,6 +575,9 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
         enable_mixed_prefill_decode=True,
         dcp_config=SimpleNamespace(comm_backend="auto"),
         gpu_memory_utilization=0.9,
+        enforce_eager=False,
+        # the drafter's (``mtp_k`` below): a decode graph's one token a request
+        speculative_config=SimpleNamespace(num_speculative_tokens=0),
     )
     runner.forward_vars = {
         "input_ids": SimpleNamespace(gpu=torch.arange(7, 10)),
@@ -1189,7 +1193,7 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
         step_needs_eager=Mock(return_value=False),
         consumes_device_verdict=Mock(return_value=False),
         settles_spec_status=Mock(return_value=False),
-        query_lengths=Mock(return_value=batch.num_scheduled_tokens),
+        query_lengths=Mock(return_value=(batch.num_scheduled_tokens, False)),
         decode_spans=Mock(return_value=(4, lengths, cu)),
     )
     runner.arange_np = np.arange(32, dtype=np.int32)
@@ -1786,6 +1790,7 @@ def _budgeted_runner(
         is_multinode_tp=False,
         enable_rapidserve=False,
         kv_transfer_config=kv_transfer_config,
+        disagg_is_decode=False,
         enable_dwdp=False,
     )
     runner.drafter = SimpleNamespace(uses_confidence_schedule=True, mtp_k=7)
@@ -1796,6 +1801,7 @@ def _budgeted_runner(
     )
     runner.attn_metadata_builder = SimpleNamespace(
         state_owner=None,
+        supports_token_graph=False,
         state_transfer_slots=lambda: state_transfer_slots,
         state_transfer=lambda: (
             StateTransfer.copy("test-layout")

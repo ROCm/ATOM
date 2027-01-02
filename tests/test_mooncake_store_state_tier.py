@@ -26,6 +26,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     METADATA,
     SLOT,
     FakeGPUConnector,
+    _await_store_lookup,
     _completed_match,
     _config,
     _extra,
@@ -34,8 +35,15 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     _seq,
     aiter_arch,
     cluster,
+    scheduler_clock,
 )
 from test_offload_load_fence import PendingForward
+from test_state_checkpoint import (
+    PAGED_COPY_RUNTIME,
+    ckpt_config,
+    make_scheduler,
+    stateful_seq,
+)
 from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
@@ -61,7 +69,7 @@ from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
 from atom.kv_transfer.offload.hybrid.kimi_k3.state_tier import StateOffloadTier
 from atom.kv_transfer.offload.kv_store import pool as pool_mod
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
-from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
+from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata, LoadSpec
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store import keys, superseded_images
 from atom.kv_transfer.offload.mooncake_store import state_tier as store_k3
@@ -266,6 +274,7 @@ def test_the_state_tier_renews_synchronously(cluster, monkeypatch, caplog):
 def test_state_stores_loads_and_touches_ride_the_store_metadata(cluster):
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:
+        _bind_state(scheduler)
         assert scheduler.enqueue_state_stores([("op", [1, 2])])
         assert scheduler.enqueue_state_loads([("7", 11, 0)])
         assert scheduler.has_pending_work()
@@ -355,6 +364,106 @@ def test_an_image_is_found_in_the_kv_lookups_rpc(cluster, k3_worker):
         assert rpc == [keys.STORE_TAINT_KEY, *kv, *image_keys]
     finally:
         scheduler.close()
+
+
+def _exists_calls(cluster) -> list[list[str]]:
+    return [c[1] for st in cluster.stores for c in st.calls if c[0] == "exists"]
+
+
+@pytest.fixture
+def k3_scheduler(cluster, request):
+    config = _k3_config(offload_min_load_tokens=0)
+    scheduler = store_k3.MooncakeStoreStateScheduler(config)
+    request.addfinalizer(scheduler.close)
+    return scheduler
+
+
+@pytest.mark.parametrize("load_hash", [123, -1])
+def test_a_loads_renewal_asks_for_its_state_image_too(cluster, k3_scheduler, load_hash):
+    """In the RPC that renews its KV chunks. A KV-only load (-1) has no image."""
+    _bind_state(k3_scheduler)
+    seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+    seq.offload_joint = SimpleNamespace(load_hash=load_hash)
+    # The Store holds neither: that does not stop the load.
+    load = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=40)
+    assert k3_scheduler._ensure_lookup_pin(seq, "1", load)
+    backend = k3_scheduler._lookup_client.backend
+    image = backend.image_probe.image_keys(123) if load_hash == 123 else []
+    chunks = backend.renew_key_snapshot(seq, 0, 40)
+    assert _exists_calls(cluster) == [[keys.STORE_TAINT_KEY, *chunks, *image]]
+
+
+def test_a_state_load_without_a_kv_leg_renews_its_image(cluster, k3_scheduler):
+    """HBM still holds the KV, so no KV leg's renewal asks for the image: the build
+    that sends the load does. A save of the same request is no such leg."""
+    _bind_state(k3_scheduler)
+    seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+    seq.num_cached_tokens = 40
+    k3_scheduler.update_state_after_alloc(seq)
+    k3_scheduler.enqueue_state_loads([(1, 11, 0), (2, 22, 1)])
+    meta = k3_scheduler.build_connector_meta()
+    assert [(r.req_id, r.load_spec) for r in meta.requests] == [(1, None)]
+    image_keys = k3_scheduler._lookup_client.backend.image_probe.image_keys
+    images = [*image_keys(11), *image_keys(22)]
+    assert _exists_calls(cluster) == [[keys.STORE_TAINT_KEY, *images]]
+
+
+@pytest.fixture
+def parked_joint_load(cluster, monkeypatch, scheduler_clock, k3_scheduler):
+    """An engine that admitted a joint load on a tick that builds no metadata: the
+    rank yields its decode to a peer's prefill, so `schedule` returns None."""
+    config = ckpt_config(num_kvcache_blocks=160, offload_min_load_tokens=0)
+    engine = make_scheduler(config, state_runtime=PAGED_COPY_RUNTIME)
+    manager = engine.block_manager
+    # What an engine configured for the Store's state tier resolves at start.
+    manager._joint_chunk_tokens = CHUNK
+    manager.state_offload = state_offload.StateOffloadIndex()
+    manager.paged_state_checkpoints.attach_offload(manager.state_offload)
+    k3_scheduler.bind_block_manager(manager)
+    engine.kv_connector = k3_scheduler
+    seq = stateful_seq(list(range(48)))
+    backend = k3_scheduler._lookup_client.backend
+    images, image_keys = backend.image_probe.keys(seq)
+    held = [*backend.renew_key_snapshot(seq, 0, 40), *image_keys]
+    cluster.objects[MASTER] = dict.fromkeys(held, b"")
+    engine.add(seq)
+    _await_store_lookup(k3_scheduler, seq)
+    monkeypatch.setattr(engine, "_should_yield_decode_to_group_prefill", lambda _: True)
+    assert engine.schedule() is None
+    assert seq.offload_joint.load_hash == images[40 // CHUNK - 1]
+    return engine, seq
+
+
+def test_a_build_without_a_publish_ships_both_legs(cluster, parked_joint_load):
+    """A drain (`dispatch_new=False`) builds without publishing the state loads
+    first. Its KV leg alone would resume the request before the image landed."""
+    engine, seq = parked_joint_load
+    asked = _exists_calls(cluster)
+    meta = engine.kv_connector.build_connector_meta()
+    assert [r.req_id for r in meta.requests if r.load_spec] == [seq.id]
+    [(req_id, h, _slot)] = meta.state_loads
+    assert (req_id, h) == (seq.id, seq.offload_joint.load_hash)
+    # Its lookup has just leased both: nothing is renewed, with the KV or apart.
+    assert _exists_calls(cluster) == asked
+    # Handed over once: neither a publish nor the next build repeats it.
+    engine._publish_state_loads()
+    assert engine.kv_connector.build_connector_meta().state_loads == []
+
+
+def test_a_build_leaves_other_state_loads_for_the_publish(parked_joint_load):
+    """A queued state load whose KV leg is not in the metadata stays queued, also
+    when a save of its request is."""
+    engine, seq = parked_joint_load
+    manager = engine.block_manager
+    other = stateful_seq(list(range(48)))
+    manager.state_offload.note_stored(0x123)
+    assert manager._attach_state_slots(other, 0x123)
+    other.block_table, other.num_cached_tokens = [*range(100, 112)], 48
+    engine.kv_connector.update_state_after_alloc(other)
+    meta = engine.kv_connector.build_connector_meta()
+    assert [r.req_id for r in meta.requests if not r.load_spec] == [other.id]
+    assert [req_id for req_id, _h, _slot in meta.state_loads] == [seq.id]
+    assert manager.take_state_loads() == [(other.id, 0x123, other.state_slot)]
 
 
 def test_an_engine_that_cannot_load_asks_for_no_image(cluster):
@@ -753,6 +862,7 @@ def test_a_store_waiting_past_its_deadline_for_a_lane_returns_it_unread(
 def test_the_scheduler_stamps_a_steps_state_transfers_where_they_start(cluster):
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:
+        _bind_state(scheduler)
         assert scheduler.build_connector_meta().state_dispatched_at is None
         before = time.monotonic()
         assert scheduler.enqueue_state_stores([(StateStoreOperationId(1, 0), [0])])

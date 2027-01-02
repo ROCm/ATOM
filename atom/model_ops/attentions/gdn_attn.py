@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, ClassVar
 import numpy as np
 import torch
 import triton
+import triton.language as tl
 from aiter.dist.parallel_state import get_tp_group
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
@@ -27,6 +28,7 @@ from atom.model_ops.attention_gdn import GatedDeltaNet
 from atom.model_ops.fla_ops.chunk import CHUNK_SIZE
 from atom.model_ops.fla_ops.index import prepare_chunk_offsets
 from atom.model_ops.fla_ops.replayssm import (
+    _replayssm_advance,
     replayssm_buffer_shapes,
     replayssm_commit,
     replayssm_flush_wait,
@@ -198,7 +200,8 @@ class GDNAttentionMetadata:
     # token, so `spec_state_indices_tensor` collapses to a single slot per
     # request and `slot_idx` (1-D) addresses both the checkpoint pool and the
     # record buffers.  `write_pos` is the per-slot committed-record cursor,
-    # advanced once per forward by `replayssm_commit` (never by a layer).
+    # advanced once per forward by `replayssm_commit`, or on a spec decode by
+    # `_gdn_spec_decode_tail_kernel` (never by a layer).
     replayssm: bool = False
     slot_idx: torch.Tensor | None = None  # shape: [batch,]
     write_pos: torch.Tensor | None = None  # shape: [num_slots,]
@@ -220,6 +223,47 @@ def fork_read_table(write: torch.Tensor, read: torch.Tensor) -> torch.Tensor:
     from column `num_accepted - 1`; other rows read what they write."""
     forked = (read != write[:, 0]).unsqueeze(1)
     return torch.where(forked, read.unsqueeze(1), write)
+
+
+@triton.jit(do_not_specialize=["num_decodes", "T_MAX", "CAP"])
+def _gdn_spec_decode_tail_kernel(
+    masks,
+    query_start_loc,
+    cu_seqlens_q,
+    num_accepted,
+    write_pos,
+    slot_idx,
+    num_decodes,
+    T_MAX,
+    CAP,
+    MAX_BS: tl.constexpr,
+    REPLAY: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """A spec decode's GDN tail over ``MAX_BS`` request rows, ``num_decodes``
+    of them live: ``masks`` True / False, ``query_start_loc`` the live prefix
+    of ``cu_seqlens_q`` and then its last entry, ``num_accepted`` 1 past the
+    live rows, and under ``REPLAY`` the record cursor advance of
+    `replayssm_commit`."""
+    i = tl.arange(0, BLOCK)
+    rows = i < MAX_BS
+    live = i < num_decodes
+    tl.store(masks + i, live, mask=rows)
+    loc = tl.load(cu_seqlens_q + tl.minimum(i, num_decodes), mask=i <= MAX_BS)
+    tl.store(
+        query_start_loc + i,
+        loc.to(query_start_loc.dtype.element_ty),
+        mask=i <= MAX_BS,
+    )
+    tl.store(num_accepted + i, tl.full([BLOCK], 1, tl.int32), mask=rows & ~live)
+    if REPLAY:
+        slot = tl.load(slot_idx + i, mask=live, other=-1).to(tl.int64)
+        ok = live & (slot >= 0)
+        cursor = tl.load(write_pos + slot, mask=ok, other=0)
+        accepted = tl.load(num_accepted + i, mask=ok, other=0)
+        tl.store(
+            write_pos + slot, _replayssm_advance(cursor, accepted, T_MAX, CAP), mask=ok
+        )
 
 
 class GDNStateMixin(PoolRowsMixin):
@@ -366,6 +410,8 @@ class GDNStateMixin(PoolRowsMixin):
             dtype=torch.int32,
             device=self.device,
         )
+        # `_gdn_spec_decode_tail_kernel` covers the max_bs + 1 query start locs.
+        self.spec_tail_block = triton.next_power_of_2(self.max_bs + 1)
 
         gdn_metadata = {
             "spec_sequence_masks": self.spec_sequence_masks,
@@ -813,6 +859,10 @@ class GDNStateMixin(PoolRowsMixin):
             extra_entries=(DECODE_SNAPSHOT_SCRATCH_SLOTS if scratch else 0)
             + self.state_transfer_slots(),
         )
+
+    def replay_cursor(self) -> torch.Tensor | None:
+        """The runner's ReplaySSM cursor, `[num_slots]` int32; None without it."""
+        return self.model_runner.replayssm_write_pos if self.replayssm else None
 
     def _checkpoint_interval(self) -> int:
         cfg = self.model_runner.config
@@ -1689,12 +1739,11 @@ class GDNStateMixin(PoolRowsMixin):
             spec_token_size = min(
                 num_decodes * (self.num_spec + 1), batch.total_tokens_num
             )
-            # The token range is immutable. Masks must be restored when a
-            # larger batch reuses entries padded False by a smaller batch.
+            # The token range is immutable. The masks a smaller batch padded
+            # False are restored by `_spec_decode_tail`.
             spec_token_indx = self.spec_token_indx[:spec_token_size]
             non_spec_token_indx = self.non_spec_token_indx[:0]
             spec_sequence_masks = self.spec_sequence_masks[:num_reqs]
-            spec_sequence_masks.fill_(True)
             spec_state_indices_tensor = state_indices(self.spec_state_indices_tensor)
             non_spec_state_indices_tensor = None
             # Only when forked: every other spec step ships None, as before.
@@ -1785,7 +1834,8 @@ class GDNStateMixin(PoolRowsMixin):
     def _attach_replayssm(
         self, md: GDNAttentionMetadata, num_reqs: int, is_prefill: bool
     ) -> None:
-        """Fill the ReplaySSM fields and move the record cursor exactly once.
+        """Fill the ReplaySSM fields and move the record cursor exactly once
+        (a spec decode moves it in `_spec_decode_tail`).
 
         The cursor advance is a *forward-level* action, not a layer-level one:
         every linear-attention layer in the step must see the same `write_pos`,
@@ -1829,16 +1879,17 @@ class GDNStateMixin(PoolRowsMixin):
             write_pos.index_fill_(0, fork[0], -1)
             md.replayssm_fork_slots = fork
 
-        # Decode: apply the PREVIOUS step's accepted counts.  For non-spec
-        # decode `num_accepted_tokens` stays at its initialised value of 1,
-        # which is exactly one committed token per step.
-        replayssm_commit(
-            write_pos,
-            slot_idx,
-            self.num_accepted_tokens[:num_reqs],
-            self.replayssm_max_query_len,
-            self.replayssm_cache_len,
-        )
+        # Non-spec decode: one committed token per step, `num_accepted_tokens`
+        # at its initialised value of 1. A spec decode applies the PREVIOUS
+        # step's accepted counts in `_spec_decode_tail`.
+        if not self.use_spec_decode:
+            replayssm_commit(
+                write_pos,
+                slot_idx,
+                self.num_accepted_tokens[:num_reqs],
+                self.replayssm_max_query_len,
+                self.replayssm_cache_len,
+            )
 
     def _attach_gdn_decode_metadata(
         self,
@@ -1857,23 +1908,7 @@ class GDNStateMixin(PoolRowsMixin):
         # The state slots past `num_decodes` are PAD already: published from
         # the host with the attention metadata (`stage_decode`).
         if self.use_spec_decode:
-            self.spec_sequence_masks[num_decodes:].fill_(False)
-
-            self.spec_query_start_loc[: num_decodes + 1].copy_(
-                gdn_metadata.spec_query_start_loc[: num_decodes + 1], non_blocking=True
-            )
-            # Broadcast the final prefix directly: fill_(GPU scalar) creates
-            # a temporary device allocation on ROCm.
-            self.spec_query_start_loc[num_decodes + 1 :].copy_(
-                self.spec_query_start_loc[num_decodes : num_decodes + 1],
-                non_blocking=True,
-            )
-            gdn_metadata.spec_query_start_loc = self.spec_query_start_loc[
-                : num_decodes + 1
-            ]
-
-            self.num_accepted_tokens[num_decodes:].fill_(1)
-            gdn_metadata.num_accepted_tokens = self.num_accepted_tokens[:num_decodes]
+            self._spec_decode_tail(gdn_metadata, num_decodes)
         else:
             self.non_spec_query_start_loc[: num_decodes + 1].copy_(
                 gdn_metadata.non_spec_query_start_loc[: num_decodes + 1],
@@ -1888,6 +1923,29 @@ class GDNStateMixin(PoolRowsMixin):
             ]
 
         attn_metadata.gdn_metadata = gdn_metadata
+
+    def _spec_decode_tail(self, gdn_metadata, num_decodes: int) -> None:
+        """A spec decode's masks, query start loc, accepted-count padding and
+        (ReplaySSM) record cursor advance, in one launch."""
+        replay = self.replayssm
+        slot_idx = self.non_spec_state_indices_tensor.gpu
+        _gdn_spec_decode_tail_kernel[(1,)](
+            self.spec_sequence_masks,
+            self.spec_query_start_loc,
+            gdn_metadata.spec_query_start_loc,
+            self.num_accepted_tokens,
+            self.model_runner.replayssm_write_pos if replay else slot_idx,
+            slot_idx,
+            num_decodes,
+            self.replayssm_max_query_len,
+            self.replayssm_cache_len,
+            MAX_BS=self.max_bs,
+            REPLAY=replay,
+            BLOCK=self.spec_tail_block,
+            num_warps=1,
+        )
+        gdn_metadata.spec_query_start_loc = self.spec_query_start_loc[: num_decodes + 1]
+        gdn_metadata.num_accepted_tokens = self.num_accepted_tokens[:num_decodes]
 
     def _build_gdn_capture_metadata(self, bs: int):
         if self.use_spec_decode:
@@ -2336,13 +2394,14 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
         result["flydsl_work_plan"] = self.refresh_flydsl_plan(
             var["context_lens"].gpu[:running_bs]
         )
-        # Where the draft token this step writes goes. Returned, because a
-        # builder that returns no `slot_mapping` sends `EagleProposer` down its
-        # MLA branch, `kv_indices[kv_indptr[1:] - 1]`: a token slot at page
-        # size 1, but here a PAGE id, which the draft's KV write then treats as
-        # a token slot. That lands the MTP layer's K/V in block `id //
+        # Where the draft token this step writes goes: the slot of each row's
+        # newest token, -1 on a pad row. `EagleProposer` writes the draft's KV
+        # at exactly the `slot_mapping` a builder returns and has no fallback,
+        # so a builder returning none would leave the verify step's slots
+        # there. (The fallback it once had, `kv_indices[kv_indptr[1:] - 1]`, is
+        # a PAGE id here and put the MTP layer's K/V in block `id //
         # block_size` -- some other request's KV, or the units of a PAGE state
-        # checkpoint, whose image then restores corrupted.
+        # checkpoint, whose image then restores corrupted.)
         # A warmup's fabricated context_lens can point past block_tables, and
         # an idle rank's draft writes nowhere anyway: every row is padding.
         dummy = get_forward_context().context.is_dummy_run

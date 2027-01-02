@@ -55,6 +55,7 @@ from atom.kv_transfer.offload.mooncake_store.config import (
     StorePool,
     check_engine_compatibility,
     parse_mooncake_store_config,
+    worker_metrics_port,
 )
 from atom.kv_transfer.offload.mooncake_store.keys import (
     STORE_TAINT_KEY,
@@ -174,6 +175,9 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             master_server_addr=store_pool.master,
             protocol=cfg.protocol,
             rdma_devices=nic or "",
+            metrics_port=worker_metrics_port(
+                cfg, self._config, self._rank, self._world
+            ),
         )
         # Before the probe, whose put may leave a write behind.
         self._taint_marker = TaintMarker(client)

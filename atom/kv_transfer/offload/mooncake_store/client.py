@@ -239,6 +239,7 @@ class MooncakeStoreClient:
         master_server_addr: str,
         protocol: str,
         rdma_devices: str,
+        metrics_port: int | None = None,
     ) -> None:
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
@@ -257,6 +258,16 @@ class MooncakeStoreClient:
             protocol,
             rdma_devices,
             master_server_addr,
+            # Mooncake goes on without the endpoint, with a warning in its own
+            # log, when it cannot listen on the port.
+            **(
+                {}
+                if metrics_port is None
+                else {
+                    "enable_client_http_server": True,
+                    "client_http_port": metrics_port,
+                }
+            ),
         )
         if rc != 0:
             # The client exists from before `setup`, and so does whatever it

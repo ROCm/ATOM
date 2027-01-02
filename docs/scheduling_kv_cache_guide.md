@@ -499,7 +499,9 @@ def allocate(self, seq: Sequence):
 1. Claims the hit blocks `can_allocate` found. On the fast walk (`ATOM_PREFIX_FAST_WALK`) it takes the ids of the seq's last walk as one run (`kv.claim_many`), after checking only that their hashes still resolve to them (no check while `kv.index_version` is unchanged). Otherwise, and for a joint tail past that run, it names each block from the prompt chain (`_prompt_hashes`) and claims `kv.lookup(h)`. It compares no tokens: the walk did (the last hit block on the fast walk, every hit block on the per-block walk).
    - `kv.claim(block_id)`: `ref_count += 1` if live, otherwise take it off the free list with its contents intact. Deliberately not `kv.allocate`, whose reset would drop the hash and destroy the entry for everyone else.
    - A hash evicted since the probe stops the claim there and lowers the cached count to what was claimed.
-2. The rest of the block table is fresh blocks (`_fresh_block`: `kv.pop()` then `kv.allocate()`), and `seq.num_cached_tokens` is the cached blocks times the hash block size.
+2. The rest of the block table is fresh blocks, and `seq.num_cached_tokens` is the cached blocks times the hash block size.
+   - They come from one `kv.take_fresh(count)` (`_take_fresh_run`), which returns the blocks and the hashes whose content went for them.
+   - They go one by one (`_fresh_block`: `kv.pop()` then `kv.allocate()`), for the same blocks in the same order, where each needs a decision of its own: while the pool holds a PAGE checkpoint, which may have to go before a cached block or with one, and with a hybrid sliding-window pool. So they do from a pool whose `take_fresh` returns None: ATOM's own with SLRU or queue-aware retention, and a `umbp_pool` with a share ratio below 1.
 3. Full blocks are registered after their forward by `hash_blocks` (`kv.publish(block_id, h, token_ids)`), which also revokes another hash the block was still indexed under: indexed content never changes.
 
 **Per-request cache allocation (if `seq.has_per_req_cache`):**
@@ -546,7 +548,7 @@ A P/D producer keeps a finished request's KV blocks until the decode takes them,
 - **Finish.** When a request finishes with a hand-off, `Scheduler._stage_state_for_send` moves it to a free transfer slot (`BlockManager.move_state_to_transfer_slot`) before `request_finished` advertises the slot to the decode. Its live slots go back to admission at once; its KV blocks stay deferred as before.
 - **Copy.** `MoRIIOConnectorMetadata.state_stages` carries the (live slot, transfer slot) pair to the workers on the next step or idle tick. `ModelRunner._process_kvconnector_output_relocating` (bound over `process_kvconnector_output` at sizing) copies it with the builder's `relocate_state_slots`, ahead of the next forward on the same stream, and hands the pairs to the connector (`note_state_stages`), which records a CUDA event after the copy and pushes from the transfer slot only once it has fired. Without transfer slots none of this runs: the metadata is a plain `ConnectorMetadata` and the runner never reads `state_stages`.
 - **Fallback.** A request keeps its live slot when every transfer slot is taken.
-- **Sizing.** Each transfer slot costs one state slot's bytes per rank, taken from the KV budget (Kimi-K3 TP8: 57.4 MB with an fp32 SSM state). A request uses one whatever its DSpark size. Size N for the finished prefills that wait for the decode at once; P's `max_num_seqs` is a reasonable start.
+- **Sizing.** Each transfer slot costs one state slot's bytes per rank, taken from the KV budget (Kimi-K3 TP8 at DSpark size 2, with an fp32 SSM state: 57.4 MB, or 71.0 MB under ReplaySSM, whose records are part of the slot). A request uses one whatever its DSpark size. Size N for the finished prefills that wait for the decode at once; P's `max_num_seqs` is a reasonable start.
 - **Scope.** The KDA/GDN builder sizes them only for MoRIIO as the producer's only connector. Set anywhere else (a consumer, Mooncake, `kv_connector: multi`, a model other than KDA/GDN), the key sizes nothing and the runner logs a warning. A value that is not a non-negative integer is refused at startup. The split is logged at startup, and a `[Transfer Slots]` line after `[Pool Pressure]` reports `used/total, moved, found full`.
 
 ### Can-allocate and can-append checks
@@ -588,6 +590,15 @@ when the shipped chain is adopted (`register_received_prefix` and
 gates, the bounded replay, the checkpoint demand/end, the count of hit blocks
 already in use, and the fit. `allocate` claims the block ids the seq's last
 walk found, unless the index changed under them.
+
+A P/D receive skips the state gate: its producer writes the per-request state
+whole (`supplies_state`). Admission then lowers its hit to the prefix the receive
+keeps (`pd_receive_block_offset`), and it gets private blocks for the rest. A
+Mooncake receive keeps the whole hit when the producer's paging allows it. So
+does a MoRIIO push over RDMA of an MLA model (dense, or Kimi-K3's hybrid) or of
+MiniMax-M3 to a decode without DCP, from a producer with the same `block_size` and
+`dcp_size`.
+Any other MoRIIO receive keeps none.
 
 The probes that run every tick (the delayer's head check and probe, the DP
 chunk-cost estimate, with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill

@@ -293,6 +293,7 @@ def test_mega_backend_uses_global_dispatch_width(monkeypatch):
     layer = SimpleNamespace(
         _mega_w1=torch.empty(33, 1),
         local_num_experts=33,
+        activation=moe_mod.ActivationType.Silu,
         swiglu_limit=0.0,
     )
     backend = mega_module.MegaFusedExperts(
@@ -324,6 +325,7 @@ def _m31_block(monkeypatch, num_fused_shared_experts=0, routed_scaling_factor=1.
         def __init__(self, **kwargs):
             super().__init__()
             self.activation = kwargs["activation"]
+            self.swiglu_limit = kwargs["swiglu_limit"]
             self.quant_method = None
             self.num_fused_shared_experts = num_fused_shared_experts
             # As FusedMoE.__init__ decides it.
@@ -393,8 +395,9 @@ def _mega_method(monkeypatch, layer, a_quant_dtype=None):
     method = object.__new__(moe_mod.MegaMxfp4MoEMethod)
     method.moe = SimpleNamespace(max_num_tokens=512, a_quant_dtype=a_quant_dtype)
     method.fused_experts = None
-    method.hidden_size = 16
-    method.intermediate_size = 8
+    method.pad_align = 8
+    layer.quant_method = method
+    layer.hidden_size, layer.intermediate_size_per_partition = 16, 8
 
     def make_prepare_finalize():
         state.prepared += 1

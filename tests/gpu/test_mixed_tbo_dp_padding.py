@@ -61,6 +61,7 @@ def test_unequal_dp_rows_keep_token_padding_and_restore_full_draft_state(
             total_kv=128,
             state=state,
             swa_dest_rows=None,
+            swa_batch_ids=torch.zeros(sum(lengths), device=device, dtype=torch.int32),
         )
 
     pslots = list(range(10, 10 + len(prefill)))

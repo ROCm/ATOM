@@ -54,8 +54,8 @@ def _attn(layer_id, ratio):
     return NS(
         layer_id=layer_id,
         compress_ratio=ratio,
-        compressor=NS(),
-        indexer=NS(compressor=NS()),
+        compressor=NS() if ratio else None,
+        indexer=NS(compressor=NS()) if ratio == 4 else None,
     )
 
 
