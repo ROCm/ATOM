@@ -425,8 +425,8 @@ def test_mla_builder_publishes_fp4_index_scale_plane_to_lmcache_mp(
         "mla.kv",
         "dsa.index_cache",
         "dsa.index_cache",
-        "mla.index_scale.layer_0",
-        "mla.index_scale.layer_1",
+        "dsa.index_scale",
+        "dsa.index_scale",
     ]
     assert transfer.tp_replication_factor == (8 if dcp == 1 else 1)
     _assert_region_view_geometry(transfer)

@@ -7,9 +7,10 @@
 `--index_cache_dtype fp4` stores the indexer keys as two planes -- packed E2M1
 and a separate e8m0 exponent plane. The P/D backends and the non-dense offload
 layouts parse a single `INDEX_CACHE_ROLE` region per layer, so they cannot place
-the second plane and are refused. `lmcache_mp` is served: it groups regions by
-per-block shape and copies whole blocks, so the scale plane is one more region
-(`test_lmcache_mp_builder_views` pins what it publishes).
+the second plane and are refused -- except Mooncake, which places it by its
+`INDEX_SCALE_ROLE` (`moves_fp4_index_planes`). `lmcache_mp` is served: it
+groups regions by per-block shape and copies whole blocks, so the scale plane
+is one more region (`test_lmcache_mp_builder_views` pins what it publishes).
 
 Dense offload does not read the region map at all: `DenseOffloadConnector
 .register_kv_caches` takes `transfer_tensors` and ignores it, building its codec
@@ -81,7 +82,7 @@ def test_fp4_indexer_serves_dense_offload(kv_transfer_config):
 
 @pytest.mark.parametrize(
     "connector",
-    ["mooncake", "moriio", "multi"],
+    ["moriio", "multi"],
 )
 def test_fp4_indexer_refuses_region_map_transports(connector):
     """A transport that addresses the cache by region still cannot see plane two.
@@ -183,7 +184,7 @@ def test_fp4_indexer_refuses_lmcache_mp_beside_a_pd_backend():
             "kv_connector": "multi",
             "connectors": [
                 {"kv_connector": "lmcache_mp", "kv_role": "offload"},
-                {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                {"kv_connector": "moriio", "kv_role": "kv_producer"},
             ],
         }
     )
@@ -232,7 +233,7 @@ def test_fp4_indexer_refuses_multi_with_any_region_reader():
             "kv_connector": "multi",
             "connectors": [
                 {"kv_connector": "lmcache_offload", "kv_role": "offload"},
-                {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                {"kv_connector": "moriio", "kv_role": "kv_producer"},
             ],
         }
     )
@@ -280,6 +281,7 @@ def test_region_map_verdict_comes_from_the_registration():
             KVConnectorFactory._requires_pd_staging.pop(name, None)
             KVConnectorFactory._reads_block_regions.pop(name, None)
             KVConnectorFactory._copies_whole_block_regions.pop(name, None)
+            KVConnectorFactory._moves_fp4_index_planes.pop(name, None)
             KVConnectorFactory._reads_page_images.pop(name, None)
 
 
@@ -339,6 +341,7 @@ def test_fp4_service_comes_from_the_registration_not_the_name():
             KVConnectorFactory._requires_pd_staging.pop(name, None)
             KVConnectorFactory._reads_block_regions.pop(name, None)
             KVConnectorFactory._copies_whole_block_regions.pop(name, None)
+            KVConnectorFactory._moves_fp4_index_planes.pop(name, None)
             KVConnectorFactory._reads_page_images.pop(name, None)
 
 
@@ -352,7 +355,8 @@ def test_fp4_gate_reads_the_shared_connector_predicate():
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
     # `lmcache_mp` reads the regions too but is served; see above.
-    for connector in ("lmcache_offload", "mooncake", "moriio", "multi"):
+    # So is `mooncake`, which places the scale plane by role; see below.
+    for connector in ("lmcache_offload", "moriio", "multi"):
         cfg = {"kv_connector": connector}
         builder = _fp4_builder(cfg)
         refused = KVConnectorFactory.topology_reads_block_regions(
@@ -386,8 +390,28 @@ def test_fp4_indexer_serves_whole_block_offload_and_multi(connector):
                     "kv_connector": "multi",
                     "connectors": [
                         {"kv_connector": connector, "kv_role": "offload"},
-                        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                        {"kv_connector": "moriio", "kv_role": "kv_producer"},
                     ],
                 }
             )
         )
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config",
+    [
+        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+        {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+        {
+            "kv_connector": "multi",
+            "connectors": [
+                {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                {"kv_connector": "mooncake_store", "kv_role": "offload"},
+            ],
+        },
+    ],
+)
+def test_fp4_indexer_serves_mooncake_pd(kv_transfer_config):
+    """Mooncake declares `moves_fp4_index_planes`: it stages the data and the
+    `INDEX_SCALE_ROLE` planes onto a DCP shard, so P/D is served."""
+    assert _passes_the_gate(_fp4_builder(kv_transfer_config))

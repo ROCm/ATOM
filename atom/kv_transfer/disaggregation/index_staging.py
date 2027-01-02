@@ -144,3 +144,55 @@ def gather_dcp_preshuffled_index_pages(
     ).copy_(selected_scales.reshape(dst_pages, scheduler_block_size))
 
     return dst_pages
+
+
+def gather_dcp_fp4_index_pages(
+    source: torch.Tensor,
+    staging: torch.Tensor,
+    indices: DCPIndexGatherIndices,
+    row_byte_offsets: torch.Tensor,
+) -> int:
+    """Gather one FP4 index plane's rows into compact consumer pages.
+
+    ``source`` is one layer of a plane, ``[blocks, *block_shape]`` bytes with
+    one scheduler block a row; ``row_byte_offsets`` is that plane's
+    ``(rows_per_block, bytes_per_row)`` table from
+    ``fp4_index_row_byte_offsets`` (on ``source``'s device). Each destination
+    token's row bytes are copied from its source row and placed at the same
+    in-block offsets of its own row, so the packed E2M1 data and its e8m0
+    scales move as they are. The pages are written back to back from the
+    start of ``staging``, ``block_bytes`` apart, as the staged RDMA reads
+    them; a token past the prompt is zero.
+    """
+
+    rows_per_block, bytes_per_row = row_byte_offsets.shape
+    if indices.dst_pages == 0:
+        return 0
+    dst_pages = indices.dst_pages
+    block_bytes = source[0].numel() * source.element_size()
+    if rows_per_block * bytes_per_row != block_bytes:
+        raise ValueError(
+            f"FP4 index rows cover {rows_per_block} x {bytes_per_row} bytes, "
+            f"the source block holds {block_bytes}"
+        )
+    if indices.src_token.numel() != dst_pages * rows_per_block:
+        raise ValueError(
+            f"Gather plan has {indices.src_token.numel()} tokens for "
+            f"{dst_pages} pages of {rows_per_block} rows"
+        )
+    if dst_pages * block_bytes > staging.numel():
+        raise ValueError(
+            f"Index staging slot holds {staging.numel()} bytes, needs "
+            f"{dst_pages * block_bytes}"
+        )
+    source_bytes = source.view(torch.uint8).reshape(source.shape[0], block_bytes)
+    output = staging.view(torch.uint8).reshape(-1)[: dst_pages * block_bytes]
+    selected = source_bytes[
+        indices.src_block_id_per_token[:, None], row_byte_offsets[indices.src_token]
+    ]
+    selected.masked_fill_(~indices.valid[:, None], 0)
+    page_starts = torch.arange(dst_pages, device=output.device) * block_bytes
+    output[(page_starts[:, None, None] + row_byte_offsets).reshape(-1)] = (
+        selected.reshape(-1)
+    )
+    return dst_pages

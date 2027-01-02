@@ -147,6 +147,10 @@ class KVConnectorFactory:
     # data and e8m0 scale). Absent means no: the P/D backends parse one region
     # per role and layer.
     _copies_whole_block_regions: ClassVar[dict[str, bool]] = {}
+    # Whether a region-reading backend places the FP4 sparse indexer's data and
+    # e8m0 scale planes (`INDEX_CACHE_ROLE` / `INDEX_SCALE_ROLE` regions) though
+    # it does not copy whole blocks. Absent means no.
+    _moves_fp4_index_planes: ClassVar[dict[str, bool]] = {}
     # Whether a backend moves NVFP4 KV and index pages (`topology_moves_nvfp4_pages`).
     # Absent means no.
     _moves_nvfp4_pages: ClassVar[dict[str, bool]] = {}
@@ -212,6 +216,7 @@ class KVConnectorFactory:
         aliases: Iterable[str] = (),
         reads_block_regions: bool | Callable[[Any], bool] = True,
         copies_whole_block_regions: bool = False,
+        moves_fp4_index_planes: bool = False,
         requires_pd_staging: bool = True,
         offload: bool = False,
         reads_page_images: bool = False,
@@ -250,6 +255,9 @@ class KVConnectorFactory:
             reads_block_regions: Whether this backend reads the PAGE region
                 map. A predicate of the engine config is asked when the answer
                 depends on the model. The default is True.
+            moves_fp4_index_planes: The backend places the FP4 sparse
+                indexer's data and e8m0 scale regions, each by its role
+                (`topology_region_readers_move_fp4_index`).
             shared_tier: The offload tier is shared by all DP ranks
                 (`offload_tier`).
             node_scoped_tier: The shared tier reaches only the DP ranks of one
@@ -326,6 +334,7 @@ class KVConnectorFactory:
                 "reads_block_regions must be a bool or a predicate of the config"
             )
         cls._copies_whole_block_regions[name] = bool(copies_whole_block_regions)
+        cls._moves_fp4_index_planes[name] = bool(moves_fp4_index_planes)
         cls._offload[name] = bool(offload)
         cls._reads_page_images[name] = bool(reads_page_images)
         cls._min_load_tokens[name] = min_load_tokens
@@ -723,12 +732,38 @@ class KVConnectorFactory:
         """Is every transport that reads the PAGE region map a whole-block copier?
 
         Such a transport takes any number of regions per role and layer, so a
-        backend may publish planes a P/D parser could not place (the FP4
-        indexer's e8m0 scale). Declared as `copies_whole_block_regions` on the
-        registration. False when nothing reads the map -- there is no reader
-        to publish to -- or when the topology cannot be parsed.
+        backend may publish extra planes (the FP4 indexer's e8m0 scale)
+        without the transport knowing their role; a P/D backend places that
+        plane only if it declares `moves_fp4_index_planes`
+        (`topology_region_readers_move_fp4_index`). Declared as
+        `copies_whole_block_regions` on the registration. False when nothing
+        reads the map -- there is no reader to publish to -- or when the
+        topology cannot be parsed.
         """
 
+        return cls._every_region_reader_declares(
+            config, cls._copies_whole_block_regions
+        )
+
+    @classmethod
+    def topology_region_readers_move_fp4_index(cls, config: Any) -> bool:
+        """Does every transport that reads the PAGE region map carry the FP4
+        indexer's two planes: a whole-block copier, or one that declares
+        `moves_fp4_index_planes`? False when nothing reads the map or the
+        topology cannot be parsed, as `topology_region_readers_copy_whole_blocks`.
+        """
+
+        return cls._every_region_reader_declares(
+            config, cls._copies_whole_block_regions, cls._moves_fp4_index_planes
+        )
+
+    @classmethod
+    def _every_region_reader_declares(
+        cls, config: Any, *flags: dict[str, bool]
+    ) -> bool:
+        """Does every transport `config` runs that reads the PAGE region map
+        declare one of `flags`? False when none reads it or the topology
+        cannot be parsed."""
         leaves = cls.leaf_connectors(config)
         if not leaves:
             return False
@@ -736,7 +771,7 @@ class KVConnectorFactory:
             name for name, cfg in leaves if cls._leaf_reads_block_regions(name, cfg)
         ]
         return bool(readers) and all(
-            cls._copies_whole_block_regions.get(name, False) for name in readers
+            any(flag.get(name, False) for flag in flags) for name in readers
         )
 
     @classmethod
@@ -977,6 +1012,9 @@ KVConnectorFactory.register(
     # Cuts an NVFP4 KV page by the head runs `Nvfp4KvLayout.head_runs` declares; the
     # index page has no head axis and moves whole.
     moves_nvfp4_pages=True,
+    # Stages the FP4 index data and scale planes onto a DCP shard by role
+    # (`STAGED_INDEX_ROLES`), or moves them whole.
+    moves_fp4_index_planes=True,
     # A draft's own-dtype rows are units of their own; `pair_units` refuses a
     # consumer whose draft units differ.
     moves_own_dtype_draft=True,

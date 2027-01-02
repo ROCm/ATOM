@@ -101,7 +101,9 @@ from atom.kv_transfer.disaggregation.transfer_plan import (
 from atom.kv_transfer.disaggregation.types import (
     INDEX_CACHE_FP4_PREFIX,
     INDEX_CACHE_ROLE,
+    INDEX_SCALE_ROLE,
     MLA_KV_ROLE,
+    STAGED_INDEX_ROLES,
     ConnectorCompletion,
     ConnectorMetadata,
     KVConnectorOutput,
@@ -2094,8 +2096,11 @@ class MooncakeConnector(KVConnectorBase):
             page.unit_spec for page in tt.pages
         )
         self._unit_plans = {}
+        # Either FP4 index layout: the per-layer planes or the sparse
+        # indexer's e8m0 scale role.
         self._fp4_index_layout = any(
-            role is not None and role.startswith(INDEX_CACHE_FP4_PREFIX)
+            role is not None
+            and (role.startswith(INDEX_CACHE_FP4_PREFIX) or role == INDEX_SCALE_ROLE)
             for role in self._block_region_roles
         )
         if (
@@ -4367,7 +4372,7 @@ class MooncakeConnector(KVConnectorBase):
                 f"DCP token relayout refuses region {region_idx} with "
                 f"semantic_role={role!r}; declare {MLA_KV_ROLE} for "
                 "token-contiguous MLA pages or "
-                f"{INDEX_CACHE_ROLE} for staged index pages"
+                f"{sorted(STAGED_INDEX_ROLES)} for staged index pages"
             )
         # The destination page is wider only in whole tokens and the plan
         # already counts in its token space, so both ends scale by the
@@ -4487,7 +4492,7 @@ class MooncakeConnector(KVConnectorBase):
                     logger.error("[PRODUCER] block transfer failed for req %s", req_id)
                     return False
                 continue
-            if stages_sharded_index and role == INDEX_CACHE_ROLE:
+            if stages_sharded_index and role in STAGED_INDEX_ROLES:
                 staged_regions.append((region_idx, dst_base, bpb))
                 continue
             if sharded_runs is None:
@@ -4614,7 +4619,7 @@ class MooncakeConnector(KVConnectorBase):
             regions = [
                 i
                 for i, r in enumerate(self._block_region_roles)
-                if r == INDEX_CACHE_ROLE
+                if r in STAGED_INDEX_ROLES
             ]
             raise RuntimeError(
                 f"DSA index regions {regions} cannot reach a DCP consumer: this "
@@ -5257,7 +5262,7 @@ class MooncakeConnector(KVConnectorBase):
                     lens = np.full(src_ids.size, bpb, dtype=np.int64)
             elif (
                 stages_sharded_index
-                and self._block_region_roles[region_idx] == INDEX_CACHE_ROLE
+                and self._block_region_roles[region_idx] in STAGED_INDEX_ROLES
             ):
                 staged_index_regions.append((region_idx, dst_base, bpb))
                 continue

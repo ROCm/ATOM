@@ -219,6 +219,10 @@ class ConnectorCompletion:
 # token-contiguous, while producer preshuffled DSA index bytes require staging.
 MLA_KV_ROLE = "mla.kv"
 INDEX_CACHE_ROLE = "dsa.index_cache"
+# The FP4 sparse indexer's e8m0 scale plane, one region per index layer beside
+# its `INDEX_CACHE_ROLE` data plane; staged onto a DCP shard the same way.
+INDEX_SCALE_ROLE = "dsa.index_scale"
+STAGED_INDEX_ROLES = frozenset({INDEX_CACHE_ROLE, INDEX_SCALE_ROLE})
 # FP4 splits the DSv4 CSA indexer into two PAGE regions -- packed data and
 # e8m0 scales -- whose roles share this prefix. The names themselves are minted
 # by DeepseekV4AttentionMetadataBuilder._indexer_page_pools; a transport only

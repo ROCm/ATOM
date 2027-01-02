@@ -152,11 +152,13 @@ def test_kv_budget_reserve_is_what_each_transport_allocates(pool_backend):
 
 
 @pytest.mark.parametrize(
-    ("kv_transfer_config", "reads", "whole_blocks"),
+    ("kv_transfer_config", "reads", "whole_blocks", "moves_fp4"),
     [
-        pytest.param({"kv_connector": "lmcache_mp"}, True, True, id="lmcache_mp"),
-        pytest.param({"kv_connector": "mooncake"}, True, False, id="mooncake"),
-        pytest.param({"kv_connector": "lmcache_offload"}, False, False, id="dense"),
+        pytest.param({"kv_connector": "lmcache_mp"}, True, True, True, id="lmcache_mp"),
+        pytest.param({"kv_connector": "mooncake"}, True, False, True, id="mooncake"),
+        pytest.param(
+            {"kv_connector": "lmcache_offload"}, False, False, False, id="dense"
+        ),
         pytest.param(
             {
                 "kv_connector": "multi",
@@ -165,6 +167,7 @@ def test_kv_budget_reserve_is_what_each_transport_allocates(pool_backend):
                     {"kv_connector": "lmcache_mp"},
                 ],
             },
+            True,
             True,
             True,
             id="multi-dense-and-mp",
@@ -179,17 +182,21 @@ def test_kv_budget_reserve_is_what_each_transport_allocates(pool_backend):
             },
             True,
             False,
+            False,
             id="multi-mp-and-pd",
         ),
     ],
 )
-def test_region_map_predicates(kv_transfer_config, reads, whole_blocks):
+def test_region_map_predicates(kv_transfer_config, reads, whole_blocks, moves_fp4):
     config = _config(kv_transfer_config)
 
     assert KVConnectorFactory.topology_reads_block_regions(config) is reads
     assert (
         KVConnectorFactory.topology_region_readers_copy_whole_blocks(config)
         is whole_blocks
+    )
+    assert (
+        KVConnectorFactory.topology_region_readers_move_fp4_index(config) is moves_fp4
     )
 
 

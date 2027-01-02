@@ -15,6 +15,7 @@ it is not a view-compatible replacement for the legacy FP4 permutation.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import torch
@@ -168,3 +169,24 @@ def fp4_index_block_shapes(
     if layout != PRESHUFFLE:
         raise ValueError(f"Unsupported DSA FP4 layout: {layout}")
     return (k_tiles, 4, rows, 16), (k_tiles, 4, rows)
+
+
+def fp4_index_row_byte_offsets(head_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each block row's bytes within one block of the PRESHUFFLE packed and
+    e8m0 planes.
+
+    Two `(FP4_KV_BLOCK_SIZE, bytes_per_row)` int64 tables, data then scale: row
+    `r` of a block owns exactly the bytes at `table[r]` of that block's plane.
+    A reader moving rows between blocks (the P/D DCP gather) applies the same
+    table at both ends, so the order of a row's bytes is immaterial; which
+    bytes are the row's is what the layout fixes -- the packed plane's row
+    axis is flat, the e8m0 one is `fp4_index_scale_rows`' transpose.
+    """
+    rows = torch.arange(FP4_KV_BLOCK_SIZE, dtype=torch.int64)
+    data_shape, scale_shape = fp4_index_block_shapes(FP4_KV_BLOCK_SIZE, head_dim)
+    # data `(k_tiles, 4, rows, 16)`, scale `(k_tiles, 4, rows)`.
+    data = torch.arange(math.prod(data_shape), dtype=torch.int64).view(data_shape)
+    data = data.permute(2, 0, 1, 3).reshape(FP4_KV_BLOCK_SIZE, -1)
+    scale = torch.arange(math.prod(scale_shape), dtype=torch.int64).view(scale_shape)
+    scale = scale.permute(2, 0, 1).reshape(FP4_KV_BLOCK_SIZE, -1)
+    return data, scale[fp4_index_scale_rows(rows, FP4_KV_BLOCK_SIZE)]
