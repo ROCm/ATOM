@@ -177,8 +177,7 @@ def ring_ctx_slots(
 ) -> np.ndarray | None:
     """Ring slots for the rows `DraftWindow.context_rows` keeps (each request's
     last ``ring_tokens`` positions of this forward), at ``s * R + p % R``; -1
-    for the rest. Returns the written token indices, or None when every token
-    is written (every decode, and a prefill no longer than R)."""
+    for the rest. Returns the token indices to write (`DraftWindow.kept_rows`)."""
     n = int(positions.shape[0])
     if n == 0:
         return None
@@ -191,9 +190,7 @@ def ring_ctx_slots(
     R = window.ring_tokens
     slots = np.asarray(row_slots, dtype=np.int64)[req]
     np.copyto(out[:n], np.where(keep, slots * R + positions % R, -1))
-    if keep.all():
-        return None
-    return np.flatnonzero(keep)
+    return window.kept_rows(out[:n])
 
 
 def ring_checkpoint_rows(

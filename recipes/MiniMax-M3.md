@@ -476,8 +476,7 @@ How ATOM runs it:
   window: one ring of 33 128-token entries per request (35 on a P/D pair, 2 more for the
   prefill server's late prompt-end anchor), held as per-request state
   (`atom/spec_decode/draft_window_state.py`), which frees the draft's 16.5% of every KV block
-  at TP4. See [DSpark](DSpark.md) for its cost and refusals. `ATOM_DSPARK_CTX_RING_ROWS=1` then
-  computes a prefill's context K/V only for the rows those rings keep.
+  at TP4. See [DSpark](DSpark.md) for its cost and refusals.
 - The target layers' outputs are tapped with forward hooks (all-reduced across TP, plus the
   residual). Mono decode, which replaces those layers, writes the same taps from its own
   layer outputs, so it serves DSpark too (fixed blocks: not `confidence_schedule` or ragged).

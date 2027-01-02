@@ -175,6 +175,16 @@ class DraftWindow:
         slots = entries * self.block_size + positions % self.block_size
         return np.where(keep, slots, -1)
 
+    def kept_rows(self, slots: np.ndarray) -> np.ndarray | None:
+        """The rows of a step to compute context K/V for, by each row's ring slot:
+        those with one, since the write drops the others. None for every row. A step
+        no longer than a ring, as most decode steps, is not looked at: it drops no
+        row of a request that holds one."""
+        if slots.size <= self.ring_tokens:
+            return None
+        rows = np.flatnonzero(slots >= 0)
+        return rows if rows.size < slots.size else None
+
 
 def windowed_draft(config: Any) -> DraftWindow | None:
     """`config`'s draft window when its draft reads a sliding window, whether or

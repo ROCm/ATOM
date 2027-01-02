@@ -12,6 +12,7 @@ from torch.profiler import record_function
 
 from atom.distributed.dcp_utils import get_dcp_rank, get_dcp_world_size
 from atom.spec_decode.draft_graph import DraftGraph, StagedInput
+from atom.spec_decode.draft_kv import gather_context_rows
 from atom.spec_decode.drafter import (
     AuxCaptureSpec,
     Drafter,
@@ -1110,13 +1111,17 @@ class DSparkProposer(Drafter):
     ) -> None:
         """`compute_draft_kv`'s write for a draft window kept as per-request
         state (`DraftWindowStateBuilder`): its rows go to the ring's slots,
-        which the builder staged (`draft_ring_slots`); the builder also says which
-        rows to write from (`ring_rows`)."""
+        which the builder staged (`draft_ring_slots`), and only the rows a ring
+        keeps are computed (`take_kept_rows`). A PCP rank's stripes go to the model
+        as they are."""
         num_rows = positions.shape[0]
         slot_mapping = self.runner.forward_vars["draft_ring_slots"].gpu[:num_rows]
-        if not kw:  # else the taps are a PCP rank's stripe, which the model gathers
-            taps, positions, slot_mapping = self.runner.draft_kv_builder.ring_rows(
-                taps, positions, slot_mapping
+        rows = self.runner.draft_kv_builder.take_kept_rows()
+        if rows is not None and "pcp_num_tokens" not in kw:
+            if not rows.size:
+                return
+            taps, positions, slot_mapping = gather_context_rows(
+                rows, taps, positions, slot_mapping
             )
         scheduled_bs = forward_context.context.scheduled_bs
         with record_function(f"draft_kv[bs={scheduled_bs} tok={min(n, num_rows)}]"):
