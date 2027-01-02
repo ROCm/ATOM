@@ -48,7 +48,7 @@ rejected.
 The byte budget charges the blocks the transfer writes: a local prefix hit is
 charged only on a full transfer (offset 0). With MoRIIO that is every receive
 that does not keep the local prefix: all in `read` mode, and every `write` but
-those that [the KV cache guide](../docs/scheduling_kv_cache_guide.md) names.
+those that [the KV cache guide](../docs/scheduling_kv_cache_guide.md#can-allocate-and-can-append-checks) names.
 Whole-prompt and chunked receives share the budget. A request
 holds its credit until its first local forward; preemption, a failed receive
 and a cancelled one (once its writes drain) return it. With nothing pending,

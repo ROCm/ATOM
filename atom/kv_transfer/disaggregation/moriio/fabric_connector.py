@@ -318,8 +318,8 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         return dict(zip(names, sums, strict=True))
 
     def _discard_write_verify(self, req_id: ReqId) -> None:
+        super()._discard_write_verify(req_id)
         self._verify_page_dst.pop(req_id, None)
-        self._verify_kept.pop(req_id, None)
 
     def _verify_completed_recv(self, req_id: ReqId) -> None:
         """Compare destination PAGE blocks and SLOT bytes with the producer's

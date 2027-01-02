@@ -765,8 +765,6 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             producer._write_blocks(request, "engine")
             # Block 6 into 9 in both PAGE regions, and the whole slot.
             self.assertEqual(list(producer.writes[0][2]), [208, 5036, 9500])
-            for ours, theirs in zip(consumer._page_views, producer._page_views):
-                ours[9] = theirs[6]
             consumer._page_views[1][4, 0] += stray
             consumer._write_page_digests["r"] = request["page_digests"]
             consumer._write_reports["r"] = True
