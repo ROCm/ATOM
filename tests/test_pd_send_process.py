@@ -12,6 +12,7 @@ import ctypes
 import importlib.machinery
 import multiprocessing
 import os
+import re
 import signal
 import socket
 import sys
@@ -270,7 +271,27 @@ def prepare(
         c._execute_transfer(h.req if request is None else request)
         return trace(h, done)
 
+    go.connector = c  # the one that sends, and counts
     return go
+
+
+def test_send_stats_count_a_direct_transfer_then_a_staged_one(monkeypatch, caplog):
+    """One send worker runs a transfer that writes its pages direct, then one
+    that stages them: one direct transfer, and its write-done logs the line."""
+    h = Harness(SINGLE, 0, offer=False)
+    go = prepare(h, monkeypatch, child=False)
+    staging, h.c._kv_staging = h.c._kv_staging, None
+    go()
+    h.c._kv_staging = staging
+    h.c._send_stats._since -= mc.SEND_STATS_INTERVAL_S
+    with caplog.at_level("INFO", logger="atom"):
+        got = go()
+    assert [d["success"] for d in got["done"]] == [True, True]
+    assert re.search(
+        r"\[PD-SEND\] tp0 dp0 pp0 \S+: 2 transfers \(0 failed, 1 direct\); "
+        r"slots 0 landed, [1-9]\d* staged",
+        caplog.text,
+    ), caplog.text
 
 
 def full_transfer(h, monkeypatch, **kwargs):
@@ -441,6 +462,8 @@ def test_the_last_stage_lands_its_pages_then_writes_its_ring_before_write_done(
     want = ring[2 * 128 :].view(2, 4, 16)[:, rank].reshape(-1)
     assert torch.equal(dst_ring[4 * 32 : 5 * 32], want)
     assert not dst_ring[: 4 * 32].any()
+    descriptors = go.connector._send_stats.descriptors
+    assert descriptors["slot"] > 0 and descriptors["pages"] == 0
 
 
 # ---- T2: KV readiness through the stage's READY ----
