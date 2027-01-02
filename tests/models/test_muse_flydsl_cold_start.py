@@ -16,6 +16,7 @@ modules reads ``_run_compiled`` as a module global.
 import ast
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -35,6 +36,63 @@ MODULES = (
 def stub_stack():
     with atom_under_stubs() as load:
         yield load
+
+
+@pytest.mark.parametrize("missing", [None, "combine", "gate", "split"])
+def test_muse_fusions_require_all_three_ops(stub_stack, monkeypatch, missing):
+    model = stub_stack("atom.models.muse_spark.model")
+    config = SimpleNamespace(
+        torch_dtype=torch.bfloat16, hf_config=SimpleNamespace(hidden_size=8192)
+    )
+    monkeypatch.setattr(model, "get_gfx_runtime", lambda: "gfx1250")
+    ops = {
+        "combine": (
+            "flydsl.muse_post_expert_combine",
+            "flydsl_muse_post_expert_combine",
+        ),
+        "gate": ("flydsl.muse_residual_gate", "flydsl_muse_residual_gate_rmsnorm"),
+        "split": ("topk", "biased_grouped_topk_split"),
+    }
+    for key, (path, name) in ops.items():
+        module = SimpleNamespace()
+        if key != missing:
+            setattr(module, name, object())
+        monkeypatch.setitem(sys.modules, f"aiter.ops.{path}", module)
+    model._muse_fused_ops.cache_clear()
+    try:
+        monkeypatch.delenv("ATOM_MUSE_FLYDSL", raising=False)
+        assert model._use_muse_flydsl(config) is (missing is None)
+        monkeypatch.setenv("ATOM_MUSE_FLYDSL", "0")
+        assert not model._use_muse_flydsl(config)
+    finally:
+        model._muse_fused_ops.cache_clear()
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_bf16_ep_slots_require_unit_weights(stub_stack, monkeypatch, available):
+    model = stub_stack("atom.models.muse_spark.model")
+    slots = stub_stack("atom.models.muse_spark.slots")
+    method = type("BF16Method", (), {})
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.models.muse_spark.bf16",
+        SimpleNamespace(MuseSparkBF16MoEMethod=method),
+    )
+    grouped = SimpleNamespace(GROUPED_RETURN_SLOTS_EP=True)
+    if available:
+        grouped._slot_unit_weights = torch.ones
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.grouped_moe_gfx1250", grouped)
+    monkeypatch.setattr(model, "get_gfx_runtime", lambda: "gfx1250")
+    experts = SimpleNamespace(
+        use_ep=True, tp_size=1, dp_size=1, expert_map=torch.arange(8), has_bias=False
+    )
+    layer = SimpleNamespace(experts=experts, top_k=8)
+    select = model.MuseSparkMoE._ep_slots_kind
+    monkeypatch.setenv("AITER_DISABLE_GROUPED_A8W4", "1")
+    assert not slots.has_native_slots_ep()
+    assert select(layer, method()) == ("bf16" if available else "")
+    experts.tp_size = 2
+    assert select(layer, method()) == ""
 
 
 @pytest.fixture(autouse=True)
