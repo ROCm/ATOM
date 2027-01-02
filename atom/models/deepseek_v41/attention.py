@@ -21,6 +21,16 @@ except ImportError:
     # stays selected.
     batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant = None
     batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported = None
+try:
+    from aiter.ops.inverse_rope_group_gemv_gfx942 import (
+        INVERSE_ROPE_GROUP_GEMV_SHAPE,
+        inverse_rope_group_gemv,
+        inverse_rope_group_gemv_supported,
+    )
+except ImportError:  # an aiter without it: the inverse RoPE and bmm apart
+    INVERSE_ROPE_GROUP_GEMV_SHAPE = None
+    inverse_rope_group_gemv = None
+    inverse_rope_group_gemv_supported = None
 from aiter.ops.inverse_rope_group_quant import inverse_rope_group_quant
 from torch import nn
 
@@ -97,6 +107,31 @@ def _log_woa_quant_path(fused: bool, why: str, *, final: bool = True) -> None:
         return
     _log_woa_quant_path.state = "final" if final else "empty"
     logger.info("dsv41 wo_a quant: %s (%s)", "fused" if fused else "unfused", why)
+
+
+def _log_woa_rope_path(fused: bool, why: str) -> None:
+    """Log once per process which path one BF16 wo_a row takes."""
+    if getattr(_log_woa_rope_path, "logged", False):
+        return
+    _log_woa_rope_path.logged = True
+    logger.info(
+        "dsv41 wo_a inverse RoPE: %s (%s)", "fused" if fused else "unfused", why
+    )
+
+
+def _woa_rope_fusable(heads, head_dim, groups, rank):
+    """Whether one BF16 row's inverse RoPE and wo_a can be one AITER launch:
+    measured on the 80-CU MI308X (gfx942) at the TP4 shape only."""
+    if inverse_rope_group_gemv is None or not torch.cuda.is_available():
+        return False
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    want_heads, want_dim, _, want_groups, want_rank = INVERSE_ROPE_GROUP_GEMV_SHAPE
+    return (
+        props.gcnArchName.split(":")[0] == "gfx942"
+        and props.multi_processor_count == 80
+        and (heads, head_dim, groups, rank)
+        == (want_heads, want_dim, want_groups, want_rank)
+    )
 
 
 class Indexer(nn.Module):
@@ -304,6 +339,10 @@ class Attention(nn.Module):
             config.num_attention_heads // tp_size,
             config.o_groups // tp_size,
         )
+        # Read once: `_project_out` runs on every decode step.
+        self._woa_rope_fusable = _woa_rope_fusable(
+            self.heads, self.head_dim, self.groups, self.o_rank
+        )
         self.softmax_scale = self.head_dim**-0.5
         self.attn_sink = atom_parameter(torch.empty(self.heads, dtype=torch.float32))
         # Fused [wq_a; wkv], as V4 declares it: one GEMM, and one
@@ -471,10 +510,28 @@ class Attention(nn.Module):
         `wo_a` GEMM and `wo_b`. Where `wo_a.runs_bf16` (no group32 FP8 GEMM),
         the inverse RoPE runs in place in BF16 and `wo_a` is one bmm written
         through a strided view straight into `wo_b`'s input. `positions` are
-        the rows' positions, in the order of `output`'s leading dims.
+        the rows' positions, in the order of `output`'s leading dims. One BF16
+        row on MI308X does both steps in one AITER launch, which leaves
+        `output` unrotated; nothing reads it afterwards.
         """
         rows = output.shape[:-2].numel()
         if self.wo_a.runs_bf16:
+            w = self.wo_a.weight.view(self.groups, self.o_rank, -1)
+            if rows == 1 and self._woa_rope_fusable:
+                args = (
+                    output.reshape(1, self.heads, self.head_dim),
+                    positions.flatten(),
+                    rope.cos_cache,
+                    rope.sin_cache,
+                    w,
+                )
+                fused = inverse_rope_group_gemv_supported(*args)
+                _log_woa_rope_path(
+                    fused, "one row" if fused else "inputs not supported"
+                )
+                if fused:
+                    y = inverse_rope_group_gemv(*args)
+                    return self.wo_b(y.view(*output.shape[:-2], -1))
             x = rope(
                 output.reshape(1, rows, self.heads, self.head_dim).contiguous(),
                 positions.flatten(),
@@ -482,7 +539,6 @@ class Attention(nn.Module):
             )
             # The bmm writes through y's [groups, rows, o_rank] view, so y is
             # already wo_b's [rows, groups * o_rank] input: no transpose copy.
-            w = self.wo_a.weight.view(self.groups, self.o_rank, -1)
             x = x.view(rows, self.groups, -1)
             y = torch.empty(
                 rows, self.groups, self.o_rank, dtype=output.dtype, device=output.device
