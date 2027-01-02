@@ -444,6 +444,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             self.atom_config.hf_config = main_atom_config.hf_config
         elif self._is_standalone_draft:
             self.atom_config = _generate_atom_config_from_vllm_config(vllm_config)
+            self.atom_config.plugin_config.vllm_standalone_draft = True
             # Prefer ATOM's normalized copy: building the atom_config ran
             # `hf_config_override`, which maps a standalone draft's checkpoint
             # field names onto the canonical ones the ATOM model reads (e.g.
