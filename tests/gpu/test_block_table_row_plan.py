@@ -44,7 +44,7 @@ def _owner(table, others):
     members += [owner.bind(b, f"o{i}") for i, b in enumerate(others)]
     group = owner.group("step", members)
     assert group.use_packed() == "packed"
-    assert group._backend.device.is_cuda != envs.ATOM_UPLOAD_IN_PLACE
+    assert group._backend.scatter_source.is_cuda != envs.ATOM_UPLOAD_IN_PLACE
     return owner, group
 
 

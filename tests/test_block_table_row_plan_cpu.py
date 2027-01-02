@@ -635,7 +635,7 @@ def test_the_real_packed_transport_carries_the_plans(monkeypatch, in_place):
     packed, why = packed_h2d.PackedCopy.create(group.members, _PackedDevice())
     assert packed is not None, why
     assert packed.row_kernel is not None  # compiled when the group is created
-    assert (packed.device is packed.host) == in_place
+    assert (packed.scatter_source is packed.host) == in_place
     # That compile launch reads the header, which the first publish rewrites.
     assert len(waits) == in_place
     scatter.packed = packed

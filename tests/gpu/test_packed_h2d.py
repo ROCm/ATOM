@@ -81,7 +81,7 @@ def test_mixed_bytes_padding_dynamic_counts_and_graph_replay():
 def test_packed_arena_reuse_and_atomic_validation():
     owner, a, b, _, _, group = setup("cuda", shape=(1031,))
     assert group.use_packed() == "packed"
-    assert group._backend.device.is_cuda != envs.ATOM_UPLOAD_IN_PLACE
+    assert group._backend.scatter_source.is_cuda != envs.ATOM_UPLOAD_IN_PLACE
     owner.begin()
     _publish(group, (1031, 1031))
     owner.finish()
