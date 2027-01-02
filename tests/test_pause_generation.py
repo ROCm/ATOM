@@ -428,6 +428,7 @@ def launch(monkeypatch):
         parallel_config=SimpleNamespace(data_parallel_size=1),
         kv_cache_block_size=4,
         enable_rapidserve=False,
+        kv_transfer_config={},
     )
     order, served = [], []
 

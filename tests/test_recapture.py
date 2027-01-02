@@ -1843,6 +1843,7 @@ def test_dp_attention_engine_count_covers_all_engines_in_graph_faults_and_timeou
     config = SimpleNamespace(
         enable_dp_attention=True,
         enable_rapidserve=False,
+        kv_transfer_config={},
         fake_eplb=False,
         tensor_parallel_size=4,
         pipeline_parallel_size=1,

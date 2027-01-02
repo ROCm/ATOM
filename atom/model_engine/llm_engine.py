@@ -134,6 +134,11 @@ class LLMEngine:
         self.io_processor = InputOutputProcessor(
             config, self.tokenizer, config.kv_cache_block_size
         )
+        if config.kv_transfer_config:
+            # The offload connector's own processes: up before the workers.
+            from atom.kv_transfer.offload import start_owned_processes
+
+            self.owned_processes = start_owned_processes(config.kv_transfer_config)
         if config.enable_rapidserve:
             self.core_mgr = DisaggCoreManager(config)
         else:
@@ -177,8 +182,16 @@ class LLMEngine:
             self._weight_session = False  # a later engine's is not this one's
         if getattr(self, "_structured_preflight", None) is not None:
             self._structured_preflight.close()
-        if hasattr(self, "core_mgr"):
-            self.core_mgr.close()
+        self._close_workers()
+
+    def _close_workers(self):
+        try:
+            if hasattr(self, "core_mgr"):
+                self.core_mgr.close()
+        finally:  # the owned processes after the workers, even if those failed
+            owned, self.owned_processes = getattr(self, "owned_processes", []), []
+            for proc in reversed(owned):
+                proc.stop()
 
     def prepare_structured_request(self, params, kv_transfer=None, multimodal=False):
         if not is_structured(params):
