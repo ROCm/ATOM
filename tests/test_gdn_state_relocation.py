@@ -21,6 +21,9 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
+from atom.spec_decode.draft_window import DraftWindow
+from atom.spec_decode.dspark_window_ring import DSparkWindowRing
+
 # Without AITER (the CPU runner) the attention backends' kernel imports are
 # stand-ins; these tests reach no kernel.
 with atom_without_aiter() as _load:
@@ -652,6 +655,81 @@ def test_kda_slot_regions_publish_their_tp_shards():
             assert sum(segments) == region.unit_bytes
 
 
+# --- The released DSpark draft's window ring, in the same slot (K3.1) -------
+
+RING = DSparkWindowRing(
+    layers=2,
+    kv_heads=2,
+    head_dim=3,
+    draft_window=DraftWindow(window=10, read_page=4, lookahead=6, block_size=4),
+    kv_dtype=torch.float32,
+)
+
+
+def ring_builder(monkeypatch, kv_transfer_config, pp_size=1, drafter=True):
+    """`kimi_builder` constructed for that draft; under PP the last stage alone
+    has the drafter."""
+    monkeypatch.setattr(K3, "dspark_window_ring", lambda config: RING)
+    monkeypatch.setattr(GDNStateMixin, "__init__", lambda self, model_runner: None)
+    builder = kimi_builder(kv_transfer_config, pp_size, replayssm=True)
+    runner = builder.model_runner
+    runner.config.prefill_context_parallel_size = 1
+    if drafter:
+        runner.drafter = SimpleNamespace(model=None)
+    K3._KimiMLAGDNCommon.__init__(builder, runner)
+    return builder
+
+
+def test_the_draft_ring_follows_the_state_in_the_slot_regions(monkeypatch):
+    """Each K and V plane, then the tags, after the cursor here and in the peer's
+    list. A K or V unit is sharded by head in every position; the tags are not."""
+    builder = ring_builder(monkeypatch, {"kv_connector": "mooncake"}, pp_size=2)
+    runner = builder.model_runner
+    setattr_all(runner, builder.ring_planner.allocate(SLOTS, "cpu"))
+
+    tensors = builder.get_kv_transfer_tensors()
+
+    planes = (*runner.dspark_ring_kv, *runner.dspark_ring_tag)
+    for region, plane in zip(tensors.slot_regions[-5:], planes, strict=True):
+        assert region.total_bytes == plane.nbytes
+        for slot in range(SLOTS):
+            assert region.unit_addr(slot) == plane[slot].data_ptr()
+    assert tensors.slot_region_consumer_indices[-6:] == [30, 31, 32, 33, 34, 35]
+    heads = (RING.kv_heads * RING.head_dim * 4,) * RING.ring_tokens
+    assert tensors.slot_region_tp_segments[-5:] == [heads] * 4 + [None]
+    assert tensors.slot_region_tp_replicated[-6:] == [True] + [False] * 4 + [True]
+
+
+def test_only_a_mooncake_prefill_keeps_the_draft_ring_under_pp(monkeypatch):
+    """On its last stage; an earlier one counts no MLA row of the draft's, which
+    would shift its index regions. Every stage refuses what cannot move the ring."""
+    mooncake, moriio = {"kv_connector": "mooncake"}, {"kv_connector": "moriio"}
+    decode = ring_builder(monkeypatch, {**mooncake, "kv_role": "kv_consumer"})
+    first = ring_builder(monkeypatch, mooncake, pp_size=2, drafter=False)
+    assert (decode.window_ring, first.window_ring) == (RING, None)
+    assert first._global_num_draft_layers() == 0
+    for transfer, why in ((None, "PP 2"), (moriio, "PP 2, P/D over moriio")):
+        with pytest.raises(ValueError, match=f"this deployment has {why}$"):
+            ring_builder(monkeypatch, transfer, pp_size=2, drafter=False)
+
+
+def test_a_slot_region_that_no_prefill_stage_fills_fails_the_transfer():
+    """The decode keeps a draft ring, the prefill does not: the decode would draft
+    from the window its slot's last request left. The last stage knows."""
+    args = transfer_args(0, 0)
+    args["request_data"].update(
+        consumer_slot_base_addrs=[0x2000, 0x3000], consumer_slot_bps=[64, 64]
+    )
+    stage = transfer_stub([(0x1000, 64)])
+    stage.pp_size = 2
+    assert MooncakeConnector._execute_block_slot_transfer(stage, **args)
+    stage.pp_rank = 1
+    with pytest.raises(RuntimeError, match="slot regions past 0"):
+        MooncakeConnector._execute_block_slot_transfer(stage, **args)
+    with_ring = transfer_stub([(0x1000, 64), (0x4000, 64)])
+    assert MooncakeConnector._execute_block_slot_transfer(with_ring, **args)
+
+
 # ---- the producer's guard on a transfer that carries no slot ----------------
 # Registering the regions is only half of it: the transfer also has to be
 # handed a slot index. These two cases pin the boundary between "nothing
@@ -688,6 +766,8 @@ def transfer_stub(slot_regions):
         _gather_slot=None,
         _staging_base_addr=0,
         _staging_slot_bytes=0,
+        pp_rank=0,
+        pp_size=1,
     )
 
 

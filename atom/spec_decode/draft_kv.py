@@ -507,6 +507,8 @@ class DraftRingKvBuilder(DraftKvBuilder):
             v_cache=v_cache,
             k_scale=module.k_scale,
             v_scale=module.v_scale,
+            # Indexed by state slot: a host tier must not cut it into blocks.
+            per_request_state=True,
         )
 
     def get_kv_transfer_tensors(self):
