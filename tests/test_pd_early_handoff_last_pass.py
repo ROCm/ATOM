@@ -865,7 +865,7 @@ def test_a_prompt_that_fails_on_its_first_token_is_cancelled(monkeypatch, seq_fa
     seq = _prompt(seq_factory, "a")
     p.update_state_after_alloc(seq)
     _pass(p, (seq, 16))
-    seq.leave_reason = "structured_output_error"
+    seq.leave_reason, seq.prefill_completed = "structured_output_error", True
     del seq.output_tokens[:]
     p.request_finished(seq)
     assert p.build_connector_meta().reqs_to_save[seq.id].prefill_aborted
