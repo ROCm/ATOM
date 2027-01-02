@@ -77,7 +77,7 @@ def _per_token(out, cls):
 # token may see zero HCA groups and the rest exactly one. Seq 1 sits well past a
 # boundary so it exercises the un-straddled case in the same batch. The two
 # trailing `-1` rows are the CG pad. Sequence context ends one past each group's
-# last position (130 and 304) -- the `pos + 1 <= ctx` the builders rely on.
+# last position (130 and 304), as in ATOM's own steps (`pos + 1 <= ctx`).
 POSITIONS = [126, 127, 128, 129, 300, 301, 302, 303, 0, 0]
 BATCH_ID = [0, 0, 0, 0, 1, 1, 1, 1, -1, -1]
 T_PAD = len(BATCH_ID)
@@ -124,16 +124,15 @@ def test_padded_tail_is_flat_and_zero():
 
 
 def test_a_position_past_its_sequence_is_not_clamped():
-    """Positive control for a bound that was deleted, not a behaviour anyone
-    wants. `min(per-token, ctx//ratio)` used to sit in both builders; it never
-    fired, because every caller derives `positions` FROM `context_lens` --
+    """The count follows the position, also past its sequence's context.
+    `min(per-token, ctx//ratio)` used to sit in both builders; it never
+    fired, because ATOM's callers derive `positions` FROM `context_lens` --
     `prepare_decode` and `build_for_cudagraph_capture` -- so `pos + 1 <= ctx`.
     (Named, not cited by
     line: a line number in a docstring is stale the next time anyone edits
     above it, and these three were already wrong.)
 
-    Feeding a position past its sequence's context is therefore off-contract,
-    and this pins what the builders now do with it: answer from the position.
+    SGLang's draft steps do pass it, and rely on the count of their position.
     A reader who re-adds the clamp on the theory that it guarded something will
     find this red, with the count it would have produced spelled out.
     """

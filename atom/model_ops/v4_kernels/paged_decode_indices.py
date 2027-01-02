@@ -525,8 +525,9 @@ def _v4_decode_indptr_kernel(
 
     Both compress counts come from the token's own position; the rule and why
     the per-sequence one was dropped live next to `CSA_RATIO` in
-    `v4_pool_geometry`. The draft mid-step never gets here -- `prepare_mtp_decode`
-    rebuilds SWA alone.
+    `v4_pool_geometry`. ATOM's own draft mid-step never gets here:
+    `prepare_mtp_decode` rebuilds SWA alone. SGLang's replayed draft graph does,
+    once a step (`refresh_v4_decode_graph_window`).
     """
     tl.store(swa_indptr_ptr, 0)
     tl.store(csa_indptr_ptr, 0)
@@ -590,7 +591,7 @@ def build_v4_paged_decode_indptr(
 ) -> None:
     """Fill the three ragged indptr cumsums and the CSA per-token visibility.
 
-    Every argument is a persistent forward_vars buffer already on the device,
+    Every argument is a persistent buffer already on the device,
     so this replaces the host's per-token arithmetic, three numpy cumsums and
     four H2D copies with one launch. Call it before
     `write_v4_paged_decode_indices`, which reads all three indptrs.
