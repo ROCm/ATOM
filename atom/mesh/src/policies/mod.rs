@@ -302,6 +302,9 @@ pub struct SelectWorkerInfo<'a> {
     /// idle binding counts until the sweeper drops it.
     /// Set by the session layer when it places a session.
     pub session_counts: Option<&'a [usize]>,
+    /// Bound worker index supplied by session affinity in soft mode.
+    /// Policies that do not override session affinity ignore it.
+    pub preferred_worker: Option<usize>,
     /// Pre-computed hash ring for O(log n) consistent hashing
     /// Built and cached by WorkerRegistry, passed through to avoid per-request rebuilds
     pub hash_ring: Option<Arc<HashRing>>,

@@ -483,7 +483,9 @@ impl AppContextBuilder {
         // Warn only when the operator changed what gRPC turns off.
         let configured = config.session_affinity.settings();
         let defaults = SessionSettings::default();
-        let customized = configured.keys != defaults.keys || configured.pools != defaults.pools;
+        let customized = configured.keys != defaults.keys
+            || configured.mode != defaults.mode
+            || configured.pools != defaults.pools;
         if settings.keys != configured.keys && customized {
             tracing::warn!(
                 "session affinity is not supported with gRPC workers; policies run without \

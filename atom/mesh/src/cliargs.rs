@@ -4,8 +4,8 @@ use crate::{
     config::{
         AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
         EncodeConfig, HealthCheckConfig, LeastLoadOrder, MetricsConfig, PolicyConfig, RetryConfig,
-        RouterConfig, RoutingMode, SessionAffinityConfig, SessionAffinityPool, SessionParentMode,
-        TokenizerCacheConfig, DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
+        RouterConfig, RoutingMode, SessionAffinityConfig, SessionAffinityMode, SessionAffinityPool,
+        SessionParentMode, TokenizerCacheConfig, DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
         DEFAULT_SESSION_AFFINITY_TTL_SECS, DEFAULT_SESSION_ID_HEADERS,
     },
     core::ConnectionMode,
@@ -375,6 +375,21 @@ pub struct CliArgs {
     /// not start is ignored, with a warning at start-up.
     #[arg(long, default_value = "", help_heading = "Routing Policy")]
     pub session_affinity_pools: String,
+
+    /// `hard` keeps the bound worker. `soft` lets `cache_aware` move a session whose
+    /// worker is over `--balance-abs-threshold` and `--balance-rel-threshold` against
+    /// the least-loaded worker, only in a pool `--session-affinity-pools` lists; other
+    /// policies keep the binding. Soft with no listed pool running `cache_aware` acts
+    /// as hard, and the router warns at start-up; a worker's policy label that selects
+    /// `cache_aware` in a listed regular pool still moves that worker's sessions, at
+    /// `cache_aware`'s default thresholds (32, 1.1), not these flags.
+    #[arg(
+        long,
+        default_value = "hard",
+        value_parser = ["hard", "soft"],
+        help_heading = "Routing Policy"
+    )]
+    pub session_affinity_mode: String,
 
     /// `independent` binds each session alone. `group` shares a binding across one parent's children.
     #[arg(
@@ -749,6 +764,17 @@ impl CliArgs {
     }
 
     fn session_affinity_config(&self) -> ConfigResult<SessionAffinityConfig> {
+        let mode = match self.session_affinity_mode.as_str() {
+            "hard" => SessionAffinityMode::Hard,
+            "soft" => SessionAffinityMode::Soft,
+            other => {
+                return Err(ConfigError::InvalidValue {
+                    field: "session_affinity_mode".to_string(),
+                    value: other.to_string(),
+                    reason: "expected hard or soft".to_string(),
+                });
+            }
+        };
         let parent_mode = match self.session_parent_mode.as_str() {
             "independent" => SessionParentMode::Independent,
             "group" => SessionParentMode::Group,
@@ -784,6 +810,7 @@ impl CliArgs {
             session_id_headers,
             ttl_secs: self.session_affinity_ttl_secs,
             max_entries: self.session_affinity_max_entries,
+            mode,
             parent_mode,
             pools,
         })
@@ -1385,6 +1412,8 @@ mod tests {
         let config = launch_config(&[
             "--session-affinity-ttl-secs",
             "14400",
+            "--session-affinity-mode",
+            "soft",
             "--session-affinity-pools",
             "regular, prefill",
             "--session-parent-mode",
@@ -1395,6 +1424,7 @@ mod tests {
         .expect("router config");
         let affinity = config.session_affinity;
         assert_eq!(affinity.ttl_secs, 14400);
+        assert_eq!(affinity.mode, SessionAffinityMode::Soft);
         assert_eq!(
             affinity.pools,
             [SessionAffinityPool::Regular, SessionAffinityPool::Prefill]
@@ -1647,6 +1677,7 @@ impl Default for CliArgs {
             session_id_headers: DEFAULT_SESSION_ID_HEADERS.join(","),
             session_affinity_ttl_secs: DEFAULT_SESSION_AFFINITY_TTL_SECS,
             session_affinity_max_entries: DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
+            session_affinity_mode: "hard".to_string(),
             session_affinity_pools: String::new(),
             session_parent_mode: "independent".to_string(),
             mooncake_admin_port: 9003,

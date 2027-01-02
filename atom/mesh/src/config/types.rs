@@ -116,6 +116,16 @@ pub const DEFAULT_SESSION_ID_HEADERS: [&str; 4] = [
 /// such as a per-request value, would otherwise grow the table for a whole TTL.
 pub const DEFAULT_SESSION_AFFINITY_MAX_ENTRIES: usize = 1_000_000;
 
+/// `hard` keeps the bound worker. `soft` keeps it too, unless the inner policy
+/// opts in and chooses another worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAffinityMode {
+    #[default]
+    Hard,
+    Soft,
+}
+
 /// A pool whose policy, other than `dp_sticky`, gets the session table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -179,6 +189,7 @@ pub struct SessionSettings {
     pub keys: Option<SessionKeys>,
     pub ttl_secs: u64,
     pub max_entries: usize,
+    pub mode: SessionAffinityMode,
     /// Pools whose policy, other than `dp_sticky`, also gets the session table.
     pub pools: Vec<SessionAffinityPool>,
 }
@@ -205,6 +216,7 @@ pub struct SessionAffinityConfig {
     pub session_id_headers: Vec<String>,
     pub ttl_secs: u64,
     pub max_entries: usize,
+    pub mode: SessionAffinityMode,
     pub parent_mode: SessionParentMode,
     /// Pools whose policy, other than `dp_sticky`, also gets the session table.
     /// Empty by default, so those policies route as without session affinity.
@@ -217,6 +229,7 @@ impl Default for SessionAffinityConfig {
             session_id_headers: DEFAULT_SESSION_ID_HEADERS.map(str::to_string).to_vec(),
             ttl_secs: DEFAULT_SESSION_AFFINITY_TTL_SECS,
             max_entries: DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
+            mode: SessionAffinityMode::Hard,
             parent_mode: SessionParentMode::Independent,
             pools: Vec::new(),
         }
@@ -234,6 +247,7 @@ impl SessionAffinityConfig {
             }),
             ttl_secs: self.ttl_secs,
             max_entries: self.max_entries,
+            mode: self.mode,
             pools: self.pools.clone(),
         }
     }
@@ -1081,18 +1095,30 @@ impl RouterConfig {
         })
     }
 
-    /// Pools `--session-affinity-pools` lists that this routing mode does not
-    /// start, to tell the operator at start-up, like
-    /// [`Self::dp_aware_pools_warning`].
+    /// What to tell the operator about session-affinity flags that do nothing: a
+    /// pool `--session-affinity-pools` lists that this routing mode does not
+    /// start, and `--session-affinity-mode soft` where no listed pool runs
+    /// `cache_aware`, the one policy soft mode lets move a session. Like
+    /// [`Self::dp_aware_pools_warning`], the server logs them at start-up. Only
+    /// the configured policies count: a worker label naming `cache_aware` in a
+    /// listed regular pool is not seen here.
     pub fn session_affinity_warnings(&self) -> Vec<String> {
-        let started: &[SessionAffinityPool] = match &self.mode {
-            RoutingMode::Regular { .. } => &[SessionAffinityPool::Regular],
-            RoutingMode::PrefillDecode { .. } => {
-                &[SessionAffinityPool::Prefill, SessionAffinityPool::Decode]
-            }
+        let affinity = &self.session_affinity;
+        let started = match &self.mode {
+            RoutingMode::Regular { .. } => vec![(SessionAffinityPool::Regular, &self.policy)],
+            RoutingMode::PrefillDecode { .. } => vec![
+                (
+                    SessionAffinityPool::Prefill,
+                    self.mode.get_prefill_policy(&self.policy),
+                ),
+                (
+                    SessionAffinityPool::Decode,
+                    self.mode.get_decode_policy(&self.policy),
+                ),
+            ],
         };
-        (self.session_affinity.pools.iter())
-            .filter(|pool| !started.contains(pool))
+        let mut warnings: Vec<String> = (affinity.pools.iter())
+            .filter(|pool| !started.iter().any(|(started, _)| started == *pool))
             .map(|pool| {
                 format!(
                     "--session-affinity-pools lists {}, which this routing mode does not \
@@ -1100,7 +1126,20 @@ impl RouterConfig {
                     format!("{pool:?}").to_lowercase()
                 )
             })
-            .collect()
+            .collect();
+        let soft_moves = started.iter().any(|(pool, policy)| {
+            affinity.pools.contains(pool) && matches!(policy, PolicyConfig::CacheAware { .. })
+        });
+        if affinity.mode == SessionAffinityMode::Soft && !soft_moves {
+            warnings.push(
+                "--session-affinity-mode soft moves sessions only under cache_aware in a pool \
+                 --session-affinity-pools lists, and no configured policy of a listed pool is \
+                 cache_aware: sessions are kept as in hard mode, except on workers whose \
+                 policy label selects cache_aware in a listed regular pool"
+                    .to_string(),
+            );
+        }
+        warnings
     }
 
     /// Preparation settings, with the legacy ext-proc options filling unset
@@ -1390,6 +1429,41 @@ mod tests {
         assert!(unstarted.contains("lists prefill, which"), "{unstarted}");
         assert!(unstarted.contains("lists decode, which"), "{unstarted}");
         assert_eq!(warnings(&pd, &[Regular]).len(), 1);
+    }
+
+    #[test]
+    fn soft_mode_without_a_listed_cache_aware_pool_is_a_warning() {
+        use SessionAffinityPool::Regular;
+        let cache_aware = PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.1,
+            eviction_interval_secs: 0,
+            max_tree_size: 100,
+        };
+        let warnings = |policy: &PolicyConfig, pools: &[SessionAffinityPool]| {
+            RouterConfig {
+                mode: RoutingMode::Regular {
+                    worker_urls: vec!["http://w:8000".to_string()],
+                },
+                policy: policy.clone(),
+                session_affinity: SessionAffinityConfig {
+                    mode: SessionAffinityMode::Soft,
+                    pools: pools.to_vec(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .session_affinity_warnings()
+        };
+        assert!(warnings(&cache_aware, &[Regular]).is_empty());
+        for soft in [
+            warnings(&cache_aware, &[]),
+            warnings(&PolicyConfig::Random, &[Regular]),
+        ] {
+            assert_eq!(soft.len(), 1);
+            assert!(soft[0].contains("--session-affinity-mode soft"), "{soft:?}");
+        }
     }
 
     #[test]

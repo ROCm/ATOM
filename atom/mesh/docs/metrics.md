@@ -232,8 +232,15 @@ Its results:
   reported, and what fails after it opened arrives in the stream. For HTTP and
   PD routing a body that breaks after a successful status is not a failure, nor
   for gRPC a stream that breaks after its first answer; ext_proc also reports
-  an upstream reset or timeout after the response started. The router warns at
-  startup when a listed pool is not one the routing mode starts;
+  an upstream reset or timeout after the response started. With
+  `--session-affinity-mode soft`, `cache_aware` in a pool
+  `--session-affinity-pools` lists also rebinds a session whose worker is over
+  `--balance-abs-threshold` and `--balance-rel-threshold` against the
+  least-loaded worker (a `cache_aware` a worker's policy label selects moves at
+  its default thresholds, 32 and 1.1). Soft mode does nothing for any other policy, nor for a
+  `cache_aware` whose pool is not listed; the router warns at startup when no
+  listed pool runs `cache_aware`, and when a listed pool is not one the routing
+  mode starts;
 - `expired`: the session was idle for more than `--session-affinity-ttl-secs`
   (120 minutes) and is placed again, still away from the workers it failed on
   since its last hit;
