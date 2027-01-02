@@ -28,6 +28,7 @@ from atom.model_ops.base_attention import (
     window_left,
 )
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
+from atom.model_ops.minimax_m3.nvfp4_pages import TOKEN_NVFP4
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
@@ -1387,9 +1388,18 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             index_cache_dtype if index_cache_dtype is not None else kv_cache_dtype
         )
         # The selection's block-table shape follows the KV layout: one page-128 page a
-        # block for MXFP4 KV, the page-16 SHUFFLE defaults otherwise.
+        # block for MXFP4 KV and the NVFP4 K/V pool, the page-16 SHUFFLE defaults
+        # otherwise. The parallel prefill selector needs the larger table of those
+        # (`parallel_prefill_selector_wins`), so it never runs for the pool.
         self._select_page_kwargs = {}
-        if self.kv_cache_dtype == "fp4":
+        if envs.ATOM_M3_SPARSE_KV_NVFP4:  # under --kv-cache-dtype fp8
+            self.kv_layout = TOKEN_NVFP4
+            self._select_page_kwargs = {"pages_per_block": 1, "block_page_stride": 1}
+            # The step's K/V in the model dtype, bound with the cache by
+            # TokenNvfp4Layout.bind.
+            self.kv_stage: torch.Tensor | None = None
+            self.kv_stage_slots: torch.Tensor | None = None
+        elif self.kv_cache_dtype == "fp4":
             from atom.model_ops.minimax_m3.mxfp4_pages import Mxfp4KvLayout
             from atom.model_ops.minimax_m3.sparse_attn_mxfp4 import sparse_pa_mxfp4
 
@@ -1420,8 +1430,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             self._decode_select_supported = decode_select_supported
         # The sparse PA writes o_proj's per-token FP8 input itself (aiter #7401)
         # on a GPU without gluon, whose sparse PA is FlyDSL's on every call, and
-        # over an FP8 KV cache, the one measured. One KV head: a token's row is
-        # then one PA sequence, which its one descale must cover.
+        # over what `--kv-cache-dtype fp8` gives a sparse layer: the FP8 cache, the
+        # one measured, or the NVFP4 K/V pool. One KV head: a token's row is then
+        # one PA sequence, which its one descale must cover.
         self.supports_output_quant = (
             self.kv_cache_dtype == "fp8"
             and num_kv_heads == 1
@@ -1451,7 +1462,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         ``[q | k | v | index_q | index_k]``. Writes:
           * normed+roped main K/V          -> the K/V cache: SHUFFLE (asm_layout=True),
                                               or one MXFP4 page per (page, kv head)
-                                              under ``kv_cache_dtype == "fp4"``
+                                              under ``kv_cache_dtype == "fp4"``; for
+                                              the NVFP4 K/V pool the step's stage, from
+                                              which ``kv_nvfp4_store`` writes the pool's
+                                              data and scale planes
           * normed+roped index_k           -> index_cache (page-128, or FP4 pages)
           * fp8 per-token dequant scales   -> k_scale / v_scale (fp8 SHUFFLE only;
                                               FP4 pages carry their own scales)
@@ -1476,12 +1490,17 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         # The M3 paged kernels index it as page-16 SHUFFLE (each 128-block is 8
         # contiguous 16-pages, a zero-copy re-view done here, not at bind time). Under
         # `kv_cache_dtype` fp4 the pages are [N, nkv, 8704] uint8 (data + e8m0 scales),
-        # under nvfp4 [N, 2 * nkv * 9216] uint8 (K side then V side, data + e4m3 scales);
-        # both are used as they are.
+        # under nvfp4 [N, 2 * nkv * 9216] uint8 (K side then V side, data + e4m3 scales),
+        # and the NVFP4 K/V pool under fp8 has data and scale planes of its own
+        # (`TokenNvfp4Layout`); all three are used as they are.
         from atom.model_ops.minimax_m3.sparse_attn import to_page16_shuffle
 
         layer = kv_cache_data[f"layer_{self.layer_num}"]
-        if self.kv_cache_dtype in ("fp4", "nvfp4"):
+        nvfp4_pool = self.kv_layout is TOKEN_NVFP4
+        if nvfp4_pool:  # e2m1 data and e4m3 scale planes, as bound
+            k_cache, v_cache = layer.k_cache, layer.v_cache
+            k_scale, v_scale = layer.k_scale, layer.v_scale
+        elif self.kv_cache_dtype in ("fp4", "nvfp4"):
             # nvfp4: one page buffer [K side | V side], k_cache and v_cache are the same
             k_cache, v_cache, k_scale, v_scale = (
                 layer.k_cache,
@@ -1523,7 +1542,20 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             else _AITER_WRITER_DTYPE.get(self.index_cache_dtype, "auto")
         )
 
-        if self.kv_cache_dtype in FP4_CACHE_DTYPES:
+        fused_k_cache, fused_v_cache = k_cache, v_cache
+        fused_kv_slot_mapping = slot_mapping
+        if nvfp4_pool:
+            # The writer lands the step's K/V in the model dtype in the token-major
+            # stage, and kv_nvfp4_store quantizes them into the pool below. Only the
+            # pages this step writes: the writer checks the index cache against the K/V
+            # pages it is given, and that cache may be smaller than the whole stage.
+            kv_stage = self.kv_stage[: -(-num_tokens // SPARSE_BLOCK_SIZE)]
+            fused_k_cache, fused_v_cache = kv_stage[:, 0], kv_stage[:, 1]
+            fused_kv_slot_mapping = self.kv_stage_slots[:num_tokens]
+            fused_kv_block_size = SPARSE_BLOCK_SIZE
+            kv_cache_dtype = "auto"
+            fused_k_scale = fused_v_scale = None
+        elif self.kv_cache_dtype in FP4_CACHE_DTYPES:
             fused_kv_block_size = SPARSE_BLOCK_SIZE
         else:
             # SHUFFLE page size (== ASM_PAGE_SIZE == 16)
@@ -1599,9 +1631,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             self.index_q_norm.weight,
             self.index_k_norm.weight,
             self.num_idx_heads,
-            slot_mapping,
-            k_cache,
-            v_cache,
+            fused_kv_slot_mapping,
+            fused_k_cache,
+            fused_v_cache,
             None if self.skip_index_topk else self.index_cache,
             fused_kv_block_size,
             q_out,
@@ -1611,9 +1643,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             index_cache_dtype=fused_index_cache_dtype,
             k_scale=fused_k_scale,
             v_scale=fused_v_scale,
-            asm_layout=self.kv_cache_dtype not in FP4_CACHE_DTYPES,
+            asm_layout=not nvfp4_pool and self.kv_cache_dtype not in FP4_CACHE_DTYPES,
             skip_index_branch=self.skip_index_topk,
         )
+        if nvfp4_pool:
+            from atom.model_ops.minimax_m3.nvfp4_kernels.store import kv_nvfp4_store
+
+            kv_nvfp4_store(
+                self.kv_stage, slot_mapping, k_cache, k_scale, v_cache, v_scale
+            )
 
         q = q_out.view(-1, self.num_heads, self.head_dim)
         self._stash_index_q(index_q, num_tokens, index_q_dtype, qkv.device)
@@ -1728,9 +1766,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
 
         Prefill and decode both: select per-(token/request) top-k index blocks
         (fusing the page-16 sparse block-table emit), then run the selected
-        paged-attention backend over the cache (SHUFFLE, or the MXFP4 pages through
-        ``sparse_pa_mxfp4``). fp8 vs bf16 follows the
-        cache dtype inside the runners. Consumes ``self._index_q`` from rope_cache.
+        paged-attention backend over the cache (SHUFFLE, the MXFP4 pages through
+        ``sparse_pa_mxfp4`` or the NVFP4 K/V pool through ``nvfp4_sparse_attention``).
+        fp8 vs bf16 follows the cache dtype inside the runners. Consumes
+        ``self._index_q`` from rope_cache.
         """
         if fwd_ctx.context.is_prefill:
             return self._sparse_prefill
@@ -1828,9 +1867,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         return sparse_metadata.index_scorer
 
     def _selection_triple(self, selected):
-        """``(topk_idx, sparse_block_table, sparse_ctx)`` of the selector's result. With
-        an NVFP4 KV it emits only ``topk_idx`` (the attention reads the logical block ids,
-        no page-16 table), so the other two are None."""
+        """``(topk_idx, sparse_block_table, sparse_ctx)`` of the selector's result. Under
+        ``--kv-cache-dtype nvfp4`` it emits only ``topk_idx`` (that attention reads the
+        logical block ids, no page table), so the other two are None."""
         return (selected, None, None) if self.kv_cache_dtype == "nvfp4" else selected
 
     def _metadata_rows(self, q, covered: int) -> int:
@@ -1909,7 +1948,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 self.local_blocks,
                 self.num_kv_heads,
                 self.scale,
-                # the NVFP4 attention reads the logical block ids, no page-16 table
+                # --kv-cache-dtype nvfp4 reads the logical block ids, no table
                 emit_sparse_block_table=not nvfp4,
                 n_valid_column_per_row=sparse_metadata.n_valid_column_per_row,
                 index_scorer=self._index_scorer(sparse_metadata),
@@ -1922,7 +1961,35 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         else:
             topk_idx, sparse_bt, sparse_ctx = cached_topk
         fp4_kv = self.kv_cache_dtype == "fp4"
-        if quantized_output is not None:
+        if self.kv_layout is TOKEN_NVFP4:
+            # Rows past `rows` pad the step: an FP8 output holds them as well, as zeros
+            # with a unit descale, a BF16 one gets zeros here.
+            from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+                nvfp4_sparse_attention,
+            )
+
+            output = nvfp4_sparse_attention(
+                q[:rows],
+                k_cache,
+                k_scale,
+                v_cache,
+                v_scale,
+                sparse_bt,
+                sparse_ctx,
+                self.scale,
+                # Once per step only when the tail block is forced (see sparse_attn).
+                plan_step_owner=prefill_md if self.local_blocks >= 1 else None,
+                plan_cache_owner=prefill_md,
+                quantized_output=quantized_output,
+                output_scale=output_scale,
+            )
+            if quantized_output is not None:
+                output = quantized_output
+            elif rows < q.shape[0]:
+                output = torch.cat(
+                    (output, output.new_zeros((q.shape[0] - rows, *output.shape[1:])))
+                )
+        elif quantized_output is not None:
             # the FP8 output (`supports_output_quant`: an FP8 KV); the BF16
             # tensor only gives it the layout, and aiter writes its pad rows
             from atom.model_ops.minimax_m3.sparse_attn import sparse_pa_fp8_per_row
@@ -2110,7 +2177,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             self.init_blocks,
             self.local_blocks,
             max_query_len,
-            # the NVFP4 attention reads the logical block ids, no page-16 table
+            # --kv-cache-dtype nvfp4 reads the logical block ids, no table
             emit_sparse_block_table=self.kv_cache_dtype != "nvfp4",
             **self._select_page_kwargs,
         )
@@ -2144,7 +2211,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
 
     def _fused_index_select(self, rows: int, sparse_metadata) -> bool:
         """Whether this decode step lets the NVFP4 attention select the top-16 itself:
-        an NVFP4 KV cache with a one-GPU NVFP4 index and a non-empty context, at a row
+        ``--kv-cache-dtype nvfp4`` with a one-GPU index and a non-empty context, at a row
         count aiter's ``decode_select_supported`` admits (it also enforces topk == 16).
         Anything else keeps scorer + selector, which also serves an all-empty step
         (an idle DP rank's eager decode has ``max_seq_len == 0``; the fused route needs
@@ -2274,7 +2341,32 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         else:
             topk_idx, sparse_bt, sparse_ctx = cached_topk
         fp4_kv = self.kv_cache_dtype == "fp4"
-        if quantized_output is not None:
+        if self.kv_layout is TOKEN_NVFP4:
+            from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+                nvfp4_sparse_attention,
+            )
+
+            output = nvfp4_sparse_attention(
+                q[:rows],
+                k_cache,
+                k_scale,
+                v_cache,
+                v_scale,
+                sparse_bt,
+                sparse_ctx,
+                self.scale,
+                # Once per step only when the tail block is forced (see sparse_attn).
+                plan_step_owner=decode_md if self.local_blocks >= 1 else None,
+                quantized_output=quantized_output,
+                output_scale=output_scale,
+            )
+            if quantized_output is not None:
+                output = quantized_output
+            elif rows < q.shape[0]:
+                output = torch.cat(
+                    (output, output.new_zeros((q.shape[0] - rows, *output.shape[1:])))
+                )
+        elif quantized_output is not None:
             # the FP8 output (`supports_output_quant`: an FP8 KV); the BF16
             # tensor only gives it the layout, and aiter writes its pad rows
             from atom.model_ops.minimax_m3.sparse_attn import sparse_pa_fp8_per_row

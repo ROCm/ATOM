@@ -93,5 +93,14 @@ class Mxfp4KvLayout:
             pool.field_view("v", layer, torch.uint8, shape),
         )
 
+    def unit_format(self, pool, field):
+        return pool.head_dim, pool.kv_dtype
+
     def head_runs(self, field, num_kv_heads):
         return None
+
+    def bind(self, module, pool, config):
+        pass
+
+    def bound_bytes(self, pool, config):
+        return 0

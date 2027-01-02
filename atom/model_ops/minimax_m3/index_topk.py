@@ -181,7 +181,8 @@ def _emit_sparse_block_table_row(
 
     bt_logical_page = tl.load(bt_row + bt_blk, mask=bt_valid, other=0).to(tl.int32)
     # block_page_stride > pages_per_block only for the vLLM plugin's fused-K/V cache
-    # (16 > 8: the K and V planes overlap half a block); 8 / 8 page-16 SHUFFLE, 1 / 1 MXFP4.
+    # (16 > 8: the K and V planes overlap half a block); 8 / 8 page-16 SHUFFLE, 1 / 1 MXFP4
+    # and the NVFP4 K/V pool.
     bt_base_phys = bt_logical_page * block_page_stride * NUM_KV_HEADS + pid_h
     bt_dst_base = bt_slot * pages_per_block
 
@@ -1636,7 +1637,8 @@ def minimax_m3_index_topk(
     every layer, never filled: the selection reads a row only up to its valid
     blocks). Without one the Triton scorer runs. ``pages_per_block`` /
     ``block_page_stride`` describe the emitted block table: 8 / 8 page-16 SHUFFLE,
-    1 / 1 MXFP4 KV (the NVFP4 KV takes the logical block ids, no emitted table).
+    1 / 1 MXFP4 KV and the NVFP4 K/V pool (the KV of ``--kv-cache-dtype nvfp4`` takes
+    the logical block ids, no emitted table).
 
     Returns topk_idx [num_kv_heads, total_q, topk] of 0-indexed block ids
     (right-padded with -1). M3 has num_idx_heads == num_kv_heads, so the

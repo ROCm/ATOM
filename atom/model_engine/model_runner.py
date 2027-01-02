@@ -2759,7 +2759,8 @@ class ModelRunner:
 
         # Physical clamp: never exceed what's actually free on the GPU.
         # Subclasses may reserve extra headroom (override point).
-        extra_reserve = self._kv_budget_extra_reserve(total)
+        bound_bytes = self.attn_metadata_builder.kv_bound_bytes()
+        extra_reserve = self._kv_budget_extra_reserve(total) + bound_bytes
         available_for_kv_budget -= extra_reserve
         # GPU buffers the KV connector allocates after the KV cache is sized.
         connector_bytes = KVConnectorFactory.kv_budget_reserve_bytes(config)
@@ -2780,6 +2781,7 @@ class ModelRunner:
         )
         # `free` is agreed above, so every rank raises here or none does.
         free_for_kv = KVConnectorFactory.connector_headroom(free, connector_bytes)
+        free_for_kv -= bound_bytes
         available_for_kv = min(available_for_kv_budget, free_for_kv)
 
         torch.set_default_device(None)

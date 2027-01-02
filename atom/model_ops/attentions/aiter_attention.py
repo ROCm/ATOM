@@ -702,6 +702,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             if not self._is_swa_geometry(g)
         )
 
+    def kv_bound_bytes(self) -> int:
+        """Bytes the pools' layouts allocate beside them when the cache is bound."""
+        config = self.model_runner.config
+        pools = self._declare_kv_pools().values()
+        return sum(pool.layout.bound_bytes(pool, config) for pool in pools)
+
     def checkpoint_page_unit_bytes(self) -> int:
         """Bytes one block publishes, its fields without their alignment: the
         unit a draft's per-request state stores its checkpoints in."""
@@ -948,9 +954,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             # SparseMHAPagedAttentionImpl.rope_cache re-views as page-16 at attention
             # time; under `--kv-cache-dtype fp4`, scale-less MXFP4 pages (8704 B a page
             # and kv head), under `nvfp4` NVFP4 pages (data and scales in one buffer,
-            # 18432 B a page and kv head), used as they are. Only the separate
-            # indexer-key cache is
-            # bound here; each sparse layer has its own row in that second space.
+            # 18432 B a page and kv head), used as they are; under
+            # ATOM_M3_SPARSE_KV_NVFP4 page-128 NVFP4 data and scale planes. Only the
+            # separate indexer-key cache is bound here; each sparse layer has its own
+            # row in that second space.
             runner = self.model_runner
             pool = next(p for p in self.kv_pools.values() if p.extra_fields)
             spec = self._index_cache_spec(self.block_size * self.block_ratio)
@@ -978,9 +985,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         row = self.pool_rows[geometry][module]
 
         k_cache, v_cache = pool.kv_views(row)
-        # A layout with scale planes hands them over; an FP4 (MXFP4 / NVFP4) pool has
-        # none, its pages carry their own (the sparse impl takes the (data, scale)
-        # views of them, mxfp4_pages.page_views).
+        # A layout with scale planes hands them over; the pools of `--kv-cache-dtype
+        # fp4` / `nvfp4` have none, their pages carry their own (the sparse impl takes
+        # the (data, scale) views of them, mxfp4_pages.page_views).
         if pool.scale_fields:
             module.k_scale, module.v_scale = pool.scale_views(row)
 
@@ -998,6 +1005,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         module.max_model_len = config.max_model_len
         module.k_cache = k_cache
         module.v_cache = v_cache
+        pool.layout.bind(module, pool, config)
         return KVCacheTensor(
             layer_num=module.layer_num,
             k_cache=k_cache,
@@ -1072,7 +1080,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             if is_swa_geometry is not None and is_swa_geometry(geometry):
                 continue  # hybrid layout: not addressable by scheduler block id (the Mooncake Store offload moves it through its own codec: kv_transfer/offload/muse_swa.py)
             # Each unit names its layer, so a PP stage's match the unsplit
-            # model's; M3's sparse layers view their cache in page-16 SHUFFLE.
+            # model's; M3's sparse layers view their cache in page-16 SHUFFLE, except
+            # in a layout with head runs of its own (NVFP4 pages, the NVFP4 K/V pool),
+            # which does not read the page size below.
             modules = sorted(self.pool_rows[geometry], key=self.pool_rows[geometry].get)
             extra = {}
             if pool.extra_fields:

@@ -110,17 +110,35 @@ class KvLayout(Protocol):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """One layer's `(k, v)`, aliasing the pool."""
 
+    def scale_views(
+        self, pool: MhaKvPool, layer: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One layer's `(k_scale, v_scale)`; only a layout with scale planes is asked."""
+
+    def unit_format(self, pool: MhaKvPool, field: str) -> tuple[int, torch.dtype | str]:
+        """`field`'s elements a token and KV head, and their dtype, as a P/D transfer
+        unit names them."""
+
     def head_runs(
         self, field: str, num_kv_heads: int
     ) -> tuple[int, tuple[int, ...]] | None:
         """`field`'s head runs for a P/D head cut, `(heads, widths)`; None for
         equal runs of one page each (`entry_tokens // page` of them)."""
 
+    def bind(self, module, pool: MhaKvPool, config) -> None:
+        """Give an attention module what it needs beside its views of the pool, which it
+        already has; once a layer, before any graph capture. Raises if `pool` cannot
+        serve `config`'s steps. What the layers share is kept in `pool.layout_state`.
+        Most layouts need nothing."""
+
+    def bound_bytes(self, pool: MhaKvPool, config) -> int:
+        """Bytes `bind` allocates beside the pool, which the KV budget leaves free."""
+
 
 @dataclass(frozen=True)
 class ShuffleLayout:
-    """The dtype-wide SHUFFLE cache every MHA model but MiniMax-M3's MXFP4 sparse
-    layers uses."""
+    """The dtype-wide SHUFFLE cache every MHA model uses, but for MiniMax-M3's sparse
+    layers with MXFP4 or NVFP4 K/V."""
 
     kv_dtype: torch.dtype
     tag = ""
@@ -170,8 +188,27 @@ class ShuffleLayout:
             pool.field_view("v", layer, self.kv_dtype, (-1, nh, bs // x, hd, x)),
         )
 
+    def scale_views(self, pool, layer):
+        """One fp32 per (kv head, token)."""
+        shape = (-1, pool.num_kv_heads, pool.block_size)
+        return (
+            pool.field_view("k_scale", layer, torch.float32, shape),
+            pool.field_view("v_scale", layer, torch.float32, shape),
+        )
+
+    def unit_format(self, pool, field):
+        if field in ("k_scale", "v_scale"):
+            return 1, torch.float32
+        return pool.head_dim, self.kv_dtype
+
     def head_runs(self, field, num_kv_heads):
         return None
+
+    def bind(self, module, pool, config):
+        pass
+
+    def bound_bytes(self, pool, config):
+        return 0
 
 
 class MhaKvPool:
@@ -248,6 +285,8 @@ class MhaKvPool:
         self.scale: LayerMajorArena | None = None
         self.extra: LayerMajorArena | None = None
         self._views: dict[str, torch.Tensor] = {}
+        # What the layout's `bind` made for all layers of this pool.
+        self.layout_state = None
 
     @classmethod
     def from_hf_config(
@@ -330,6 +369,7 @@ class MhaKvPool:
         """
         self.cache = self.scale = self.extra = None
         self._views = {}
+        self.layout_state = None
 
     def field_view(self, name: str, layer: int, dtype, shape) -> torch.Tensor:
         """One layer's field, retyped and shaped by its owner.
@@ -371,16 +411,12 @@ class MhaKvPool:
         )
 
     def scale_views(self, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """One layer's `(k_scale, v_scale)`, one fp32 per (kv head, token).
+        """One layer's `(k_scale, v_scale)`, as its layout reads them.
 
-        A SHUFFLE fp8 cache only, the only kind that declares them: a
-        `KeyError` here is a binder asking for a scale this pool never needed.
+        Only a layout with scale planes declares any: a `KeyError` here is a
+        binder asking for a scale this pool never needed.
         """
-        shape = (-1, self.num_kv_heads, self.block_size)
-        return (
-            self.field_view("k_scale", layer, torch.float32, shape),
-            self.field_view("v_scale", layer, torch.float32, shape),
-        )
+        return self.layout.scale_views(self, layer)
 
     def _arenas(self) -> list[LayerMajorArena]:
         return [a for a in (self.cache, self.scale, self.extra) if a is not None]
@@ -420,8 +456,7 @@ class MhaKvPool:
         from atom.kv_transfer.disaggregation.page_region import page_region
         from atom.kv_transfer.disaggregation.types import PageUnitSpec
 
-        cache = {f.name for f in self.cache_fields}
-        per_head = cache | {f.name for f in self.scale_fields}
+        per_head = {f.name for f in self.cache_fields + self.scale_fields}
         pages = []
         for name, view in self._views.items():
             for row in range(len(view)):
@@ -436,11 +471,7 @@ class MhaKvPool:
                         unit = view[row].stride(0) * view[row].element_size()
                         runs = (heads, (unit // (count * heads),) * count)
                     layer = layers[row]
-                    dim, dtype = (
-                        (self.head_dim, self.kv_dtype)
-                        if name in cache
-                        else (1, torch.float32)
-                    )
+                    dim, dtype = self.layout.unit_format(self, name)
                 else:
                     rows, dim, dtype = (extra or {})[name]
                     layer = rows[row]

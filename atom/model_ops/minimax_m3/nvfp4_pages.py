@@ -5,7 +5,8 @@
 
 NVFP4 here is e2m1 data with one e4m3 scale per 16 elements, and (K, V only) one
 fp32 *global* scale per layer that lives outside the page. A page is one buffer
-holding data and scales, 128 tokens of head_dim 128.
+holding data and scales, 128 tokens of head_dim 128. The K/V pool of
+``ATOM_M3_SPARSE_KV_NVFP4`` is another layout, with neither: :class:`TokenNvfp4Layout`.
 
 Index page, one per block (9216 B)::
 
@@ -127,9 +128,110 @@ class Nvfp4KvLayout:
         )
         return pages, pages
 
+    def unit_format(self, pool, field):
+        return pool.head_dim, pool.kv_dtype
+
     def head_runs(self, field: str, num_kv_heads: int) -> tuple[int, tuple[int, ...]]:
         """The page's head-major runs for a P/D head cut: K data, K scales, V data,
         V scales, each `num_kv_heads` heads of one width."""
         if field != "kv":
             raise ValueError(f"an NVFP4 KV pool has no field {field!r}")
         return (num_kv_heads, (HEAD_DATA_BYTES, HEAD_SCALE_BYTES) * 2)
+
+    def bind(self, module, pool, config):
+        pass
+
+    def bound_bytes(self, pool, config):
+        return 0
+
+
+@dataclass(frozen=True)
+class TokenNvfp4Layout:
+    """MiniMax-M3's sparse layers' K/V under ``ATOM_M3_SPARSE_KV_NVFP4`` (gfx1250), as an
+    ``MhaKvPool`` layout: K, V and their scales a field each, per page and kv head 128
+    token rows of 64 B e2m1 data or of 8 B e4m3 scales, what aiter's FlyDSL paged decode
+    reads. Not the one-buffer page of ``Nvfp4KvLayout``."""
+
+    tag: str = "nvfp4"
+
+    def check(self, block_size: int, head_dim: int, blocks_per_entry: int) -> None:
+        Nvfp4KvLayout().check(block_size, head_dim, blocks_per_entry)
+
+    def cache_fields(self, layers, entry_tokens, num_kv_heads, head_dim):
+        per_entry = num_kv_heads * HEAD_DATA_BYTES
+        return [
+            EntryField("k", layers, (per_entry,), torch.uint8),
+            EntryField("v", layers, (per_entry,), torch.uint8),
+        ]
+
+    def scale_fields(self, layers, entry_tokens, num_kv_heads):
+        per_entry = num_kv_heads * HEAD_SCALE_BYTES
+        return [
+            EntryField("k_scale", layers, (per_entry,), torch.uint8),
+            EntryField("v_scale", layers, (per_entry,), torch.uint8),
+        ]
+
+    def kv_views(self, pool, layer):
+        shape = (-1, pool.num_kv_heads, SPARSE_BLOCK_SIZE, DATA_BYTES)
+        return (
+            pool.field_view("k", layer, torch.uint8, shape),
+            pool.field_view("v", layer, torch.uint8, shape),
+        )
+
+    def scale_views(self, pool, layer):
+        shape = (-1, pool.num_kv_heads, SPARSE_BLOCK_SIZE, SCALE_BYTES)
+        return (
+            pool.field_view("k_scale", layer, torch.uint8, shape),
+            pool.field_view("v_scale", layer, torch.uint8, shape),
+        )
+
+    def unit_format(self, pool, field):
+        if field in ("k_scale", "v_scale"):
+            return GROUPS, "e4m3"
+        return HEAD_DIM, "nvfp4"
+
+    def head_runs(self, field: str, num_kv_heads: int) -> tuple[int, tuple[int, ...]]:
+        """One head-major run a field: the writer and the reader view 128-token pages."""
+        scales = field in ("k_scale", "v_scale")
+        return num_kv_heads, (HEAD_SCALE_BYTES if scales else HEAD_DATA_BYTES,)
+
+    def bind(self, module, pool, config):
+        """Where a step's K/V wait, in the model dtype, for the pool's store: token-major
+        ``[pages, 2, 128, Hkv, D]`` and the identity slot mapping beside it. One for
+        every sparse layer, since each quantizes its rows out before the next one writes.
+        It holds the largest step a forward can run, ``max_num_batched_tokens`` rows:
+        prefill chunks, decode steps and warmup are scheduled under it, and CUDA graph
+        capture drops the decode buckets above it.
+
+        The pool must hold that step too: AITER's page-128 writer checks the index cache,
+        which has the pool's pages, against the K/V pages it is given."""
+        if pool.layout_state is None:
+            pages = self._stage_pages(config)
+            if pool.entries < pages:
+                raise ValueError(
+                    "ATOM_M3_SPARSE_KV_NVFP4 needs the KV pool to hold one full step: "
+                    f"{pool.entries} pages < {pages} staging pages. Lower "
+                    "--max-num-batched-tokens / --max-num-seqs, or give the KV cache "
+                    "more memory."
+                )
+            shape = (pages, 2, SPARSE_BLOCK_SIZE, pool.num_kv_heads, pool.head_dim)
+            device = module.k_cache.device
+            pool.layout_state = (
+                torch.zeros(shape, dtype=config.torch_dtype, device=device),
+                torch.arange(pages * SPARSE_BLOCK_SIZE, device=device),
+            )
+        module.impl.kv_stage, module.impl.kv_stage_slots = pool.layout_state
+
+    def bound_bytes(self, pool, config):
+        row = 2 * pool.num_kv_heads * pool.head_dim * config.torch_dtype.itemsize
+        slot = torch.int64.itemsize
+        return self._stage_pages(config) * SPARSE_BLOCK_SIZE * (row + slot)
+
+    @staticmethod
+    def _stage_pages(config) -> int:
+        return -(-int(config.max_num_batched_tokens) // SPARSE_BLOCK_SIZE)
+
+
+# The one the sparse layers carry as ``kv_layout``: ``is`` tells them apart from every
+# other cache.
+TOKEN_NVFP4 = TokenNvfp4Layout()

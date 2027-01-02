@@ -5,6 +5,7 @@ the way DeepSeek-V4.1's are (``models/deepseek_v41/config.py``). GPU-free: it
 imports neither the model nor AITER until the architecture check needs it."""
 
 from atom.config import FP4_CACHE_DTYPES
+from atom.utils import envs
 
 
 def nvfp4_pages_move(config) -> bool:
@@ -134,11 +135,83 @@ def _mha_page_region_refusal(config) -> str | None:
     return None
 
 
+def _nvfp4_pool_refusal(config) -> str | None:
+    """Why the NVFP4 K/V pool (``ATOM_M3_SPARSE_KV_NVFP4``) cannot run here, or None.
+
+    gfx1250 only: gfx950 has the NVFP4 pages of ``--kv-cache-dtype nvfp4``. The vLLM /
+    SGLang bridges bind caches of their own and would silently keep fp8.
+    """
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    from atom.config import is_plugin_mode
+    from atom.distributed.ulysses_sp import sp_head_shards
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+    from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
+    from atom.models.minimax_m3.index_schedule import reuses_index_topk
+
+    if is_plugin_mode():
+        return "it does not run under the vLLM/SGLang bridges"
+    if config.kv_cache_dtype != "fp8":
+        # the --kv-cache-dtype fp4 / nvfp4 page formats are another layout
+        return f"it needs --kv-cache-dtype fp8, got {config.kv_cache_dtype}"
+    if config.index_cache_dtype in FP4_CACHE_DTYPES:
+        # an FP4 index page pairs with the FP4 K/V page formats
+        return (
+            "it needs an fp8 or bf16 index cache, got --index-cache-dtype "
+            f"{config.index_cache_dtype}"
+        )
+    if config.kv_cache_block_size != SPARSE_BLOCK_SIZE:
+        return (
+            f"it needs --block-size {SPARSE_BLOCK_SIZE}, got "
+            f"{config.kv_cache_block_size}"
+        )
+    if (
+        config.kv_transfer_config
+        and not KVConnectorFactory.topology_moves_nvfp4_planes(config)
+    ):
+        movers = KVConnectorFactory.nvfp4_plane_connectors()
+        leaves = KVConnectorFactory.leaf_connectors(config) or ()
+        others = sorted({name for name, _ in leaves} - set(movers))
+        return (
+            "it runs with KV offload or --kv-transfer-config only under "
+            + ", ".join(movers)
+            + (f", not under {', '.join(others)}" if others else "")
+        )
+    arch = get_gfx_runtime()  # the live GPU, as below
+    if arch != "gfx1250":
+        return f"it needs gfx1250, got {arch}"
+    text = getattr(config.hf_config, "text_config", None) or config.hf_config
+    for name in ("sequence", "decode_context", "prefill_context"):
+        # context parallelism: as for the FP4 caches below, the sparse readers have none
+        if getattr(config, f"{name}_parallel_size") > 1:
+            flag = name.replace("_", "-")
+            return f"it does not run with --{flag}-parallel-size > 1"
+    if config.dcp_config.indexer_dcp_only:
+        return "it does not run with indexer context parallelism (indexer_dcp_only)"
+    if config.enable_tbo or config.enable_tbo_decode:
+        # both micro-batches would write through the one staging buffer
+        return "it does not run with --enable-tbo"
+    # DP attention runs every rank at TP 1; the engine sets that after this check.
+    shards = 1 if config.enable_dp_attention else config.tensor_parallel_size
+    q_heads, _ = sp_head_shards(text.num_attention_heads, shards)
+    kv_heads, _ = sp_head_shards(text.num_key_value_heads, shards)
+    if q_heads != 16 * kv_heads:
+        return (
+            "it needs 16 query heads per KV head on a rank, got "
+            f"{q_heads} and {kv_heads} with the attention split over {shards} ranks"
+        )
+    if reuses_index_topk(text):
+        # such a layer writes its K/V without the index columns
+        return "it does not cover layers that reuse another layer's top-k"
+    return None
+
+
 def validate_runtime_config(config):
     """Refuse MiniMax-M3's FP4 caches (``--kv-cache-dtype fp4|nvfp4`` and
     ``--index-cache-dtype fp4|nvfp4``) where they cannot run, at startup rather
     than in the first forward. The rules, stated here and in the configuration guide
-    and nowhere else; nothing falls back to FP8:
+    (the pool's in the environment variable table) and nowhere else; nothing falls
+    back to FP8:
 
     - both caches: native ATOM (not the vLLM/SGLang bridges), ``--block-size 128``,
       gfx950, no decode or prefill context parallelism (the writer stores a rank's own tokens
@@ -147,12 +220,21 @@ def validate_runtime_config(config):
       MXFP4 and NVFP4 never pair),
       every attention layer an indexed sparse one (M3.1), a bf16 model, no sequence parallelism, no KV offload
       or ``--kv-transfer-config`` (an NVFP4 KV excepted where every transport, ``multi`` expanded, is
-      registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV.
+      registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV;
+    - the NVFP4 K/V pool (``ATOM_M3_SPARSE_KV_NVFP4``): `_nvfp4_pool_refusal`'s rules,
+      among them KV offload or ``--kv-transfer-config`` only where every transport is
+      registered with ``moves_nvfp4_planes``. It runs under fp8 dtypes, so the MoRIIO rule
+      below admits it: its regions name its layout, and a peer without the pool is refused
+      at the handshake.
 
     Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only KV and
     index keys both fp8, or over RDMA both nvfp4, and no speculative draft, are
     admitted; any other layout is refused at startup.
     """
+    if envs.ATOM_M3_SPARSE_KV_NVFP4:
+        why = _nvfp4_pool_refusal(config)
+        if why is not None:
+            raise ValueError(f"ATOM_M3_SPARSE_KV_NVFP4: {why}")
     why = _mha_page_region_refusal(config)
     if why is not None:
         raise ValueError(why)

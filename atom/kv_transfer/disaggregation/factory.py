@@ -150,6 +150,9 @@ class KVConnectorFactory:
     # Whether a backend moves NVFP4 KV and index pages (`topology_moves_nvfp4_pages`).
     # Absent means no.
     _moves_nvfp4_pages: ClassVar[dict[str, bool]] = {}
+    # Whether a backend moves the planes of MiniMax-M3's NVFP4 K/V pool, payload and
+    # scales a region each (`topology_moves_nvfp4_planes`). Absent means no.
+    _moves_nvfp4_planes: ClassVar[dict[str, bool]] = {}
     # Whether a backend moves a DSpark draft's KV kept in a dtype of its own beside an
     # NVFP4 target (`topology_moves_own_dtype_draft`). Absent means no.
     _moves_own_dtype_draft: ClassVar[dict[str, bool]] = {}
@@ -222,6 +225,7 @@ class KVConnectorFactory:
         chunk_tokens: str | None = None,
         lowers_hbm_hit_to_chunk: bool = False,
         moves_nvfp4_pages: bool = False,
+        moves_nvfp4_planes: bool = False,
         moves_own_dtype_draft: bool = False,
         restricts_mha_page_regions: bool = False,
         keeps_draft_window_state: bool = False,
@@ -265,6 +269,8 @@ class KVConnectorFactory:
                 from the preceding transfer chunk, rather than recompute it.
             moves_nvfp4_pages: The backend moves NVFP4 KV and index pages: by the
                 head runs their layout declares, or whole.
+            moves_nvfp4_planes: The backend moves the planes of MiniMax-M3's NVFP4
+                K/V pool (`TokenNvfp4Layout`); declared once a run has covered it.
             moves_own_dtype_draft: The backend moves a DSpark draft's KV in a dtype
                 of its own beside an NVFP4 target, its rows as bytes of their own.
             restricts_mha_page_regions: The backend's MHA PAGE-region path is
@@ -334,6 +340,7 @@ class KVConnectorFactory:
         cls._allows_pd_beside[name] = bool(allows_pd_beside)
         cls._lowers_hbm_hit_to_chunk[name] = bool(lowers_hbm_hit_to_chunk)
         cls._moves_nvfp4_pages[name] = bool(moves_nvfp4_pages)
+        cls._moves_nvfp4_planes[name] = bool(moves_nvfp4_planes)
         cls._moves_own_dtype_draft[name] = bool(moves_own_dtype_draft)
         cls._restricts_mha_page_regions[name] = bool(restricts_mha_page_regions)
         cls._keeps_draft_window_state[name] = bool(keeps_draft_window_state)
@@ -762,6 +769,16 @@ class KVConnectorFactory:
         return cls._declaring(cls._moves_nvfp4_pages)
 
     @classmethod
+    def topology_moves_nvfp4_planes(cls, config: Any) -> bool:
+        """Does every transport `config` runs declare `moves_nvfp4_planes`?"""
+        return cls._every_leaf_declares(cls._moves_nvfp4_planes, config)
+
+    @classmethod
+    def nvfp4_plane_connectors(cls) -> tuple[str, ...]:
+        """The registered backends that declare `moves_nvfp4_planes`, sorted."""
+        return cls._declaring(cls._moves_nvfp4_planes)
+
+    @classmethod
     def topology_moves_own_dtype_draft(cls, config: Any) -> bool:
         """Does every transport `config` runs declare `moves_own_dtype_draft`?"""
         return cls._every_leaf_declares(cls._moves_own_dtype_draft, config)
@@ -961,6 +978,8 @@ KVConnectorFactory.register(
     scheduler_class="MoRIIOConnectorScheduler",
     internal_to="moriio",
     restricts_mha_page_regions=True,
+    # Every plane a region of its own; a peer without the pool has other region names.
+    moves_nvfp4_planes=True,
     # No `moves_nvfp4_pages`: its regions move whole as `moriio`'s do, but no GPU has
     # both the fabric and MiniMax-M3's NVFP4 kernels yet, so it has not been run.
     validate_config=(
