@@ -243,8 +243,11 @@ def _verdict_from_runs(
     return Decision((PENDING, WAITING_APPROVAL), PLAN_SMOKE)
 
 
-def is_authorized(pr: PullRequest, suite: Suite) -> bool:
-    return bool(pr.labels & suite.labels) or pr.review_decision == "APPROVED"
+def is_authorized(pr: PullRequest, suite: Suite | None = None) -> bool:
+    """A job without a suite label requires the repository approval decision."""
+    return pr.review_decision == "APPROVED" or (
+        suite is not None and bool(pr.labels & suite.labels)
+    )
 
 
 def _authorized(

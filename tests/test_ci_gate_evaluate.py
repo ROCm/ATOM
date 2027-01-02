@@ -281,6 +281,40 @@ def select(limit, pass_index, approved_missing=(), approved=(), missing=(), othe
     )
 
 
+def test_thread_resolution_wakes_pending_gpu_without_push(tmp_path, monkeypatch):
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    node = page_entry(7, ())
+    status = {"context": ev.FORK_GPU_CONTEXT, "state": "PENDING"}
+    node["commits"]["nodes"][0]["commit"]["status"]["contexts"].append(status)
+
+    def scan():
+        page = {"pageInfo": {"hasNextPage": False}, "nodes": [node]}
+        ev.reconcile_targets(FakeGitHub(pages=[page]), limit=10, pass_index=0)
+
+    scan()
+    assert not output.exists()
+    node["reviewDecision"] = "APPROVED"
+    scan()
+    assert output.read_text() == "gpu_pr=7\n"
+    status["state"] = "SUCCESS"
+    scan()
+    assert output.read_text() == "gpu_pr=7\n"
+
+
+def test_scheduled_gpu_handoff_rotates_pending_forks(tmp_path, monkeypatch):
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    nodes = [page_entry(n, (), review_decision="APPROVED") for n in (7, 9)]
+    for node in nodes:
+        contexts = node["commits"]["nodes"][0]["commit"]["status"]["contexts"]
+        contexts.append({"context": ev.FORK_GPU_CONTEXT, "state": "PENDING"})
+    page = {"pageInfo": {"hasNextPage": False}, "nodes": nodes}
+    for index in range(4):
+        ev.reconcile_targets(FakeGitHub(pages=[page]), limit=10, pass_index=index)
+    assert output.read_text().splitlines() == ["gpu_pr=7", "gpu_pr=9"] * 2
+
+
 def test_scheduled_pass_takes_approved_then_missing_then_every_other():
     pages = [
         {

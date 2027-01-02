@@ -34,6 +34,7 @@ from .refs import lone_number
 from .state import load_pr, load_runs
 from .suites import SUITES, SUITES_BY_WORKFLOW_FILE, Suite
 
+FORK_GPU_CONTEXT = "Fork GPU unit tests"
 PREVIEW = "[preview] "
 RELAY_WORKFLOW_FILE = "ci-review-relay.yaml"
 RELAY_TITLE_PREFIX = "review-relay #"
@@ -52,7 +53,7 @@ query($owner: String!, $name: String!, $after: String) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number isDraft reviewDecision
-        commits(last: 1) { nodes { commit { status { contexts { context } } } } }
+        commits(last: 1) { nodes { commit { status { contexts { context state } } } } }
       }
     }
   }
@@ -78,6 +79,7 @@ class StatusWriter:
     gh: GitHub
     dry_run: bool = False  # decide and report, write nothing
     written: int = 0
+    prefix: str = PREVIEW
 
     def write(
         self,
@@ -88,7 +90,7 @@ class StatusWriter:
         target_url: str,
     ) -> str:
         state, description = status
-        text = (PREVIEW + description)[:_DESCRIPTION_LIMIT]
+        text = (self.prefix + description)[:_DESCRIPTION_LIMIT]
         if current.get(context) == (state, text):
             return "unchanged"
         self.written += 1
@@ -240,6 +242,7 @@ def reconcile_targets(gh: GitHub, limit: int, pass_index: int) -> list[int]:
         for is_approved in (True, False)
         for is_missing_a_status in (True, False)
     }
+    pending_gpu = []
     after = None
     while True:
         data = gh.graphql(
@@ -250,10 +253,20 @@ def reconcile_targets(gh: GitHub, limit: int, pass_index: int) -> list[int]:
             if node["isDraft"]:
                 continue
             is_approved = node["reviewDecision"] == "APPROVED"
+            if is_approved and any(
+                c["context"] == FORK_GPU_CONTEXT and c.get("state") == "PENDING"
+                for c in _contexts(node)
+            ):
+                pending_gpu.append(node["number"])
             kinds[is_approved, _misses_a_status(node)].append(node["number"])
         if not page["pageInfo"]["hasNextPage"]:
             break
         after = page["pageInfo"]["endCursor"]
+    # Thread resolution can authorize a pending fork without a new review.
+    # Wake one per pass. The GPU policy rechecks it under the usual PR lock.
+    if pending_gpu:
+        number = _rotation(pending_gpu, 1, pass_index)[0]
+        _append("GITHUB_OUTPUT", f"gpu_pr={number}\n")
     return select_for_pass(
         approved_missing=kinds[True, True],
         approved=kinds[True, False],
@@ -264,12 +277,16 @@ def reconcile_targets(gh: GitHub, limit: int, pass_index: int) -> list[int]:
     )
 
 
+def _contexts(node: dict) -> list[dict]:
+    commits = node["commits"]["nodes"]
+    status = (commits[0]["commit"]["status"] or {}) if commits else {}
+    return status.get("contexts", [])
+
+
 def _misses_a_status(node: dict) -> bool:
     """Only an order for the pass: a PR read wrongly here is still evaluated
     from the PR itself, and the others keep their fixed window."""
-    commits = node["commits"]["nodes"]
-    status = (commits[0]["commit"]["status"] or {}) if commits else {}
-    written = {c["context"] for c in status.get("contexts", [])}
+    written = {c["context"] for c in _contexts(node)}
     return any(suite.status_context not in written for suite in SUITES)
 
 
