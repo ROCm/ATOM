@@ -207,6 +207,7 @@ def test_served_draft_ids_skips_compute_draft_kv(monkeypatch, mod):
     )
     runner._dp_draft_lockstep_active.return_value = False
     runner._is_pure_middle_chunk.return_value = False
+    runner._has_served_drafts = lambda: mod.ModelRunner._has_served_drafts(runner)
     runner._served = SimpleNamespace(served_draft_ids=lambda bs: None)
 
     class _Stop(Exception):
