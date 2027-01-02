@@ -241,8 +241,7 @@ def test_model_runner_workers_start_with_the_gpu_worker_env(
         for name in (SDMA_VAR, QUEUES_VAR, XFER):
             assert os.environ.get(name) == launcher.get(name)
     finally:
-        for sock in manager.side_kv_sockets:
-            sock.close(linger=0)
+        manager.side_channel.close()
 
 
 # -- tp_multinode, a worker node's TP ranks -------------------------------

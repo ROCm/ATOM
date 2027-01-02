@@ -340,7 +340,7 @@ class OffloadLoadWait:
             why = "the engine is not a P/D producer"
         elif config.pipeline_parallel_size > 1:
             why = "pipeline parallelism"
-        elif not mgr.side_kv_sockets:
+        elif not mgr.side_channel.sockets:
             why = "TP ranks on another node have no side channel"
         elif engine.scheduler.block_manager.state_offload is not None:
             why = "a state offload tier"
@@ -378,7 +378,7 @@ class OffloadLoadWait:
         if started:
             meta = scheduler.kv_connector.build_load_meta()
             if connector_metadata_has_work(meta):
-                engine.runner_mgr.send_side_kv(meta)
+                engine.runner_mgr.side_channel.send(meta)
             self._midforward += started
             state.midforward += len(started)
         state.passes += 1
