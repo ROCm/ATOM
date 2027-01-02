@@ -10,6 +10,7 @@ from functools import wraps
 from prometheus_client import Histogram
 
 from atom.metrics.histogram import LATENCY_BUCKETS
+from atom.utils import RANK_LABELS
 
 logger = logging.getLogger("atom")
 
@@ -31,22 +32,14 @@ class GPUForwardMetrics:
         max_pending=256,
         max_requests=4096,
         *,
-        dp_rank=0,
-        pp_rank=0,
-        tp_rank=0,
-        engine_role="default",
         registry=None,
+        **ranks,  # `atom.utils.rank_labels`
     ):
         self.event_factory = event_factory
         self.max_pending = max_pending
         self.pending = deque()
         self.free = []
-        labels = {
-            "dp_rank": str(dp_rank),
-            "pp_rank": str(pp_rank),
-            "tp_rank": str(tp_rank),
-            "engine_role": engine_role,
-        }
+        labels = {name: str(ranks.get(name, "")) for name in RANK_LABELS}
         self.steps = Histogram(
             "atom:gpu_forward_seconds",
             "Per-worker target forward step device-event duration, including stream communication/waits; excludes input preparation, sampling and drafting.",

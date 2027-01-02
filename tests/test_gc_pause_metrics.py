@@ -83,12 +83,12 @@ def test_a_pause_holds_nothing_the_debug_log_costs(process, monkeypatch, debug):
 def test_without_a_metrics_directory_it_only_logs(process, monkeypatch, caplog):
     assert len(process.setup("ctx", "api_server")) == 1  # with one, and no ranks
     monkeypatch.setattr(gc_pause, "background_observer", lambda: None)
-    assert process.setup("ctx", "api_server") == []
     monkeypatch.setenv("ATOM_GC_THRESHOLD", "701,11,12")
+    assert process.setup("ctx", "api_server") == []
+    assert gc.get_threshold() == (701, 11, 12)  # with neither of the two
     monkeypatch.setenv("ATOM_GC_DEBUG", "1")
     caplog.set_level("INFO", "atom")
     [callback] = process.setup("ctx", "api_server")
-    assert gc.get_threshold() == (701, 11, 12)
     callback("start", {"generation": 0})
     callback("stop", {"generation": 0, "collected": 0, "uncollectable": 0})
     assert "[gc] ctx: gen-0 took" in caplog.text
