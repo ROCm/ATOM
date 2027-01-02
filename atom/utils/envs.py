@@ -1914,7 +1914,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Most context a prefill step's requests may have together, unless it has only
     # one: past ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS a DSA model's step leaves the
-    # row-parallel path. 0 (default) sets no limit.
+    # row-parallel path (ATOM_DSA_ROW_PARALLEL_PREFILL=1). 0 (default) sets no limit.
     "ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS": lambda: max(
         0, int(os.getenv("ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS", "0") or "0")
     ),

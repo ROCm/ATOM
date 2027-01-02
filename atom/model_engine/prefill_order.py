@@ -456,7 +456,8 @@ class ShortestFirstAdmission(ArrivalOrder):
         (P/D, whose admission gate Phase 2 also walks past, is refused at
         startup). The count stops where
         admission's probe stops (an allocation refusal, the remote-KV slots,
-        an in-flight prefix wait). 0 when off, when no slot is free, or when
+        an in-flight prefix wait) and at a head past the step limit, beside
+        prompts in progress that each count for a whole step. 0 when off, when no slot is free, or when
         the partials would be left less than one aligned chunk unit. Probes
         without recording."""
         cap = self.reserve_tokens

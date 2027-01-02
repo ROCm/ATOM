@@ -1783,7 +1783,8 @@ class Scheduler:
 
     def _probe_local_prefill_work(self, limits: PrefillLimits) -> ProbedWork:
         budget = limits.tokens
-        pending = sum(chunk for _, chunk in self._partial_prefill_chunks(budget))
+        resumed = self._partial_prefill_chunks(budget)
+        pending = sum(chunk for _, chunk in resumed)
         prefillable = pending > 0
         if pending >= budget or len(self.running) >= self.max_num_seqs:
             return prefillable, min(pending, budget), 0, False
@@ -1791,14 +1792,18 @@ class Scheduler:
         walk = self._admission_walk(budget, pending)
         pending += sum(chunk for _, _, chunk in walk.admitted)
         prefillable = prefillable or walk.is_prefillable
-        ends = [start + chunk for _, start, chunk in walk.admitted]
-        # Not those that the step limit leaves out: the initial ramp goes on while
-        # there are fresh ones. Their tokens count: a longer wait fills no step more.
-        while ends and not self.step_limit.admits(self, {}, [], *ends):
+        # Not those that the step limit leaves out beside the prompts in progress: the
+        # initial ramp goes on while there are fresh ones. Their tokens count: a longer
+        # wait fills no step more.
+        ends = [start + chunk for start, chunk in resumed]
+        ends += [start + chunk for _, start, chunk in walk.admitted]
+        fresh = len(walk.admitted)
+        while fresh and not self.step_limit.fits(self, {}, [], *ends):
             ends.pop()
+            fresh -= 1
         if pending >= budget:
-            return True, budget, len(ends), False
-        return prefillable, pending, len(ends), walk.is_budget_stopped
+            return True, budget, fresh, False
+        return prefillable, pending, fresh, walk.is_budget_stopped
 
     def _partial_prefill_chunks(self, budget: int) -> list[tuple[int, int]]:
         """`(start, chunk)` of each partial prefill Phase 1 would resume this
