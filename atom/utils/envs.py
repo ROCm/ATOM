@@ -1721,6 +1721,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_TOOL_CALL_GRAMMAR": lambda: (
         os.getenv("ATOM_TOOL_CALL_GRAMMAR", "0").lower() == "1"
     ),
+    # --- Speculative outputs ---
+    # Deferred output with a drafter: small launches on the outputs' own stream store a
+    # step's sampled ids, accepted and rejected counts and drafts into host memory
+    # (`output_words.py`), in place of events there and copies on another stream. Same
+    # values. Off by default; read once, at the first step.
+    "ATOM_OUTPUTS_BY_WORDS": lambda: _flag_env("ATOM_OUTPUTS_BY_WORDS"),
     # --- MTP (relaxed mtp for quantized mtp) ---
     "ATOM_ENABLE_RELAXED_MTP": lambda: (
         os.getenv("ATOM_ENABLE_RELAXED_MTP", "0").lower() == "1"

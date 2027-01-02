@@ -269,6 +269,7 @@ release cost while replacing a previous result.
 | Module | Responsibility |
 | --- | --- |
 | `model_engine/output_transfer.py` | FIFO transfers, reusable pinned slots and completion events, and independent NumPy snapshots |
+| `model_engine/output_words.py` | Under `ATOM_OUTPUTS_BY_WORDS`, host mirrors that a launch on the outputs' own stream fills |
 | `spec_decode/status.py` | Copy the two packed speculative status rows into independently owned arrays in scheduler order |
 | `model_engine/model_runner.py` | Provide contiguous status counts and consume outputs at the existing scheduling boundaries |
 | `model_engine/scheduler.py` | Enforce the output object's storage-ownership contract |
@@ -312,6 +313,13 @@ transfers use the unbounded `logprobs_cpu` queue (`D2HQueue(None, ...)`,
 aligned via `None` placeholders on non-logprob steps); when paired, both sends
 wait on the same producer `ready` event while each queue records and
 synchronizes its own `copy_done` completion event.
+
+With `ATOM_OUTPUTS_BY_WORDS=1` and a drafter the queues copy no sampled IDs,
+status or draft IDs. One launch stores a step's IDs and status into coherent host
+memory, and another its draft IDs, each on the stream that made them. They are
+host mirrors, read once every word has arrived, so no `ready` event is recorded
+and the next draft waits for no copy. The IDs and status of a step with logprobs
+are copied as above; a step that a model ran whole is left as it is.
 
 `token_ids` contains accepted-token rows, not the runner's intermediate mapping:
 the runner extracts the deferred-output sentinel before constructing this object.

@@ -42,6 +42,7 @@ import torch
 
 from atom.model_engine.model_runner import tokenIDProcessor
 from atom.model_engine.output_transfer import D2HQueue
+from atom.model_engine.output_words import output_words
 from atom.spec_decode import dspark_verify
 from atom.spec_decode.dspark_verify import VerifyScheduler
 from gpu.parked_stream import ParkedStream, run_until_staged
@@ -373,3 +374,46 @@ def test_without_the_hold_the_scenario_races(monkeypatch, path):
         f"(it reused the source's storage in {num_reused}/{TRIALS} trials), so "
         "nothing here exercises the race and the test above proves nothing"
     )
+
+
+def test_words_are_stored_before_the_next_step_writes_over_their_source(monkeypatch):
+    """ATOM_OUTPUTS_BY_WORDS: every value of a verify's counts and ids and of its drafts,
+    each a part of wider rows, past one tile of the kernel too."""
+    monkeypatch.setenv("ATOM_OUTPUTS_BY_WORDS", "1")
+    proc = _processor()
+    proc.is_deferred_out, proc.use_spec, proc.num_spec_tokens = True, True, 15
+    proc.clean()
+    mirror, rng, expected = output_words(proc), torch.Generator().manual_seed(0), []
+
+    def send(n):
+        rows = torch.randint(-1, 1 << 30, (n, 18), generator=rng, dtype=torch.int32)
+        status = torch.randint(0, 16, (3, BS), generator=rng, dtype=torch.int32)
+        at = 0 if n == 1 else slice(None)  # a prefill's ids have one dimension
+        expected.append((status[1, :n], status[0, :n], rows[at, :16], rows[:, 3:]))
+        rows, status = rows.to(DEV), status.to(DEV)
+        counts, ids, drafts = status[:2, :n], rows[at, :16], rows[:, 3:]
+        assert mirror(counts, ids) and mirror(drafts)
+        proc.spec_status_queue.send(counts)
+        proc.token_ids_cpu.send(ids)
+        proc.send_draft_token_ids_to_cpu(drafts)
+        rows.fill_(STALE)
+        status.fill_(STALE)
+
+    def receive():
+        got = *proc.recv_spec_status(), proc.recv_async_output(proc.token_ids_cpu)
+        got += (proc.recv_draft_token_ids(),)
+        for value, want in zip(got, expected.pop(0)):
+            assert torch.equal(torch.from_numpy(value), want)
+
+    for n in [1, 3, BS, 2] * 10:
+        send(n)
+        if len(expected) > 2:  # two steps late, in words others have used before
+            receive()
+
+    def sees_the_last_words_while_their_stream_runs():
+        send(2)
+        behind = ParkedStream(torch.cuda.current_stream())
+        proc._wait_for_pending_copies()  # drops the outputs, too
+        return behind.is_parked(), None
+
+    run_until_staged(sees_the_last_words_while_their_stream_runs)
