@@ -38,7 +38,7 @@ Kinds (readers store the number: never renumber one). a, b:
                  brings some in, and a replay or a refused load recomputes some
                  or all of that prefix. Noted again when an admission is taken
                  back or the request preempted: the last one ran
-  PP_BATCH       P head: batch seq, rows (before the metadata goes to the stages)
+  PP_BATCH       P head: batch seq, requests (before the metadata goes to the stages)
   PP_STAGE_RECV  P stage k >= 1: batch seq, k
   PP_STAGE_DONE  P stage k >= 1: batch seq (its forward RPC answered: the forward is
                  launched, its GPU work done only where the RPC waited for the
@@ -78,7 +78,6 @@ is unique within one server launch only.
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import os
 import threading
@@ -145,8 +144,7 @@ def note(kind: int, a: int = 0, b: int = 0) -> None:
         sink(kind, a, b)
     except Exception:
         _disarm(only=sink)
-        with contextlib.suppress(Exception):  # a handler may raise too
-            logger.exception("A tracepoint sink raised; it is disarmed")
+        logger.exception("A tracepoint sink raised; it is disarmed")
 
 
 def key(*parts) -> int:

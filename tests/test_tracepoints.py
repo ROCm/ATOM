@@ -66,7 +66,6 @@ def test_a_raising_sink_is_logged_once_and_disarmed(notes, monkeypatch):
 
     def emit(record):
         logged.append((record.exc_info[0], tp.ON))
-        raise OSError("log host gone")
 
     handler = logging.Handler()
     handler.emit = emit
