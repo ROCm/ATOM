@@ -12,7 +12,9 @@ one request's rows at a time -- and then share a selector. A bf16 / fp8 index ca
 is scored by the Triton kernels here; an FP4 one (``--index-cache-dtype fp4`` for MXFP4,
 ``nvfp4`` for NVFP4) by aiter's FlyDSL scorers, which write the same fp32 block scores
 (see :func:`minimax_m3_index_topk_decode` for their layout). The selector after either
-is this module's Triton one, or aiter's per-row one where it is cheaper.
+is this module's Triton one, or aiter's per-row one where it is cheaper; with
+ATOM_MINIMAX_M3_FLY_BLOCK_TOPK a long gfx1250 prefill runs
+``models/minimax_m3/mono/gfx1250/block_topk.py`` in their place.
 
 Index-K cache layout: ``(num_blocks, 128, idx_head_dim)`` for bf16 / fp8, uint8
 ``(num_blocks, 8704)`` MXFP4 pages or ``(num_blocks, 9216)`` NVFP4 pages otherwise. The
@@ -1167,6 +1169,26 @@ def _launch_parallel_prefill_selector(
 _AITER_SERVES: dict[tuple, bool] = {}
 
 
+def _aiter_serves(score, topk_idx, n_valid_column_per_row, topk) -> bool:
+    """Whether aiter's per-row selector takes this call, by shape, dtype and arch."""
+    heads, total_q, max_block = score.shape
+    rows = heads * total_q
+    # Decode tokens other than `max_query_len` per request give shorter bounds,
+    # which aiter declines; checked here, so the row count stays out of the key.
+    if n_valid_column_per_row.shape[0] != rows:
+        return False
+    key = (max_block, topk, score.device)
+    served = _AITER_SERVES.get(key)
+    if served is None:
+        served = _AITER_SERVES[key] = _small_k_selector()[1](
+            score.view(rows, max_block),
+            n_valid_column_per_row,
+            topk_idx.view(rows, topk),
+            topk,
+        )
+    return served
+
+
 def _select_with_aiter(
     score, topk_idx, n_valid_column_per_row, topk, init_blocks, local_blocks
 ):
@@ -1177,27 +1199,33 @@ def _select_with_aiter(
     and `score` are contiguous (every scorer writes one, the FP4 ones into the
     index workspace), so their flattenings are views.
     """
+    if not _aiter_serves(score, topk_idx, n_valid_column_per_row, topk):
+        return False
     heads, total_q, max_block = score.shape
     rows = heads * total_q
-    # Decode tokens other than `max_query_len` per request give shorter bounds,
-    # which aiter declines; checked here, so the row count stays out of the key.
-    if n_valid_column_per_row.shape[0] != rows:
-        return False
-    flat_score = score.view(rows, max_block)
-    flat_idx = topk_idx.view(rows, topk)
-    topk_per_row_small_k, topk_per_row_small_k_supported = _small_k_selector()
-    key = (max_block, topk, score.device)
-    served = _AITER_SERVES.get(key)
-    if served is None:
-        served = _AITER_SERVES[key] = topk_per_row_small_k_supported(
-            flat_score, n_valid_column_per_row, flat_idx, topk
-        )
-    if not served:
-        return False
-    topk_per_row_small_k(
-        flat_score, n_valid_column_per_row, flat_idx, topk, init_blocks, local_blocks
+    _small_k_selector()[0](
+        score.view(rows, max_block),
+        n_valid_column_per_row,
+        topk_idx.view(rows, topk),
+        topk,
+        init_blocks,
+        local_blocks,
     )
     return True
+
+
+@functools.cache
+def _fly_block_topk(topk):
+    """The one-wave-a-row selector (ATOM_MINIMAX_M3_FLY_BLOCK_TOPK) where it is on and
+    serves ``topk``, else None; asked once, and imported when used, as other models run
+    this module."""
+    from atom.utils import envs
+
+    if not envs.ATOM_MINIMAX_M3_FLY_BLOCK_TOPK:
+        return None
+    from atom.models.minimax_m3.mono.gfx1250 import block_topk
+
+    return block_topk if block_topk.enabled(topk) else None
 
 
 def _launch_sparse_block_table_emit(
@@ -1270,11 +1298,6 @@ def _launch_select(
     picks its tile from the shape, decode's are dense so both index arrays
     collapse to seq_lens and the tile and warp count have to be constants.
     """
-    # Bounds published and the row wide enough to pay for aiter; the selection
-    # runs inside the check, which returns False on a shape aiter declines.
-    # Without bounds the Triton kernel serves, holding the bound in registers --
-    # deriving a private copy here is the per-layer rebuild that
-    # `MiniMaxM3SparseMetadata.n_valid_column_per_row` exists to avoid.
     device_index = (
         score.device.index
         if score.device.index is not None
@@ -1291,6 +1314,59 @@ def _launch_select(
         num_idx_heads=score.shape[0],
         decode_max_q=decode_max_q,
     )
+    fly = _fly_block_topk(topk) if decode_max_q == 0 else None
+    rows = score.shape[0] * score.shape[1]
+    if (
+        fly is not None
+        and rows >= fly.MIN_ROWS
+        and n_valid_column_per_row is not None
+        and n_valid_column_per_row.shape[0] == rows
+    ):
+        table = None
+        if emit and pages_per_block == 1:
+            table = fly.BlockTable(
+                row_starts,
+                row_prefix[:batch],
+                block_table,
+                *emit_args[:2],
+                heads=num_idx_heads,
+                page_mul=block_page_stride * num_idx_heads,
+            )
+            if not fly.writes_table(table, rows, score.shape[2]):
+                table = None
+        if fly.block_topk(
+            score.view(rows, score.shape[2]),
+            n_valid_column_per_row,
+            topk_idx.view(rows, topk),
+            init_blocks,
+            local_blocks,
+            table,
+            # equal scores at the 16th place go as the selector below breaks them
+            by_chunk=take_aiter
+            and _aiter_serves(score, topk_idx, n_valid_column_per_row, topk),
+        ):
+            if emit and table is None:
+                _launch_sparse_block_table_emit(
+                    topk_idx,
+                    row_starts=row_starts,
+                    row_prefix=row_prefix,
+                    batch=batch,
+                    topk=topk,
+                    block_table=block_table,
+                    emit_args=emit_args,
+                    num_idx_heads=num_idx_heads,
+                    rows_per_req=rows_per_req,
+                    decode_max_q=decode_max_q,
+                    block_page_stride=block_page_stride,
+                    pages_per_block=pages_per_block,
+                )
+            return
+
+    # Bounds published and the row wide enough to pay for aiter; the selection
+    # runs inside the check, which returns False on a shape aiter declines.
+    # Without bounds the Triton kernel serves, holding the bound in registers --
+    # deriving a private copy here is the per-layer rebuild that
+    # `MiniMaxM3SparseMetadata.n_valid_column_per_row` exists to avoid.
     if take_aiter and _select_with_aiter(
         score, topk_idx, n_valid_column_per_row, topk, init_blocks, local_blocks
     ):
