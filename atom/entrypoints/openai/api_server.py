@@ -2487,9 +2487,20 @@ async def _periodic(interval: float, step: Callable[[], Awaitable[None]]) -> Non
             logger.warning("%s failed", step.__name__, exc_info=True)
 
 
+def _attach_host_kv_poller(engine_config) -> None:
+    """Start and attach the host-KV metrics poller on the API hub, if configured."""
+    global _host_kv_poller
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    poller = KVConnectorFactory.create_host_metrics_poller(engine_config)
+    _host_kv_poller = poller
+    _metrics_exporter.attach_host_kv_usage(None if poller is None else poller.snapshot)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager for startup and shutdown."""
+    global _host_kv_poller
     await asyncio.to_thread(initialize_tracing)
     metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
     logger.info("Server started successfully and ready to accept requests")
@@ -2528,6 +2539,7 @@ async def lifespan(app: FastAPI):
         if _host_kv_poller is not None:
             _metrics_exporter.attach_host_kv_usage(None)
             _host_kv_poller.close()
+            _host_kv_poller = None
         logger.info("Server shutting down, releasing resources...")
         try:
             try:  # gRPC first: its calls end, seqs aborted, while the engine runs
@@ -5039,7 +5051,7 @@ async def set_offload_lookups(raw_request: Request):
 
 def main():
     """Main entry point for the server."""
-    global engine, encoder, _stop_grpc_server, _host_kv_poller
+    global engine, encoder, _stop_grpc_server
 
     parser = FlexibleArgumentParser(description="ATOM OpenAI API Server")
     EngineArgs.add_cli_args(parser)
@@ -5190,12 +5202,7 @@ def main():
 
     engine = engine_args.create_engine(tokenizer=tokenizer)
     _setup_stream_dispatch(args)
-
-    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
-
-    _host_kv_poller = KVConnectorFactory.create_host_metrics_poller(engine.config)
-    if _host_kv_poller is not None:
-        _metrics_exporter.attach_host_kv_usage(_host_kv_poller.snapshot)
+    _attach_host_kv_poller(engine.config)
 
     # Wire the batched stream-flush hook: per-seq stream callbacks only buffer
     # their chunks into a thread-local; the engine core manager's output thread

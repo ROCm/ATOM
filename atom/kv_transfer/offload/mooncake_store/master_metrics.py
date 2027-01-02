@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Background poller for Mooncake Store master DRAM occupancy.
 
@@ -113,8 +114,8 @@ def candidate_metrics_ports(
     _, rpc_port = _split_host_port(pool.master)
     ports: list[int] = []
 
-    parsed = urllib.parse.urlparse(pool.metadata)
     try:
+        parsed = urllib.parse.urlparse(pool.metadata)
         meta_port = parsed.port if parsed.scheme in ("http", "https") else None
     except ValueError:
         meta_port = None
@@ -170,7 +171,6 @@ class MasterCapacityPoller:
         pools: Sequence[StorePool],
         *,
         metrics_ports: Mapping[str, int] | None = None,
-        master_metrics_port: int | None = None,
         poll_interval_s: float = _POLL_INTERVAL_S,
         backoff_interval_s: float = _BACKOFF_INTERVAL_S,
         timeout_s: float = _HTTP_TIMEOUT_S,
@@ -184,8 +184,6 @@ class MasterCapacityPoller:
             explicit = (
                 metrics_ports.get(pool.master) if metrics_ports is not None else None
             )
-            if explicit is None:
-                explicit = master_metrics_port
             ports = candidate_metrics_ports(pool, explicit)
             key = (host, ports)
             if key not in seen_masters:
@@ -295,14 +293,16 @@ def create_poller(
     """Factory hook registered on `KVConnectorFactory` for `mooncake_store`."""
     try:
         cfg = parse_mooncake_store_config(kv_transfer_config)
+        pools = cfg.store_masters()
+        metrics_ports = {
+            pool.master: port
+            for pool in pools
+            if (port := cfg.metrics_port_for(pool.master)) is not None
+        }
+        return MasterCapacityPoller(pools, metrics_ports=metrics_ports)
     except Exception:
         logger.debug(
-            "Skipping Mooncake master metrics poller: invalid store config",
+            "Skipping Mooncake master metrics poller: failed to initialize",
             exc_info=True,
         )
         return None
-    return MasterCapacityPoller(
-        cfg.store_masters(),
-        metrics_ports=cfg.pool_metrics_ports,
-        master_metrics_port=cfg.master_metrics_port,
-    )

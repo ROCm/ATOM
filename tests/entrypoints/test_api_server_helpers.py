@@ -1245,6 +1245,62 @@ def test_shutdown_stops_grpc_before_closing_the_engine(monkeypatch):
     assert events == ["grpc stopped", "engine closed"]
 
 
+def test_host_kv_poller_attaches_on_hub_and_closes_on_shutdown(monkeypatch):
+    """Hub startup attaches the host-KV poller; lifespan shutdown detaches and closes it."""
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    events = []
+    for name in (
+        "tune_gc",
+        "maybe_attach_gc_debug_callback",
+        "freeze_gc_heap",
+        "arm_reclaim_watch",
+        "initialize_tracing",
+        "shutdown_tracing",
+    ):
+        monkeypatch.setattr(api_server, name, lambda *a, **k: None)
+
+    async def no_metrics():
+        pass
+
+    monkeypatch.setattr(api_server, "_refresh_metrics_once", no_metrics)
+    monkeypatch.setattr(api_server, "_stop_grpc_server", None)
+    monkeypatch.setattr(
+        api_server,
+        "engine",
+        SimpleNamespace(close=lambda: events.append("engine closed")),
+    )
+    monkeypatch.setattr(api_server, "_host_kv_poller", None)
+
+    # HBM-only config attaches no poller and leaves host_kv_usage unset.
+    api_server._attach_host_kv_poller(SimpleNamespace(kv_transfer_config={}))
+    assert api_server._host_kv_poller is None
+    assert api_server._metrics_exporter.host_kv_usage() is None
+
+    # With a configured poller, hub attaches snapshot() and shutdown detaches + closes.
+    fake_poller = SimpleNamespace(
+        snapshot=lambda: (256, 1024),
+        close=lambda: events.append("poller closed"),
+    )
+    monkeypatch.setattr(
+        KVConnectorFactory,
+        "create_host_metrics_poller",
+        classmethod(lambda cls, cfg: fake_poller),
+    )
+    api_server._attach_host_kv_poller(SimpleNamespace(kv_transfer_config={}))
+    assert api_server._host_kv_poller is fake_poller
+    assert api_server._metrics_exporter.host_kv_usage() == (256, 1024)
+
+    async def drive():
+        async with api_server.lifespan(api_server.app):
+            assert api_server._metrics_exporter.host_kv_usage() == (256, 1024)
+
+    asyncio.run(drive())
+    assert api_server._host_kv_poller is None
+    assert api_server._metrics_exporter.host_kv_usage() is None
+    assert events == ["poller closed", "engine closed"]
+
+
 # ---- /kv_event_sources: where a router follows each DP rank's KV events ----
 
 

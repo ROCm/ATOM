@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Tests for Mooncake Store master capacity polling and host KV Prometheus gauges."""
 
@@ -100,6 +101,25 @@ def test_candidate_metrics_ports_and_config_validation():
 
     malformed_meta = StorePool("10.0.0.1:50051", "http://10.0.0.1:badport/metadata")
     assert candidate_metrics_ports(malformed_meta) == (9003,)
+
+    malformed_bracket = StorePool("10.0.0.1:50051", "http://[bad/metadata")
+    assert candidate_metrics_ports(malformed_bracket) == (9003,)
+
+    # Malformed metadata URL must not crash poller creation during startup.
+    poller = KVConnectorFactory.create_host_metrics_poller(
+        types.SimpleNamespace(
+            kv_transfer_config={
+                "kv_connector": "mooncake_store",
+                "kv_role": "offload",
+                "kv_connector_extra_config": {
+                    "mooncake_store.master": "127.0.0.1:50051",
+                    "mooncake_store.metadata": "http://[bad/metadata",
+                },
+            }
+        )
+    )
+    assert poller is not None
+    poller.close()
 
     custom_pool = StorePool("10.0.0.1:50051", "http://10.0.0.1:8080/metadata")
     assert candidate_metrics_ports(custom_pool) == (9003,)
