@@ -9,6 +9,7 @@ tests/gpu/models/deepseek_v41/test_indexer.py.
 """
 
 import itertools
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -254,3 +255,214 @@ def test_indexer_project_fuses_only_the_natural_plane(
     else:
         assert branch == {"name": "quant", "layout": layout}
         assert got == ("quant", "standalone")
+
+
+class _Callable(SimpleNamespace):
+    """A layer as `Indexer` reads it: attributes, and `call` when called."""
+
+    def __call__(self, *args, **kwargs):
+        return self.call(*args, **kwargs)
+
+
+def _query_indexer(attention, wq_b, weights_proj, *, fuse_query=True):
+    from torch import nn
+
+    indexer = attention.Indexer.__new__(attention.Indexer)
+    nn.Module.__init__(indexer)
+    indexer.heads, indexer.head_dim, indexer.topk = 32, 128, 512
+    indexer.spec = SimpleNamespace(kv_owner=0)
+    indexer.fuse_weights_proj = False
+    indexer.fuse_query = fuse_query
+    indexer.wq_b, indexer.weights_proj = wq_b, weights_proj
+    return indexer
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},  # gfx942, one quantized decode row: one launch
+        {"fuse_query": False},  # another arch, or another shape
+        {"index_fp4": True},  # the FP4 plane quantizes the query its own way
+        {"qr_scale": None},
+        {"quant_type": "per_Tensor"},
+        {"bias": True},
+        {"shuffled": False},  # the Triton GEMM's unshuffled weight
+        {"supported": False},  # e.g. more than one row
+    ],
+)
+def test_indexer_project_fuses_one_gfx942_decode_row(monkeypatch, change):
+    """The gate `Indexer.project` runs for AITER's one-launch FP8 query:
+    anything it does not take keeps wq_b, RoPE and the scorer's own quant.
+    CPU only: the launch is patched."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        attention = load("atom.models.deepseek_v41.attention")
+
+    case = {
+        "fuse_query": True,
+        "index_fp4": False,
+        "qr_scale": "qr_scale",
+        "quant_type": "per_Token",
+        "bias": None,
+        "shuffled": True,
+        "supported": True,
+    } | change
+    launches = []
+    monkeypatch.setattr(
+        attention,
+        "dsv41_indexer_query",
+        lambda *args: launches.append(args) or ("query", "q_scale", "scaled"),
+    )
+    monkeypatch.setattr(
+        attention,
+        "dsv41_indexer_query_supported",
+        lambda qr, weight, cos, positions: case["supported"],
+    )
+    monkeypatch.setattr(attention, "quantize_query_fp4", lambda *a, **k: "fp4")
+    weight = torch.zeros(1)
+    weight.is_shuffled = case["shuffled"]
+    wq_b = _Callable(
+        weight=weight,
+        weight_scale="weight_scale",
+        quant_type=getattr(attention.QuantType, case["quant_type"]),
+        bias=torch.zeros(1) if case["bias"] else None,
+        call=lambda qr, x_scale=None: torch.zeros(1, 1, 32 * 128),
+    )
+    indexer = _query_indexer(
+        attention,
+        wq_b,
+        lambda hidden: ("head weights",),
+        fuse_query=case["fuse_query"],
+    )
+    rope = _Callable(cos_cache="cos", sin_cache="sin", call=lambda x, positions: x)
+    cache = SimpleNamespace(
+        geometry=SimpleNamespace(index_fp4=case["index_fp4"]),
+        index_units={0: SimpleNamespace(layout="mfma")},
+        rope_positions=lambda step: "positions",
+    )
+    got = indexer.project("hidden", "qr", case["qr_scale"], cache, None, rope)
+    if not change:
+        assert got == ("query", "scaled")
+        assert launches == [
+            (
+                "qr",
+                "qr_scale",
+                weight,
+                "weight_scale",
+                "head weights",
+                indexer.weights_scale,
+                "cos",
+                "sin",
+                "positions",
+            )
+        ]
+        return
+    assert launches == []
+    assert got[1] == "head weights"
+    if case["index_fp4"]:
+        assert got[0] == "fp4"
+    else:
+        assert got[0].shape == (1, 32, 128)
+
+
+@pytest.mark.parametrize("quantized", [True, False])
+def test_indexer_scores_a_quantized_query_as_it_is(monkeypatch, quantized):
+    """An FP8 query is `project`'s one launch: its weights already carry the
+    query scales and `weights_scale`, so the scorer folds nothing. A BF16 one
+    is quantized and folded by `score_topk_paged`."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        attention = load("atom.models.deepseek_v41.attention")
+
+    seen = []
+    monkeypatch.setattr(
+        attention,
+        "score_topk_paged",
+        lambda *a, **k: seen.append(("paged", a, k)) or ("selected", None),
+    )
+    indexer = _query_indexer(attention, None, None)
+    indexer.score_quantized = lambda *a, **k: seen.append(("quantized", a, k))
+    indexer._plane = lambda cache, step: ("plane",)
+    indexer._bounds = lambda cache, step: {}
+    indexer._publish = lambda selected, chosen, step: seen.append(("publish",))
+    dtype = attention.FP8_DTYPE if quantized else torch.bfloat16
+    query = torch.zeros(1, 32, 128, dtype=dtype)
+    cache = SimpleNamespace(geometry=SimpleNamespace(index_fp4=False), workspace="ws")
+    indexer.score(query, "weights", cache, "step")
+    if quantized:
+        assert len(seen) == 1
+        name, args, kwargs = seen[0]
+        assert name == "quantized" and kwargs == {}
+        assert args[0] is query and args[1:] == ("weights", cache, "step")
+        return
+    assert [entry[0] for entry in seen] == ["paged", "publish"]
+    _, args, kwargs = seen[0]
+    assert args[0] is query and args[1:] == ("weights", "plane")
+    assert kwargs["weights_scale"] == indexer.weights_scale
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
+@pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("position", [0, 777, 8191])
+def test_fused_indexer_query_is_what_the_scorer_would_have_quantized(
+    position_dtype, position
+):
+    """gfx942 with AITER's `dsv41_indexer_query`: `project`'s one launch hands
+    the scorer the FP8 query and folded head weights, bit for bit, that wq_b,
+    RoPE, `quantize_query_rows` and `fold_query_scale` make apart."""
+    from aiter import gemm_a8w8_bpreshuffle
+    from aiter.ops.shuffle import shuffle_weight
+
+    from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
+    from atom.model_ops.indexer.query import fold_query_scale, quantize_query_rows
+    from atom.models.deepseek_v41 import attention
+
+    if attention.dsv41_indexer_query is None:
+        pytest.skip("this AITER has no dsv41_indexer_query")
+    if attention.get_gfx_runtime() != "gfx942":
+        pytest.skip("dsv41_indexer_query is gfx942's")
+    heads, head_dim, q_lora, rope_dim = attention.DSV41_INDEXER_QUERY_SHAPE
+    torch.manual_seed(position)
+    device, hidden_size = "cuda", 512
+    qr, qr_scale = quantize_query_rows(
+        torch.randn(1, 1, q_lora, dtype=torch.bfloat16, device=device)
+    )
+    w, w_scale = quantize_query_rows(
+        torch.randn(heads * head_dim, q_lora, dtype=torch.bfloat16, device=device) / 32
+    )
+    weight = shuffle_weight(w, layout=(16, 16))
+    weight.is_shuffled = True
+    wq_b = _Callable(
+        weight=weight,
+        weight_scale=w_scale,
+        quant_type=attention.QuantType.per_Token,
+        bias=None,
+        call=lambda x, x_scale=None: gemm_a8w8_bpreshuffle(
+            x.flatten(0, -2), weight, x_scale, w_scale, dtype=torch.bfloat16
+        ).unflatten(0, x.shape[:-1]),
+    )
+    proj = torch.randn(heads, hidden_size, dtype=torch.bfloat16, device=device)
+    indexer = _query_indexer(
+        attention,
+        wq_b,
+        lambda hidden: torch.nn.functional.linear(hidden, proj / 16),
+    )
+    rope = RotaryEmbedding(rope_dim, 8192, base=10000.0).to(device)
+    positions = torch.tensor([position], dtype=position_dtype, device=device)
+    cache = SimpleNamespace(
+        geometry=SimpleNamespace(index_fp4=False),
+        rope_positions=lambda step: positions,
+    )
+    hidden = torch.randn(1, 1, hidden_size, dtype=torch.bfloat16, device=device)
+
+    query, scaled = indexer.project(hidden, qr, qr_scale, cache, None, rope)
+    assert query.dtype == attention.FP8_DTYPE
+    indexer.fuse_query = False
+    rotated, weights = indexer.project(hidden, qr, qr_scale, cache, None, rope)
+    # what `score_topk_paged` does to `project`'s BF16 pair
+    expected, scales = quantize_query_rows(rotated)
+    folded = fold_query_scale(weights, scales.view(1, heads, 1), indexer.weights_scale)
+    assert torch.equal(query.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(scaled, folded)

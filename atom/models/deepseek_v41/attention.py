@@ -21,6 +21,17 @@ except ImportError:
     # stays selected.
     batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant = None
     batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported = None
+try:
+    from aiter.ops.dsv41_indexer_query import (
+        DSV41_INDEXER_QUERY_SHAPE,
+        dsv41_indexer_query,
+        dsv41_indexer_query_supported,
+    )
+except ImportError:  # an aiter without it: wq_b, RoPE, quant and fold apart
+    DSV41_INDEXER_QUERY_SHAPE = None
+    dsv41_indexer_query = None
+    dsv41_indexer_query_supported = None
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.inverse_rope_group_quant import inverse_rope_group_quant
 from torch import nn
 
@@ -99,6 +110,14 @@ def _log_woa_quant_path(fused: bool, why: str, *, final: bool = True) -> None:
     logger.info("dsv41 wo_a quant: %s (%s)", "fused" if fused else "unfused", why)
 
 
+def _log_indexer_query_path(fused: bool, why: str) -> None:
+    """Log once per process which path a decode token's indexer query takes."""
+    if getattr(_log_indexer_query_path, "logged", False):
+        return
+    _log_indexer_query_path.logged = True
+    logger.info("dsv41 indexer query: %s (%s)", "fused" if fused else "unfused", why)
+
+
 class Indexer(nn.Module):
     def __init__(self, config, spec):
         super().__init__()
@@ -118,6 +137,24 @@ class Indexer(nn.Module):
         # Read the fuse flag once: `project` runs it under `@eager_region`, so
         # an `os.getenv` there would cost ~1.5us every step.
         self.fuse_weights_proj = envs.ATOM_DSV41_FUSE_WEIGHTS_PROJ
+        # gfx942 projects one decode token's FP8 query in one AITER launch;
+        # the arch and the shape are read once, for the same reason.
+        on_gfx942 = get_gfx_runtime() == "gfx942"
+        self.fuse_query = (
+            on_gfx942
+            and dsv41_indexer_query is not None
+            and (self.heads, self.head_dim, config.q_lora_rank)
+            == DSV41_INDEXER_QUERY_SHAPE[:3]
+        )
+        if on_gfx942 and not self.fuse_query:
+            _log_indexer_query_path(
+                False,
+                (
+                    "aiter has no dsv41_indexer_query"
+                    if dsv41_indexer_query is None
+                    else "not the kernel's shape"
+                ),
+            )
         if spec.mode == AttentionMode.FULL:
             self.wk = ReplicatedLinear(config.head_dim, self.head_dim, bias=False)
             self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
@@ -157,11 +194,31 @@ class Indexer(nn.Module):
         `project_query_fp4` on the gfx1250 NATURAL plane, which also folds in
         the `weights_proj` projection). `qr` arrives quantized, so this GEMM
         reuses that pair rather than quantizing the tensor a second time.
+        On gfx942 one decode token's FP8 query is one AITER launch
+        (`dsv41_indexer_query`): this GEMM, RoPE, the scorer's quant and its
+        head-weight fold, so `score` gets it already quantized.
 
         Apart from `score` so that a compressor's join has somewhere to sit
         that is neither before this nor after the plane is read.
         """
         positions = cache.rope_positions(step)
+        if (
+            not cache.geometry.index_fp4
+            and self.fuse_query
+            and self._takes_fused_query(qr, qr_scale, rope, positions)
+        ):
+            query, _, scaled = dsv41_indexer_query(
+                qr,
+                qr_scale,
+                self.wq_b.weight,
+                self.wq_b.weight_scale,
+                self.weights_proj(hidden)[0],
+                self.weights_scale,
+                rope.cos_cache,
+                rope.sin_cache,
+                positions,
+            )
+            return query, scaled
         query = self.wq_b(qr, x_scale=qr_scale).unflatten(
             -1, (self.heads, self.head_dim)
         )
@@ -191,6 +248,30 @@ class Indexer(nn.Module):
         weights = self.weights_proj(hidden)[0]
         return rope(query, positions)[0], weights
 
+    def _takes_fused_query(self, qr, qr_scale, rope, positions):
+        """Past `fuse_query` (gfx942, the kernel's shape): one quantized decode
+        row against the preshuffled per-channel FP8 `wq_b`. The first row the
+        kernel takes logs which path it ran."""
+        wq_b = self.wq_b
+        if not dsv41_indexer_query_supported(
+            qr, wq_b.weight, rope.cos_cache, positions
+        ):
+            return False
+        for failed, why in (
+            (qr_scale is None, "qr has no scale"),
+            (
+                wq_b.quant_type.value != QuantType.per_Token.value,
+                "wq_b is not per-token FP8",
+            ),
+            (wq_b.bias is not None, "wq_b has a bias"),
+            (not getattr(wq_b.weight, "is_shuffled", False), "wq_b is not preshuffled"),
+        ):
+            if failed:
+                _log_indexer_query_path(False, why)
+                return False
+        _log_indexer_query_path(True, "one decode token")
+        return True
+
     def score(self, query, weights, cache, step):
         """This layer's top-k rows, out of the paged plane, into `step`.
 
@@ -206,6 +287,11 @@ class Indexer(nn.Module):
             self.score_quantized(
                 query, weights, cache, step, weight_scale=self.weights_scale
             )
+            return
+        if query.dtype == FP8_DTYPE:
+            # `project`'s one-launch query, its scale and `weights_scale`
+            # already folded into the weights
+            self.score_quantized(query, weights, cache, step)
             return
         self._publish(
             *score_topk_paged(
