@@ -12,12 +12,16 @@ queue order.
 Two things never happen on this thread:
 - GPU work. The forward thread records every fence, at the stream position the
   transfer must follow; recording here would take this thread's stream.
-- Dropping the last reference to an interprocess event. On ROCm that destroy
-  waits for the process's GPU work and takes a device-wide lock, which would
-  stall the forward thread's own event calls. Arguments of finished calls are
-  handed back through `take_spent` and dropped on the forward thread.
+- Dropping the last reference to an interprocess event. On a ROCm runtime
+  where that destroy waits for the process's GPU work and takes a device-wide
+  lock, it would stall the forward thread's own event calls (ROCm 7.2.4: a
+  destroy waits until the device is idle; HIP 7.16/7.18: microseconds, no sync).
+  Arguments of finished calls are
+  handed back through `take_spent` and dropped on the forward thread, or under
+  OFFLOAD_MP_OFF_STEP on an `_EventReaper` thread.
 
-Given a ``poll`` callable (the vLLM plugin's worker), the thread also polls
+Given a ``poll`` callable (the vLLM plugin's worker, and native ATOM's under
+OFFLOAD_MP_OFF_STEP), the thread also polls
 pending transfers: whenever its queue runs dry, when the forward thread asks
 (`look`, `fence`), and every `_IDLE_POLL_S` while transfers are in flight. An
 asked-for round runs after the submission in progress, whatever is still
@@ -27,8 +31,9 @@ forward thread milliseconds under its own launch pressure. A failed round stops
 the polling; the forward thread raises the failure on every step. A future a
 poll finished holds the server's imported IPC event, so it is handed back
 (`hand_back`) for the forward thread to drop once nothing else holds it
-(`take_returned`): LMCache keeps each future until its next submission, on this
-thread. Native ATOM polls on its forward thread.
+(`take_returned`), or to pass to the reaper or hold (OFFLOAD_MP_KEEP_IPC_EVENTS)
+under OFFLOAD_MP_OFF_STEP: LMCache keeps each future until its next submission,
+on this thread. Otherwise native ATOM polls on its forward thread.
 """
 
 from __future__ import annotations
@@ -50,6 +55,11 @@ logger = logging.getLogger("atom")
 # exporter has recorded it more than 32 times; a fence gets a fresh event after
 # this many records.
 _FENCE_MAX_RECORDS = 31
+# ``ihipIpcEventHandleType`` of an event backed by a ROCr signal the processes
+# share: the handle's first field (hipamd ``hip_internal.hpp``). ROCm 7.2's
+# handle is only a shared-memory name.
+_HIP_SHARED_SIGNAL_EVENT = 1
+_HIP = bool(torch.version.hip)
 # Poll period while a queued submission waits for its fence to complete.
 _READY_POLL_S = 0.0005
 # With ``poll`` and transfers in flight: the round period when nothing wakes the
@@ -67,6 +77,28 @@ def _sole_owner_refcount() -> int:
 
 
 _SOLE_OWNER_REFCOUNT = _sole_owner_refcount()
+
+
+def _shared_signal_event(event: Any) -> bool:
+    """Whether a consumer's import of ``event`` follows its later records.
+
+    Otherwise HIP emulates it over named shared memory (the only kind up to
+    ROCm 7.2, the fallback after it): destroying an import unlinks the name, so
+    the import of a later record opens a new zero-filled object and its wait
+    returns at once (ROCm/rocm-systems#11511). Unreadable counts as emulated.
+
+    No public HIP call tells the two kinds apart (``hipIpcEventHandle_t`` is
+    opaque), so this reads the internal handle layout, checked on HIP 7.2
+    (ROCm 7.2.4) and 7.18. If that layout moves, events read as emulated and
+    are not pooled: a fresh event per fence, never a stale read.
+    """
+    if not _HIP:
+        return True
+    try:
+        handle = event.ipc_handle()
+    except RuntimeError:
+        return False
+    return int.from_bytes(handle[:4], "little") == _HIP_SHARED_SIGNAL_EVENT
 
 
 class _ReturnedFutures:
@@ -120,6 +152,8 @@ class _ProducerFences:
     a re-record is far behind any submission that still waits to go out. An
     event replaced after `_FENCE_MAX_RECORDS` is kept until `release_retired`,
     which the worker calls once the step's forward has finished.
+
+    An emulated event (`_shared_signal_event`) is recorded once, never pooled.
     """
 
     def __init__(self, slots: int = 64) -> None:
@@ -135,9 +169,14 @@ class _ProducerFences:
         if event is None or self._records[slot] >= _FENCE_MAX_RECORDS:
             if event is not None:
                 self._retired.append(event)
+                self._events[slot] = None
             event = torch.cuda.Event(interprocess=True)
+            event.record(torch.cuda.current_stream())
+            if not _shared_signal_event(event):
+                return event
             self._events[slot] = event
-            self._records[slot] = 0
+            self._records[slot] = 1
+            return event
         event.record(torch.cuda.current_stream())
         self._records[slot] += 1
         return event
@@ -147,6 +186,64 @@ class _ProducerFences:
         them longer; pending transfers keep their own references."""
         retired, self._retired = self._retired, []
         return retired
+
+
+class _EventReaper:
+    """Drops interprocess events (and objects holding them) on its own thread.
+
+    Destroying an interprocess event unregisters its host signal. Where that
+    synchronizes every stream of the device, the forward thread's own event
+    records wait for it (torch releases the GIL, so kernel launches go on).
+    Timed: on ROCm 7.2.4 a destroy waits until the whole device is idle (about
+    49 ms behind a 48 ms kernel); on HIP 7.16 about 2 us (max 13 us) and on
+    7.18 1-6 us, with no device sync.
+    Callers hand over their last reference.
+    """
+
+    def __init__(self, name: str) -> None:
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._pending = 0
+        self._idle = threading.Condition()
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def drop(self, objects: list[Any]) -> None:
+        """Take ``objects`` (the caller's list, emptied) to drop here."""
+        if not objects:
+            return
+        batch = list(objects)
+        objects.clear()
+        with self._idle:
+            self._pending += 1
+        self._queue.put(batch)
+
+    def drain(self, timeout: float | None = None) -> bool:
+        with self._idle:
+            return self._idle.wait_for(lambda: self._pending == 0, timeout)
+
+    def close(self, timeout: float | None = None) -> bool:
+        if not self._thread.is_alive():
+            return True
+        self.drain(timeout)
+        self._queue.put(None)
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
+    def _run(self) -> None:
+        while True:
+            batch = self._queue.get()
+            if batch is None:
+                return
+            # A destructor's exception goes to sys.unraisablehook, not here.
+            try:
+                while batch:
+                    batch.pop()
+            finally:
+                batch = None
+                with self._idle:
+                    self._pending -= 1
+                    if not self._pending:
+                        self._idle.notify_all()
 
 
 class _TransferThread(_ReturnedFutures):
@@ -341,9 +438,13 @@ class _TransferThread(_ReturnedFutures):
                     logger.exception("LMCache MP transfer submission failed")
                     self._record_error(exc)
                 finally:
+                    # ``ready`` (a fence's ``query``) goes first: once ``args``
+                    # is spent, the forward thread may drop the fence's last
+                    # other reference.
+                    del fn, ready, item
                     with self._spent_lock:
                         self._spent.append(args)
-                    del fn, args, ready, item
+                        del args  # before take_spent can hand it over
                     with self._idle:
                         self._outstanding -= 1
                         if not self._outstanding:
@@ -372,4 +473,4 @@ class _TransferThread(_ReturnedFutures):
                 self._idle.notify_all()
 
 
-__all__ = ["_FENCE_MAX_RECORDS", "_ProducerFences", "_TransferThread"]
+__all__ = ["_FENCE_MAX_RECORDS", "_EventReaper", "_ProducerFences", "_TransferThread"]

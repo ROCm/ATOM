@@ -60,11 +60,13 @@ def cpu_step_events(monkeypatch):
     )
     for module in (mp_worker, transfer_thread):
         monkeypatch.setattr(module, "torch", SimpleNamespace(cuda=cuda))
+    # Not read from the installed torch: on a ROCm build every fake is emulated.
+    monkeypatch.setattr(transfer_thread, "_HIP", False)
 
 
 @pytest.fixture(autouse=True)
 def close_workers(monkeypatch):
-    """Close the transfer thread of every worker built during the test."""
+    """Close the transfer and reaper threads of every worker built during the test."""
     built = []
     init = mp_worker.LMCacheMPConnector.__init__
 
@@ -78,6 +80,9 @@ def close_workers(monkeypatch):
         transfer, worker._transfer = worker._transfer, None
         if transfer is not None:
             transfer.close(timeout=5.0)
+        reaper, worker._reaper = worker._reaper, None
+        if reaper is not None:
+            assert reaper.close(timeout=5.0), "event reaper did not exit"
 
 
 def step_event(worker) -> FakeCudaEvent:

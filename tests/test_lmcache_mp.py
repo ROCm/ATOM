@@ -45,7 +45,6 @@ from atom.kv_transfer.offload.mp import (
     deployment,
     page_views,
     transfer,
-    transfer_thread,
 )
 from atom.kv_transfer.offload.mp import lookup as mp_lookup
 from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
@@ -1343,23 +1342,32 @@ class _WorkerAdapter:
 
 
 def _worker(
-    adapter: _WorkerAdapter, *, off_step: bool = True
+    adapter: _WorkerAdapter, *, off_step: bool | str = True
 ) -> mp_worker.LMCacheMPConnector:
     """A worker with ``adapter`` registered.
 
     ``off_step`` is the vLLM plugin's: its transfer thread submits and polls.
-    Without it, native ATOM's: transfers run on the step thread. These tests
-    call `_submit_*` directly, as either thread does, and settle a round before
-    reading what a polling thread polled.
+    Without it, native ATOM's: transfers run on the step thread. ``"reap"`` is
+    native ATOM's under OFFLOAD_MP_OFF_STEP: off-step, with an event reaper;
+    ``"keep"`` holds spent events instead (OFFLOAD_MP_KEEP_IPC_EVENTS).
+    These tests call `_submit_*` directly, as either thread does, and settle a
+    round before reading what a polling thread polled.
     """
-    worker = mp_worker.LMCacheMPConnector(_config(), transfers_off_step=off_step)
+    worker = mp_worker.LMCacheMPConnector(
+        _config(),
+        transfers_off_step=bool(off_step),
+        reap_ipc_events=off_step == "reap",
+        keep_ipc_events=4 if off_step == "keep" else 0,
+    )
     worker._adapter = adapter
     worker.chunk_size = 8
     _start_transfers(worker)
     return worker
 
 
-@pytest.fixture(params=[False, True], ids=["inline", "off_step"])
+@pytest.fixture(
+    params=[False, True, "reap", "keep"], ids=["inline", "off_step", "reap", "keep"]
+)
 def off_step(request):
     """Run a test on native ATOM's step-thread worker and on the plugin's."""
     return request.param
@@ -2931,29 +2939,20 @@ def _load_step(req_id: int) -> LMCacheOffloadMetadata:
     return metadata
 
 
-def test_off_step_fences_come_from_the_bounded_event_pool(
-    fake_lmcache_modules, monkeypatch
-):
-    """The transfer thread's fences, as under `OFFLOAD_MP_TRANSFER_THREAD`: no
-    event is recorded past the limit a ROCm server stream can wait on. Without
-    OFFLOAD_MP_DEFER_EVENT_DESTROY the step boundary lets replaced fences go."""
-    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", False)
+def test_off_step_fences_are_a_fresh_event_per_fence_point(fake_lmcache_modules):
+    """As inline: a consumer's import of a re-recorded event can miss the record
+    on ROCm 7.2 (ROCm/rocm-systems#11511), its import of a first record cannot."""
     adapter = _WorkerAdapter()
     worker = _worker(adapter)
-    assert isinstance(worker._fences, transfer_thread._ProducerFences)
-    worker._fences = transfer_thread._ProducerFences(slots=2)
-    steps = 3 * transfer_thread._FENCE_MAX_RECORDS
+    assert worker._fences is None
+    steps = 3
     for req_id in range(steps):
         worker.start_load_kv(_load_step(req_id))
     assert worker._transfer.drain(5.0)
 
     events = {id(event): event for _, _, event, _ in adapter.loads}
-    assert len(adapter.loads) == steps
-    assert len(events) > 2
-    assert all(e.records <= transfer_thread._FENCE_MAX_RECORDS for e in events.values())
-    assert worker._fences._retired
-    worker.get_finished()
-    assert not worker._fences._retired and worker._held is None
+    assert len(adapter.loads) == steps == len(events)
+    assert all(e.records == 1 for e in events.values())
 
 
 def test_off_step_transfers_refuse_an_adapter_that_records_its_own_event(
@@ -2964,7 +2963,9 @@ def test_off_step_transfers_refuse_an_adapter_that_records_its_own_event(
     before the server registration, which is shut down again."""
     adapter = _WorkerAdapter()
     adapter._producer_events = object()
-    with pytest.raises(RuntimeError, match="records producer events at submission"):
+    with pytest.raises(
+        RuntimeError, match="records producer events at submission.*OFFLOAD_MP_OFF_STEP"
+    ):
         _register_checkpointed(monkeypatch, adapter, off_step=True)
     assert adapter.registered is None
     assert adapter.shutdown_called

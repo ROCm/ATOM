@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import threading
 import time
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 from test_lmcache_mp import (  # noqa: F401
@@ -276,6 +279,12 @@ def test_scheduler_offers_only_waiting_requests_to_the_driver():
 # ── producer fences and the transfer thread ─────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _not_hip(monkeypatch):
+    """Not read from the installed torch: on a ROCm build every fake is emulated."""
+    monkeypatch.setattr(transfer_thread, "_HIP", False)
+
+
 class _FakeEvent:
     created = 0
 
@@ -283,9 +292,15 @@ class _FakeEvent:
         assert interprocess
         _FakeEvent.created += 1
         self.records = 0
+        self.done = True
 
     def record(self, stream=None):
         self.records += 1
+
+    def query(self):
+        if isinstance(self.done, Exception):
+            raise self.done
+        return self.done
 
 
 def test_fences_reuse_events_and_retire_them_after_the_record_limit(monkeypatch):
@@ -301,6 +316,91 @@ def test_fences_reuse_events_and_retire_them_after_the_record_limit(monkeypatch)
     assert fences._retired == [events[0]]
     assert fences.release_retired() == [events[0]]
     assert fences._retired == []
+
+
+def _hip_handle(kind: int) -> bytes:
+    """A HIP interprocess event handle: type, creator pid, payload."""
+    return (kind.to_bytes(4, "little") + os.getpid().to_bytes(4, "little")).ljust(
+        64, b"\0"
+    )
+
+
+_SHARED_SIGNAL = _hip_handle(1)
+# The last is an event whose handle cannot be read: not pooled as a shared one.
+_EMULATED = [
+    _hip_handle(0),
+    b"/hip_4242_0".ljust(64, b"\0"),
+    b"",
+    RuntimeError("no IPC handle"),
+]
+
+
+class _HipEvent(_FakeEvent):
+    handle = _SHARED_SIGNAL
+
+    def ipc_handle(self):
+        if isinstance(self.handle, Exception):
+            raise self.handle
+        return self.handle
+
+
+def _hip_events(monkeypatch, handle, done=True):
+    class Event(_HipEvent):
+        def __init__(self, interprocess=False):
+            super().__init__(interprocess)
+            self.handle, self.done = handle, done
+
+    monkeypatch.setattr(transfer_thread, "_HIP", True)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "Event", Event)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "current_stream", lambda: None)
+    _FakeEvent.created = 0
+
+
+@pytest.mark.parametrize(
+    "handle, shared",
+    [(_SHARED_SIGNAL, True)] + [(h, False) for h in _EMULATED],
+    ids=["shared-signal", "emulated", "name-only", "empty", "unreadable"],
+)
+def test_inline_fences_record_an_emulated_hip_event_only_once(
+    monkeypatch, handle, shared
+):
+    """ROCm/rocm-systems#11511: the import of a re-recorded emulated event can
+    open a new zero-filled object, so inline submission, which cannot wait for
+    the fence, gets a new event per transfer; a shared-signal one is reused."""
+    _hip_events(monkeypatch, handle)
+    fences = transfer_thread._ProducerFences(slots=1)
+    first, second = fences.record(), fences.record()
+    assert (first is second) is shared
+    assert _FakeEvent.created == (1 if shared else 2)
+    assert first.records == (2 if shared else 1)
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize(
+    "handle", [_SHARED_SIGNAL, _EMULATED[0]], ids=["shared", "emulated"]
+)
+@pytest.mark.parametrize("threaded", [False, True])
+def test_worker_pools_fences_only_inline_and_only_shared_signal_ones(
+    monkeypatch, threaded, handle
+):
+    """With the transfer thread every fence point gets a fresh event (dropped on
+    the forward thread from `take_spent`), whatever the runtime; inline
+    OFFLOAD_MP_REUSE_FENCES pools only shared-signal events."""
+    _hip_events(monkeypatch, handle)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", threaded)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_REUSE_FENCES", True)
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter = _WorkerAdapter()
+    worker._start_transfer_thread(0)
+    try:
+        assert (worker._transfer is not None) is threaded
+        assert (worker._fences is None) is threaded
+        fences = [worker._producer_fence() for _ in range(65)]
+        pooled = not threaded and handle == _SHARED_SIGNAL
+        assert (fences[64] is fences[0]) is pooled
+        assert _FakeEvent.created == (64 if pooled else 65)
+    finally:
+        worker.close()
 
 
 def test_transfer_thread_runs_in_order_off_the_caller_and_returns_arguments():
@@ -319,6 +419,34 @@ def test_transfer_thread_runs_in_order_off_the_caller_and_returns_arguments():
         assert thread.take_spent() == []
     finally:
         thread.close(5.0)
+
+
+def test_a_spent_submission_is_released_on_the_transfer_thread_under_the_lock():
+    # Once in `_spent`, take_spent may hand it over at once: the forward
+    # thread must then hold its last reference.
+    still_held = []
+
+    class _Lock:
+        def __init__(self):
+            self._lock = threading.Lock()
+
+        def __enter__(self):
+            self._lock.acquire()
+
+        def __exit__(self, *exc):
+            if threading.current_thread() is thread._thread:
+                still_held.append("args" in sys._getframe(1).f_locals)
+            self._lock.release()
+
+    thread = transfer_thread._TransferThread("mp-transfer-test")
+    thread._spent_lock = _Lock()
+    try:
+        thread.submit(lambda marker: None, object())
+        assert thread.drain(WAIT_S)
+        assert len(thread.take_spent()) == 1
+    finally:
+        thread.close(5.0)
+    assert still_held == [False]
 
 
 def test_transfer_thread_reraises_a_failed_submission_on_the_caller():
@@ -496,7 +624,6 @@ def _fenced_worker(adapter, *, threaded):
 
     worker._producer_fence = fence
     if threaded:
-        worker._fences = SimpleNamespace(release_retired=lambda: None)
         worker._transfer = transfer_thread._TransferThread("mp-transfer-test")
     return worker
 
@@ -571,6 +698,226 @@ def test_transfer_thread_holds_later_submissions_behind_an_unready_one():
         assert seen == ["same-step save", "next load"]
     finally:
         thread.close(5.0)
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("reuse", [False, True])
+def test_inline_worker_reuses_its_fences_with_reuse_fences(monkeypatch, reuse):
+    """``OFFLOAD_MP_REUSE_FENCES``: no transfer thread, but the reused producer events,
+    so no fence is destroyed on the forward thread after its submission."""
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", False)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_REUSE_FENCES", reuse)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(mp_worker.torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(mp_worker.torch.cuda, "current_stream", lambda: None)
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter = _WorkerAdapter()
+    worker._start_transfer_thread(0)
+    assert worker._transfer is None
+    _FakeEvent.created = 0
+    first, second = worker._producer_fence(), worker._producer_fence()
+    if reuse:
+        assert isinstance(worker._fences, transfer_thread._ProducerFences)
+        assert _FakeEvent.created == 2 and first.records == second.records == 1
+        assert worker._producer_fence() is not None and _FakeEvent.created == 3
+        for _ in range(61):
+            worker._producer_fence()
+        assert _FakeEvent.created == 64  # one a slot, then each slot re-recorded
+        worker._producer_fence()
+        assert _FakeEvent.created == 64 and first.records == 2
+    else:
+        assert worker._fences is None and _FakeEvent.created == 2
+
+
+# ── OFFLOAD_MP_OFF_STEP: interprocess events die on a reaper thread ──────
+
+
+class _Held:
+    """Stands for an interprocess event: notes the thread that drops it."""
+
+    dropped_on: ClassVar[list[str]] = []
+
+    def query(self):
+        return True
+
+    def __del__(self):
+        _Held.dropped_on.append(threading.current_thread().name)
+
+
+def test_reaper_drops_what_it_is_handed_on_its_own_thread():
+    _Held.dropped_on = []
+    reaper = transfer_thread._EventReaper("mp-reaper-test")
+    try:
+        batch = [_Held(), _Held()]
+        reaper.drop(batch)
+        assert batch == []  # the caller's references are gone with the call
+        reaper.drop([])
+        assert reaper.drain(5.0)
+        assert _Held.dropped_on == ["mp-reaper-test"] * 2
+    finally:
+        assert reaper.close(5.0)
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("on", [False, True])
+def test_off_step_switch_builds_the_page_worker_off_step_with_a_reaper(monkeypatch, on):
+    from atom.kv_transfer.offload.mp import connector as mp_connector
+
+    monkeypatch.setattr(mp_connector.envs, "OFFLOAD_MP_OFF_STEP", on)
+    monkeypatch.setattr(mp_connector.envs, "OFFLOAD_MP_KEEP_IPC_EVENTS", 0)
+    worker = mp_connector._page_worker(_config())
+    assert worker._transfers_off_step is on and worker._reap_ipc_events is on
+    assert worker._keep_ipc_events == 0
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("off_step", [False, True])
+def test_keep_switch_holds_events_instead_of_reaping_them(monkeypatch, off_step):
+    from atom.kv_transfer.offload.mp import connector as mp_connector
+
+    monkeypatch.setattr(mp_connector.envs, "OFFLOAD_MP_OFF_STEP", off_step)
+    monkeypatch.setattr(mp_connector.envs, "OFFLOAD_MP_KEEP_IPC_EVENTS", 16384)
+    worker = mp_connector._page_worker(_config())
+    assert worker._transfers_off_step is off_step
+    assert not worker._reap_ipc_events
+    assert worker._keep_ipc_events == (16384 if off_step else 0)
+
+
+def _reaping_worker(monkeypatch):
+    monkeypatch.setattr(transfer_thread.torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "current_stream", lambda: None)
+    worker = mp_worker.LMCacheMPConnector(
+        _config(), transfers_off_step=True, reap_ipc_events=True
+    )
+    worker._adapter = _WorkerAdapter()
+    worker._start_transfer_thread(0)
+    return worker
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("defer", [False, True])
+def test_reaping_worker_never_drops_an_event_on_the_forward_thread(monkeypatch, defer):
+    """Finished futures (the server's imported event) and spent fences go to
+    the reaper, without waiting for an idle stream, OFFLOAD_MP_DEFER_EVENT_DESTROY
+    or not (its held futures are the transfer thread's, which the reaper takes)."""
+    _Held.dropped_on = []
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", defer)
+    worker = _reaping_worker(monkeypatch)
+    try:
+        assert worker._transfer.polls and worker._reaper is not None
+        if defer:  # what the forward thread's `_hold` keeps, the reaper takes
+            assert worker._held is worker._transfer
+            worker._hold(_Held())
+        worker._transfer.hand_back(_Held())
+        worker._transfer.submit(lambda event: None, _Held())
+        assert worker._transfer.drain(5.0)
+        worker.get_finished()
+        assert worker._reaper.drain(5.0)
+        assert _Held.dropped_on == ["mp-reaper-0"] * (3 if defer else 2)
+        assert worker._transfer.returned == 0
+    finally:
+        worker.close()
+    assert worker._reaper is None and worker._adapter is None
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+def test_keeping_worker_holds_spent_events_up_to_its_cap(monkeypatch):
+    """Finished futures and spent fences are held, not destroyed; past the
+    cap the oldest go, on the forward thread; close drops the rest."""
+    _Held.dropped_on = []
+    monkeypatch.setattr(transfer_thread.torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "current_stream", lambda: None)
+    worker = mp_worker.LMCacheMPConnector(
+        _config(), transfers_off_step=True, keep_ipc_events=3
+    )
+    worker._adapter = _WorkerAdapter()
+    worker._start_transfer_thread(0)
+    assert worker._reaper is None
+    try:
+        worker._transfer.hand_back(_Held())
+        worker._transfer.hand_back(_Held())
+        req = object()
+        worker._transfer.submit(lambda req, event: None, req, _Held())
+        assert worker._transfer.drain(5.0)
+        worker.get_finished()
+        assert _Held.dropped_on == [] and len(worker._kept) == 3
+        # The fence alone, not the submission's request.
+        assert all(isinstance(held, _Held) for held in worker._kept)
+        assert worker._transfer.returned == 0
+        worker._transfer.hand_back(_Held())
+        worker.get_finished()
+        assert _Held.dropped_on == [threading.current_thread().name]
+        assert len(worker._kept) == 3
+    finally:
+        worker.close()
+    assert len(_Held.dropped_on) == 4 and not worker._kept
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("reap", [False, True])
+def test_close_unregisters_before_it_drops_spent_events(monkeypatch, reap):
+    """Dropping many held events can outlast the engine's shutdown timeout: the
+    pool is unregistered first, so a killed worker does not leave it mapped."""
+    order = []
+
+    class Held(_Held):
+        def __del__(self):
+            order.append("drop")
+
+    monkeypatch.setattr(transfer_thread.torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "current_stream", lambda: None)
+    worker = mp_worker.LMCacheMPConnector(
+        _config(),
+        transfers_off_step=True,
+        reap_ipc_events=reap,
+        keep_ipc_events=0 if reap else 8,
+    )
+    adapter = worker._adapter = _WorkerAdapter()
+    adapter.shutdown = lambda: order.append("shutdown")
+    worker._start_transfer_thread(0)
+    worker._transfer.hand_back(Held())
+    if not reap:
+        worker.get_finished()
+        assert len(worker._kept) == 1
+    worker.close()
+    assert order == ["shutdown", "drop"]
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+def test_reaping_worker_close_reaps_what_is_still_handed_back(monkeypatch):
+    _Held.dropped_on = []
+    worker = _reaping_worker(monkeypatch)
+    reaper = worker._reaper
+    worker._transfer.hand_back(_Held())
+    worker.close()
+    assert _Held.dropped_on == ["mp-reaper-0"]
+    assert not reaper._thread.is_alive()
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+def test_close_stops_the_reaper_when_the_transfer_thread_does_not_stop(monkeypatch):
+    """The adapter stays registered, but the reaper and held events go, and a
+    second close does not touch the gone transfer thread."""
+    _Held.dropped_on = []
+    worker = _reaping_worker(monkeypatch)
+    reaper, thread = worker._reaper, worker._transfer
+    thread.close = lambda timeout=None: False
+    worker._kept.append(_Held())
+    try:
+        worker.close()
+        assert worker._reaper is None and not reaper._thread.is_alive()
+        assert not worker._kept and worker._adapter is not None
+        worker.close()
+    finally:
+        assert transfer_thread._TransferThread.close(thread, 5.0)
+
+
+def test_reap_and_keep_exclude_each_other():
+    with pytest.raises(ValueError, match="exclude each other"):
+        mp_worker.LMCacheMPConnector(
+            _config(), transfers_off_step=True, reap_ipc_events=True, keep_ipc_events=2
+        )
 
 
 @pytest.mark.usefixtures("fake_lmcache_modules")
