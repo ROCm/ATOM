@@ -45,7 +45,9 @@ pub struct ResponseContext {
     /// The channel opener the rendered prompt ends on (see [`prompt_opener`]), or the one
     /// the model's replies start after unprompted (DeepSeek-R1's): the reply starts inside
     /// that block, with no opener of its own, so the reasoning parser reads this one before
-    /// the reply. None where the dialect lists no opener (`ReasoningSpec::open_markers`).
+    /// the reply. None where the dialect lists no opener (`ReasoningSpec::open_markers`),
+    /// except MiniMax-M3's `<mm:think>` when its reply is read with `minimax_m3`
+    /// (`reasoning::prompt_opener_of`).
     pub prompt_opener: Option<String>,
     /// When preparing the request began, on every route: TTFT and `e2e_latency` count
     /// from here, for every backend.

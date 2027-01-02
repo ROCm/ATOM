@@ -87,7 +87,8 @@ pub struct ReasoningSpec {
     /// `[name, off value, on value]`: the template kwarg that switches reasoning.
     pub toggle: Option<(String, Value, Value)>,
     /// The markers that open reasoning where a prompt ends on one; none, and no reply is
-    /// read after an opener of its prompt.
+    /// read after an opener of its prompt, except MiniMax-M3's `<mm:think>` under the
+    /// `minimax_m3` parser (`reasoning::prompt_opener_of`, applied in `prepare_chat_with`).
     pub open_markers: Vec<String>,
     /// The opener a reply starts after where its prompt ends on none.
     pub implicit_opener: Option<String>,
