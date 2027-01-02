@@ -84,16 +84,36 @@ def test_a_child_forked_during_a_write_writes_its_own_line(log):
     assert os.waitpid(pid, 0)[1] == 0
 
 
-def test_a_multiprocessing_child_loses_no_line_when_it_ends(tmp_path):
-    def child():
-        logger = logging.getLogger("child")
-        logger.setLevel("INFO")
-        logger.addHandler(ThreadedConsoleHandler(logging.FileHandler(path)))
-        for i in range(99):
-            logger.info(i)
+def test_no_line_overtakes_a_queued_one_at_exit(log):
+    logger, handler, stream = log
+    logger.info("zero")
+    assert stream.writing.wait(10)
+    join = handler._writer.join
 
+    def other_threads_log_meanwhile():
+        logger.info("first")
+        stream.open.set()
+        join()
+        logger.info("second")
+
+    handler._writer.join = other_threads_log_meanwhile
+    handler._stop()
+    logger.warning("third")
+    assert stream.text == "zero\nfirst\nsecond\nthird\n"
+
+
+def _child(path):
+    logger = logging.getLogger("child")
+    logger.setLevel("INFO")
+    logger.addHandler(ThreadedConsoleHandler(logging.FileHandler(path)))
+    for i in range(99):
+        logger.info(i)
+
+
+@pytest.mark.parametrize("start", ["fork", "spawn"])
+def test_a_multiprocessing_child_loses_no_line_when_it_ends(tmp_path, start):
     path = tmp_path / "log"
-    process = multiprocessing.get_context("fork").Process(target=child)
+    process = multiprocessing.get_context(start).Process(target=_child, args=(path,))
     process.start()
     process.join()
     assert path.read_text().split() == [*map(str, range(99))]

@@ -23,6 +23,7 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
     def __init__(self, console: logging.Handler) -> None:
         super().__init__(queue.SimpleQueue())
         self._console = console
+        self._stopped = False  # the thread is gone: callers write
         self._writing = threading.Lock()
         self._writer = threading.Thread(
             target=self._write, name="atom-log", daemon=True
@@ -34,7 +35,7 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
         os.register_at_fork(
             before=self._writing.acquire,
             after_in_parent=self._writing.release,
-            after_in_child=self._writing.release,
+            after_in_child=self._forked,
         )
 
     def _write(self) -> None:
@@ -45,17 +46,23 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
                 with self._writing:
                     self._console.handle(item)
 
+    def _forked(self) -> None:
+        self._stopped = True
+        self._writing.release()
+
     def _stop(self) -> None:
         self.queue.put(None)
         self._writer.join()
-        self.queue.put(None)
-        self._write()  # what other threads logged meanwhile
+        with self.lock:  # what was logged meanwhile goes ahead of any further line
+            self._stopped = True
+            self.queue.put(None)
+            self._write()
 
     def emit(self, record: logging.LogRecord) -> None:
-        if self._writer.is_alive():
-            super().emit(record)
-        else:
+        if self._stopped:
             self._console.handle(record)
+        else:
+            super().emit(record)
 
     def handle(self, record: logging.LogRecord) -> bool:
         handled = super().handle(record)
@@ -66,7 +73,11 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
     def flush(self) -> None:
         """Wait until what was logged so far is written, 5 s at most: a disk may hang."""
         # Not on the writer: a garbage collection there can run a `__del__` that logs.
-        if self._writer.is_alive() and threading.current_thread() is not self._writer:
+        if threading.current_thread() is self._writer:
+            return
+        with self.lock:
+            if self._stopped:
+                return
             written = threading.Event()
             self.queue.put(written)
-            written.wait(5)
+        written.wait(5)
