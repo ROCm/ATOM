@@ -27,7 +27,7 @@ def make(monkeypatch):
         }
         clock = [100.0]
         monkeypatch.setattr(
-            "atom.model_engine.scheduler.time.monotonic", lambda: clock[0]
+            "atom.model_engine.pp_budget.time.monotonic", lambda: clock[0]
         )
         return Scheduler(MockConfig(**{**config, **overrides})), clock
 
@@ -66,19 +66,19 @@ def test_only_what_is_left_to_prefill_counts(make):
     clock[0] += 10
     ask(sched, 1000)
     assert taken(sched) < 64
-    assert sched._pp_adapt_new == pytest.approx(0.8 * 1000 + 0.2 * 4)
-    assert sched._pp_adaptive_tokens(CAP) == 256  # a quarter of one request's 801
+    assert sched.pass_budget.new_tokens == pytest.approx(0.8 * 1000 + 0.2 * 4)
+    assert sched.pass_budget.tokens(sched, CAP) == 256  # a quarter of one request's 801
 
 
 def test_the_expected_need_falls_over_a_second_not_at_once(make):
     sched, clock = make()
-    sched._pp_adapt_new = 64
+    sched.pass_budget.new_tokens = 64
     ask(sched, 64, count=16)
-    budgets = [sched._pp_adaptive_tokens(CAP)]
+    budgets = [sched.pass_budget.tokens(sched, CAP)]
     sched.waiting.clear()
     for passed in (0, 1, 10):  # 16 requests of 64, 16 / e, none: at least `lo`
         clock[0] += passed
-        budgets.append(sched._pp_adaptive_tokens(CAP))
+        budgets.append(sched.pass_budget.tokens(sched, CAP))
     assert budgets == [256, 256, 128, 64]
 
 
@@ -86,18 +86,21 @@ def test_a_request_that_prefills_whole_gets_a_full_pass(make):
     """Also behind another: a budget below its length would never let it in."""
     sched, _ = make("64,16")
     ask(sched, 1000)
-    assert sched._pp_adaptive_tokens(CAP) == 128
+    assert sched.pass_budget.tokens(sched, CAP) == 128
     ask(sched, 1000, multimodal_data={"pixel_values": 1})
     assert taken(sched) == 2000
+
+
+def test_the_least_budget_is_a_chunk(make):
+    assert make("1,1000")[0].pass_budget.lo == 64
 
 
 @pytest.mark.parametrize(
     "config", [{"pipeline_parallel_size": 1}, {"enable_chunked_prefill": False}]
 )
 def test_it_is_off_without_a_pipeline_or_chunks(make, config):
-    sched, _ = make(**config)
-    ask(sched, 1000)
-    assert taken(sched) == 1000
+    sched, _ = make("anything", **config)
+    assert sched.pass_budget is None
 
 
 @pytest.mark.parametrize("spec", ["8192", "8192,0", "a,b", "-1,8"])

@@ -2029,7 +2029,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # "lo,div", pipeline parallelism with chunked prefill only: a pass takes about 1/div
     # of the new tokens that requests without a first token are expected to need, a power
-    # of two from lo to --max-num-batched-tokens (`Scheduler._pp_adaptive_tokens`).
+    # of two from lo to --max-num-batched-tokens (`AdaptivePassBudget`).
     # Empty (default): every pass may fill --max-num-batched-tokens.
     "ATOM_PP_ADAPTIVE_BUDGET": lambda: os.getenv("ATOM_PP_ADAPTIVE_BUDGET", ""),
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
