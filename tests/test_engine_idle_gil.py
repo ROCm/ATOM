@@ -10,14 +10,13 @@ request's last chunk -- otherwise waits out CPython's switch interval (5 ms).
 """
 
 import queue
-import threading
-import time
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
-from test_dwdp import _engine_core, ec
+from test_dwdp import _engine_core
 
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
@@ -25,11 +24,7 @@ from atom.sampling_params import SamplingParams
 
 with stubbed_aiter():
     from atom.model_engine import engine_core
-    from atom.model_engine.engine_core import (
-        DecodeEngineCore,
-        EngineCore,
-        StreamSender,
-    )
+    from atom.model_engine.engine_core import EngineCore, StreamHandoff
 
 
 def _idle_engine(passes):
@@ -69,18 +64,14 @@ def test_postprocess_yields_after_queuing_its_outputs(monkeypatch):
     events = []
     monkeypatch.setattr(engine_core, "yield_gil", lambda: events.append("yield"))
 
-    def postprocess(seqs, fwd_out, stream_output_queue, batch):
-        stream_output_queue.put([("seq", "chunk")])
+    def postprocess(seqs, fwd_out, stream_sink, batch):
+        stream_sink.put_step([("seq", "chunk")], True)
         return ["finished seq"]
 
     engine = SimpleNamespace(
         _report_backlog=False,
-        stream_output_queue=queue.Queue(),
-        output_queue=SimpleNamespace(
-            put_nowait=lambda item: events.append(
-                item[0] if isinstance(item, tuple) else "finished"
-            )
-        ),
+        stream_sink=SimpleNamespace(put_step=lambda *a: events.append("STREAM")),
+        output_queue=SimpleNamespace(put_nowait=lambda item: events.append("finished")),
         _release_request_resources=lambda seqs: None,
         scheduler=SimpleNamespace(postprocess=postprocess),
     )
@@ -92,263 +83,86 @@ def test_postprocess_yields_after_queuing_its_outputs(monkeypatch):
     assert events == ["STREAM", "finished", "yield"]
 
 
-def _output(finished):
-    return SimpleNamespace(finished=finished)
+def test_engine_core_init_wires_the_handoff(monkeypatch):
+    core, _ = _engine_core(monkeypatch)
+    assert core.stream_sink.output_queue is core.output_queue
 
 
-def test_stream_sink_follows_the_switch(monkeypatch):
+def _fake_sender(monkeypatch, output_queue, take_on):
+    # `yield_gil` as the sender: its `take_on`-th call takes one item; each call
+    # is 1 s on a fake clock, the deadline 4 s.
+    now, taken = [0], []
+
+    def yield_gil():
+        now[0] += 1
+        if now[0] == take_on:
+            taken.append(output_queue.get_nowait())
+
+    monkeypatch.setattr(engine_core, "yield_gil", yield_gil)
+    monkeypatch.setattr(engine_core, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(engine_core, "STREAM_HANDOFF_TIMEOUT_S", 4)
+    return taken, now
+
+
+@pytest.mark.parametrize(
+    "finished, take_on, yields",
+    [(True, 3, 3), (False, 1, 0), (True, None, 4)],
+    ids=["until-taken", "nothing-finished", "deadline"],
+)
+def test_handoff_yields_until_taken_or_deadline(monkeypatch, finished, take_on, yields):
     out = queue.Queue()
-    monkeypatch.delenv("ATOM_STREAM_BEFORE_FREE", raising=False)
-    assert isinstance(
-        engine_core.stream_output_sink(out), StreamSender
-    ), "on by default"
-    monkeypatch.setenv("ATOM_STREAM_BEFORE_FREE", "0")
-    assert type(engine_core.stream_output_sink(out)) is queue.Queue
-    monkeypatch.setenv("ATOM_STREAM_BEFORE_FREE", "1")
-    assert isinstance(engine_core.stream_output_sink(out), StreamSender)
+    _, now = _fake_sender(monkeypatch, out, take_on)
+    StreamHandoff(out).put_step([(1, "chunk")], finished)
+    assert now[0] == yields
 
 
-def test_stream_sender_does_not_yield_on_a_step_that_finished_nothing(
-    monkeypatch,
-):
-    # Such a step has no finished output to hand over (an aborted request's
-    # blocks may still be freed): a handoff would be a GIL round trip for nothing.
-    yields = []
-    monkeypatch.setattr(engine_core, "yield_gil", lambda: yields.append(True))
-    out = queue.Queue()
-
-    StreamSender(out).put_nowait([(1, _output(False)), (2, _output(False))])
-
-    assert yields == []
-    assert out.get_nowait()[0] == "STREAM"
-
-
-def test_stream_sender_gives_up_on_a_sender_that_never_takes(monkeypatch):
-    # Nothing reads this queue: the free still goes ahead after a bounded wait.
-    monkeypatch.setattr(engine_core, "STREAM_HANDOFF_TIMEOUT_S", 0.05)
-    out = queue.Queue()
-    put = threading.Thread(
-        target=StreamSender(out).put_nowait,
-        args=([(1, _output(True))],),
-        daemon=True,
-    )
-    put.start()
-    put.join(timeout=5)
-
-    assert not put.is_alive()
-    assert out.qsize() == 1
-
-
-def _pool_state(kv):
-    return (
-        sorted(kv._free),
-        sorted(kv._used),
-        [(block.ref_count, block.hash) for block in kv.blocks],
-    )
-
-
-def _scheduler():
-    return Scheduler(
-        MockConfig(
-            kv_cache_block_size=4,
-            num_kvcache_blocks=64,
-            enable_prefix_caching=True,
-            max_num_batched_tokens=64,
-            max_model_len=64,
-        )
-    )
-
-
-def _run_turn(sched, finish):
-    """Prefill a 22-token prompt, decode two tokens, then sample EOS (2) in a
-    step handed to `finish(seqs, fwd_out, batch)`. Returns the seq."""
-    seq = Sequence(
-        list(range(10, 32)), 4, sampling_params=SamplingParams(max_tokens=16)
-    )
-    sched.add(seq)
-    for token in (40, 41):
-        batch, seqs = sched.schedule()
-        out = ScheduledBatchOutput([seq.id], [(token,)], None, None, None)
-        sched.postprocess(list(seqs.values()), out, batch=batch)
+def _step(token, sched=None, seq=None, **kw):
+    if sched is None:
+        sched, params = Scheduler(MockConfig()), SamplingParams(max_tokens=16, **kw)
+        seq = Sequence(list(range(10, 18)), 4, sampling_params=params)
+        sched.add(seq)
     batch, seqs = sched.schedule()
-    finish(seqs, ScheduledBatchOutput([seq.id], [(2,)], None, None, None), batch)
-    return seq
-
-
-class _TakenQueue(queue.Queue):
-    """Records each item inside the locked dequeue, so a reader paused right
-    after `get()` cannot hide that it already took an item."""
-
-    def _init(self, maxsize):
-        super()._init(maxsize)
-        self.taken = []
-
-    def _get(self):
-        item = super()._get()
-        self.taken.append(item)
-        return item
+    out = ScheduledBatchOutput([seq.id], [(token,)], None, None, None)
+    return sched, seq, (list(seqs.values()), out, batch)
 
 
 def test_finished_step_is_sent_before_its_blocks_are_freed(monkeypatch):
-    monkeypatch.setattr(engine_core, "STREAM_HANDOFF_TIMEOUT_S", 5.0)
-    sched = _scheduler()
-    output_queue = _TakenQueue()
-    core = EngineCore.__new__(EngineCore)
-    core._report_backlog = False
-    core.scheduler = sched
-    core.output_queue = output_queue
-    core.stream_output_queue = StreamSender(output_queue)
-    core.runner_mgr = None
+    # Fails when the stream output is parked until `postprocess` returns.
+    sched, seq, (seqs, out, batch) = _step(40)
+    sched.postprocess(seqs, out, batch=batch)
+    q = queue.Queue()
+    core = SimpleNamespace(_report_backlog=False, scheduler=sched, output_queue=q)
+    core.stream_sink = StreamHandoff(q)
     core._release_request_resources = lambda seqs: None
-
-    def sender():
-        while output_queue.get() is not None:
-            time.sleep(0.01)  # a slow sender, paused right after each removal
-
-    reader = threading.Thread(target=sender, daemon=True)
-    reader.start()
-
-    seen_at_free = []
-    deallocate = sched.block_manager.deallocate
-
-    def recording_deallocate(seq):
-        seen_at_free.append(list(output_queue.taken))
-        deallocate(seq)
-
-    monkeypatch.setattr(sched.block_manager, "deallocate", recording_deallocate)
-    seq = _run_turn(
-        sched, lambda seqs, out, batch: core._postprocess(seqs.values(), out, batch)
+    taken, _ = _fake_sender(monkeypatch, q, take_on=1)
+    seen_at_free, free = [], sched.block_manager.deallocate
+    monkeypatch.setattr(
+        sched.block_manager,
+        "deallocate",
+        lambda s: seen_at_free.append(taken[:]) or free(s),
     )
-    output_queue.put(None)
-    reader.join(timeout=5)
+    EngineCore._postprocess(core, *_step(2, sched, seq)[2])  # 2 is EOS
 
     # The sender already holds the terminal chunk when the free starts.
-    (before_free,) = seen_at_free
-    assert [item[0] for item in before_free] == ["STREAM"]
-    ((seq_id, output),) = before_free[0][1]
-    assert seq_id == seq.id and output.finished
+    (((kind, ((seq_id, output),)),),) = seen_at_free
+    assert (kind, seq_id, output.finished) == ("STREAM", seq.id, True)
     # The finished seq itself still follows the free, which mutates it.
-    # This pins that `postprocess` mutates the finished seqs; if that
-    # premise goes, delete this line rather than reorder STREAM.
-    assert output_queue.taken[-2:] == [[seq], None]
+    assert list(q.queue) == [[seq]]
 
-    # Same tokens and the same pool as with ATOM_STREAM_BEFORE_FREE=0.
-    reference = _scheduler()
-    parked = queue.Queue()
-    _run_turn(
-        reference,
-        lambda seqs, out, batch: reference.postprocess(
-            list(seqs.values()), out, stream_output_queue=parked, batch=batch
-        ),
+
+@pytest.mark.parametrize(
+    "finish", [None, "eos", "structured_output_error", "logprob_error"]
+)
+def test_postprocess_flags_the_steps_that_finished(finish):
+    # Each of the three finished-output build sites must set the flag.
+    logprobs = 1 if finish == "logprob_error" else None
+    sched, seq, (seqs, out, batch) = _step(
+        2 if finish == "eos" else 40, logprobs=logprobs
     )
-    ((_, ref_output),) = parked.get_nowait()
-    assert (output.output_tokens, output.finish_reason) == (
-        ref_output.output_tokens,
-        ref_output.finish_reason,
-    )
-    assert _pool_state(sched.block_manager.kv) == _pool_state(
-        reference.block_manager.kv
-    )
-
-
-def test_postprocess_tells_the_sender_which_steps_finished_without_a_rescan(
-    monkeypatch,
-):
-    # `postprocess` already knows whether it built a finished output; the sender
-    # must not scan every streamed output again on each decode step.
-    class _Sender(StreamSender):
-        __slots__ = ("steps",)
-
-        def put_nowait(self, stream_outputs):
-            raise AssertionError("postprocess must pass `finished` (put_step)")
-
-        def put_step(self, stream_outputs, finished):
-            self.steps.append(finished)
-            super().put_step(stream_outputs, finished)
-
-    monkeypatch.setattr(engine_core, "yield_gil", lambda: None)
-    monkeypatch.setattr(engine_core, "STREAM_HANDOFF_TIMEOUT_S", 0.0)
-    sched = _scheduler()
-    sender = _Sender(queue.Queue())
-    sender.steps = []
-    seq = Sequence(
-        list(range(10, 32)), 4, sampling_params=SamplingParams(max_tokens=16)
-    )
-    sched.add(seq)
-    for token in (40, 41, 2):  # 2 is EOS
-        batch, seqs = sched.schedule()
-        out = ScheduledBatchOutput([seq.id], [(token,)], None, None, None)
-        sched.postprocess(
-            list(seqs.values()), out, stream_output_queue=sender, batch=batch
-        )
-
-    assert sender.steps == [False, False, True]
-
-
-@pytest.mark.parametrize("error", ["structured_output", "logprob"])
-def test_an_error_finish_tells_the_sender_its_step_finished(monkeypatch, error):
-    # The two error finishes build their own finished output, apart from the
-    # normal one: each must flag the step too.
-    steps = []
-
-    class _Sender(StreamSender):
-        __slots__ = ()
-
-        def put_step(self, stream_outputs, finished):
-            steps.append((finished, [o.finish_reason for _, o in stream_outputs]))
-
-    sched = _scheduler()
-    seq = Sequence(
-        list(range(10, 32)),
-        4,
-        sampling_params=SamplingParams(
-            max_tokens=16, logprobs=1 if error == "logprob" else None
-        ),
-    )
-    sched.add(seq)
-    batch, seqs = sched.schedule()
-    out = ScheduledBatchOutput([seq.id], [(40,)], None, None, None)
-    if error == "structured_output":
+    if finish == "structured_output_error":
         out.constraint_errors = {seq.id: "grammar rejected the token"}
-    sched.postprocess(
-        list(seqs.values()), out, stream_output_queue=_Sender(None), batch=batch
-    )
-
-    assert steps == [(True, [f"{error}_error"])]
-
-
-def test_engine_core_init_wires_the_switch(monkeypatch):
-    monkeypatch.setenv("ATOM_STREAM_BEFORE_FREE", "1")
-    core, _ = _engine_core(monkeypatch)
-    assert isinstance(core.stream_output_queue, ec.StreamSender)
-    assert core.stream_output_queue.output_queue is core.output_queue
-
-    monkeypatch.setenv("ATOM_STREAM_BEFORE_FREE", "0")
-    core, _ = _engine_core(monkeypatch)
-    assert type(core.stream_output_queue) is queue.Queue
-
-
-def test_a_decode_instance_step_sends_each_stream_output_once():
-    """`DecodeEngineCore` drains `stream_output_queue` after `postprocess`, as
-    the base step does; with `StreamSender` it finds nothing parked, so each
-    STREAM message reaches `output_queue` once, ahead of the finished list."""
-    output_queue = queue.Queue()
-    seq = object()
-    stream = [("r", SimpleNamespace(finished=True))]
-
-    def postprocess(seqs, fwd_out, stream_output_queue):
-        stream_output_queue.put_nowait(stream)
-        return [seq]
-
-    core = DecodeEngineCore.__new__(DecodeEngineCore)
-    core.output_queue = output_queue
-    core.stream_output_queue = StreamSender(output_queue)
-    core.scheduler = SimpleNamespace(
-        has_requests=lambda: True,
-        schedule=lambda: (SimpleNamespace(), {}),
-        metrics=SimpleNamespace(record_forward=lambda *args: None),
-        postprocess=postprocess,
-    )
-    core.runner_mgr = SimpleNamespace(call_func=lambda *args, **kw: None)
-    assert core._process_engine_step_inner()
-    assert list(output_queue.queue) == [("STREAM", stream), [seq]]
+    sink = mock.Mock(spec=["put_step"])
+    sched.postprocess(seqs, out, stream_sink=sink, batch=batch)
+    ((stream_outputs, flag),) = [c.args for c in sink.put_step.call_args_list]
+    assert [o.finish_reason for _, o in stream_outputs] == [finish]
+    assert flag is (finish is not None)

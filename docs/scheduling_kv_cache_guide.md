@@ -682,7 +682,7 @@ def postprocess(
     self,
     seqs: list[Sequence],
     fwd_output: ScheduledBatchOutput,
-    stream_output_queue=None,
+    stream_sink=None,
 ) -> list[Sequence]:
 ```
 
@@ -708,7 +708,7 @@ The postprocessor checks stop conditions in priority order:
 
 ### Stream output
 
-When `stream_output_queue` is provided, the scheduler creates a `RequestOutput` for each processed sequence:
+When `stream_sink` is provided, the scheduler creates a `RequestOutput` for each processed sequence:
 
 ```python
 request_output = RequestOutput(
@@ -728,7 +728,7 @@ request_output = RequestOutput(
 | `finished` | `bool` | Whether the sequence is done |
 | `finish_reason` | `Optional[str]` | One of: `"eos"`, `"max_tokens"`, `"stop_sequence"`, `"stop_{token_id}"`, or `None` |
 
-Stream outputs are batched and put onto `stream_output_queue` via `put_nowait`, or, on a sink that has it (`engine_core.StreamSender`, the default), via `put_step(stream_outputs, finished)`, where `finished` says whether the step built a finished output.
+Stream outputs are batched and handed to `stream_sink` (`engine_core.StreamHandoff`) via `put_step(stream_outputs, has_finished_output)`, where `has_finished_output` says whether the step built a finished output.
 
 ### Sequence cleanup
 

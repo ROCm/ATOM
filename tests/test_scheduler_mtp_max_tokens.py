@@ -62,7 +62,7 @@ class TestMTPMaxTokens:
                     else None
                 ),
             ),
-            stream_output_queue=stream_queue,
+            stream_sink=stream_queue,
         )
 
     def test_cap_truncates_internal_and_stream_output(self, seq_factory):
@@ -76,14 +76,14 @@ class TestMTPMaxTokens:
                 ),
             ),
         )
-        stream_queue = mock.Mock(spec=["put_nowait"])
+        stream_queue = mock.Mock()
         finished = self._accept_all(sched, seq, [10, 11, 12, 13], stream_queue)
 
         assert len(finished) == 1
         assert finished[0].leave_reason == "max_tokens"
         assert finished[0].num_completion_tokens == 2
         assert len(finished[0].logprobs) == finished[0].num_completion_tokens
-        emitted = stream_queue.put_nowait.call_args.args[0][0][1]
+        emitted = stream_queue.put_step.call_args.args[0][0][1]
         assert emitted.output_tokens == [10, 11]
         assert [p[0] for p in emitted.logprobs] == [-0.1, -0.2]
         assert emitted.finish_reason == "max_tokens"
@@ -119,7 +119,7 @@ class TestMTPMaxTokens:
             # first decode result.
             seq.append_token(injected_t0)
         seq._injected_t0 = injected_t0
-        stream_queue = mock.Mock(spec=["put_nowait"])
+        stream_queue = mock.Mock()
         finished = self._accept_all(sched, seq, [10, 11, 12, 13], stream_queue)
 
         assert len(finished) == 1
@@ -129,7 +129,7 @@ class TestMTPMaxTokens:
             assert finished[0].first_token_time == 0.0
         else:
             assert finished[0].first_token_time > 0.0
-        emitted = stream_queue.put_nowait.call_args.args[0][0][1]
+        emitted = stream_queue.put_step.call_args.args[0][0][1]
         assert emitted.output_tokens == expected_output
         assert emitted.finished is True
         assert emitted.finish_reason == "max_tokens"
@@ -143,14 +143,14 @@ class TestMTPMaxTokens:
                 sampling_params=SamplingParams(max_tokens=3, ignore_eos=False),
             ),
         )
-        stream_queue = mock.Mock(spec=["put_nowait"])
+        stream_queue = mock.Mock()
         finished = self._accept_all(
             sched, seq, [10, sched.eos_token_id, 12, 13], stream_queue
         )
 
         assert finished[0].leave_reason == "eos"
         assert finished[0].num_completion_tokens == 2
-        emitted = stream_queue.put_nowait.call_args.args[0][0][1]
+        emitted = stream_queue.put_step.call_args.args[0][0][1]
         assert emitted.output_tokens == [10, sched.eos_token_id]
 
     def test_earlier_cap_wins_over_later_eos(self, seq_factory):
@@ -162,14 +162,14 @@ class TestMTPMaxTokens:
                 sampling_params=SamplingParams(max_tokens=2, ignore_eos=False),
             ),
         )
-        stream_queue = mock.Mock(spec=["put_nowait"])
+        stream_queue = mock.Mock()
         finished = self._accept_all(
             sched, seq, [10, 11, sched.eos_token_id, 13], stream_queue
         )
 
         assert finished[0].leave_reason == "max_tokens"
         assert finished[0].num_completion_tokens == 2
-        emitted = stream_queue.put_nowait.call_args.args[0][0][1]
+        emitted = stream_queue.put_step.call_args.args[0][0][1]
         assert emitted.output_tokens == [10, 11]
 
 
@@ -210,7 +210,7 @@ class TestUndeferredSpecPlaceholders:
                 draft_token_ids=np.asarray([[7] * self.mtp_k]),
                 is_deferred_out=False,
             ),
-            stream_output_queue=stream_queue,
+            stream_sink=stream_queue,
             batch=batch,
         )
 
@@ -254,14 +254,14 @@ class TestUndeferredSpecPlaceholders:
         # 1 token from prefill + 4 accepted against max_tokens=3.
         sched = self._scheduler()
         seq = self._prefilled(sched, seq_factory, max_tokens=3)
-        stream_queue = mock.Mock(spec=["put_nowait"])
+        stream_queue = mock.Mock()
         finished = self._step(
             sched, seq, [10, 11, 12, 13], num_rejected=0, stream_queue=stream_queue
         )
         assert len(finished) == 1
         assert finished[0].leave_reason == "max_tokens"
         assert finished[0].num_completion_tokens == 3
-        emitted = stream_queue.put_nowait.call_args.args[0][0][1]
+        emitted = stream_queue.put_step.call_args.args[0][0][1]
         assert emitted.output_tokens == [10, 11]
 
     def test_middle_chunk_gets_no_placeholders_once_its_final_chunk_is_scheduled(
@@ -311,7 +311,7 @@ def test_bad_logprobs_do_not_terminate_sibling_requests(seq_factory, injected):
     sched.schedule()
     if injected:
         bad._injected_t0 = 99
-    queue = mock.Mock(spec=["put_nowait"])
+    queue = mock.Mock()
     finished = sched.postprocess(
         list(sched.running),
         ScheduledBatchOutput(
@@ -325,12 +325,12 @@ def test_bad_logprobs_do_not_terminate_sibling_requests(seq_factory, injected):
                 good.id: [token_logprob(-0.5, 1)],
             },
         ),
-        stream_output_queue=queue,
+        stream_sink=queue,
     )
     assert bad in finished and good not in finished
     assert bad.leave_reason == "logprob_error"
     assert list(good.logprobs) == [-0.5]
-    outputs = dict(queue.put_nowait.call_args.args[0])
+    outputs = dict(queue.put_step.call_args.args[0])
     assert outputs[bad.id].finish_reason == "logprob_error"
     assert outputs[good.id].output_tokens == [11]
 

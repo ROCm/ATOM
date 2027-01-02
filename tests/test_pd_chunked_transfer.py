@@ -1519,14 +1519,14 @@ def test_handoff_cache_hits_reach_final_chat_response(
     batch, seqs = sched.schedule()
     assert batch.total_seqs_num_decode == 1
     assert seq.prefix_cache_hit_tokens == p_hits
-    outputs = queue.Queue()
+    outputs = MagicMock(spec=["put_step"])
     assert sched.postprocess(
         list(seqs.values()),
         ScheduledBatchOutput([seq.id], [(43,)], None, None, None),
-        stream_output_queue=outputs,
+        stream_sink=outputs,
         batch=batch,
     ) == [seq]
-    request_id, output = outputs.get_nowait()[0]
+    request_id, output = outputs.put_step.call_args.args[0][0]
     assert output.finished
     assert output.num_cached_tokens == p_hits
     response = build_chat_response(
