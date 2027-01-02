@@ -23,11 +23,15 @@ from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.utils import get_bool_env_var
 
-from atom.model_ops.base_attention import run_pa_decode
+from atom.model_ops.attentions.token_layout.batch_ids import build_batch_ids_device
+from atom.model_ops.base_attention import cp_mha_gather_cache, run_pa_decode
 from atom.plugin.sglang.attention_backend.full_attention.kv_cache import (
     set_kv_buffer_with_layout_shuffle as _set_kv_buffer_with_layout_shuffle,
 )
-from atom.plugin.sglang.attention_backend.full_attention.metadata import ForwardMetadata
+from atom.plugin.sglang.attention_backend.full_attention.metadata import (
+    ExtendPrefix,
+    ForwardMetadata,
+)
 from atom.plugin.sglang.attention_backend.full_attention.pa_metadata import (
     allocate_pa_metadata_buffers as _allocate_pa_metadata_buffers,
 )
@@ -140,6 +144,7 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
         self.seq_lens = torch.zeros(
             (max_bs,), dtype=torch.int32, device=model_runner.device
         )
+        self.decode_context_lens = torch.zeros_like(self.seq_lens)
         self.page_table = torch.zeros(
             (max_bs, self.max_context_len // self.page_size),
             dtype=torch.int32,
@@ -171,6 +176,8 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
         # Pre-allocated descale tensors for FP8 attention (q, k, v all use scale=1.0)
 
         self.forward_metadata: ForwardMetadata = None
+        # The MHA extend's query / key offsets, set by _init_extend_mha.
+        self.extend_prefix: ExtendPrefix | None = None
 
         self.pa_metadata_buffers = None
 
@@ -517,6 +524,7 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
                 page_table,
                 seq_lens,
             )
+            self.forward_metadata.decode_context_lens = self.decode_context_lens[:bs]
             _build_pa_metadata_for_decode(self, bs, tp_q_head_num=self.num_head)
         else:
             page_table = self.req_to_token_pool.req_to_token[
@@ -951,6 +959,7 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
         )
 
     def _init_extend_mha(self, bs, forward_batch):
+        self.extend_prefix = self._build_extend_prefix(bs, forward_batch)
         self.indices_updater_prefill.update(
             forward_batch.req_pool_indices,
             forward_batch.seq_lens,
@@ -1098,6 +1107,7 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
             device=self.device,
         )
         self.seq_lens = torch.zeros((max_bs,), dtype=torch.int32, device=self.device)
+        self.decode_context_lens = torch.zeros_like(self.seq_lens)
         self.strided_indices = torch.arange(
             0, self.max_context_len, self.page_size, device=self.device
         )
@@ -1250,6 +1260,9 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
                     page_table,
                     seq_lens_persistent,
                 )
+                self.forward_metadata.decode_context_lens = self.decode_context_lens[
+                    :bs
+                ]
                 if self.decode_using_pa_ps:
                     _build_pa_metadata_for_decode(self, bs, tp_q_head_num=self.num_head)
         elif forward_mode.is_target_verify():
@@ -1586,6 +1599,9 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
                     page_table,
                     seq_lens_persistent[:bs],
                 )
+                self.forward_metadata.decode_context_lens = self.decode_context_lens[
+                    :bs
+                ]
                 if self.decode_using_pa_ps:
                     _build_pa_metadata_for_decode(self, bs, tp_q_head_num=self.num_head)
         elif forward_mode.is_target_verify():
@@ -1873,6 +1889,17 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
             return int(values.max().item())
         return int(max(values))
 
+    def _decode_context_lens(self) -> torch.Tensor:
+        """The lengths a decode's paged attention reads.
+
+        A CUDA graph's padded rows keep SGLang's fill length here; kv_lens has
+        them zeroed (no KV write slot), and a zero-length row comes out NaN.
+        """
+        context_lens = self.forward_metadata.decode_context_lens
+        if context_lens is None:
+            return self.forward_metadata.kv_lens
+        return context_lens
+
     def _update_decode_page_table(
         self,
         bs: int,
@@ -1886,6 +1913,9 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
         seq_lens_persistent.fill_(0)
         page_table_persistent.fill_(0)
         seq_lens_persistent[:bs].copy_(seq_lens, non_blocking=True)
+        # The paged-attention kernels' own copy: the graph replay zeroes the
+        # padded rows of kv_lens (their KV write slot), not of this one.
+        self.decode_context_lens[:bs].copy_(seq_lens, non_blocking=True)
 
         if seq_lens_cpu is None:
             max_seq_len = int(seq_lens.max().item())
@@ -2083,7 +2113,9 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
         if use_native_dense_mha:
             return self._forward_extend_native_dense_mha(q, layer, forward_batch)
         else:
-            return self._forward_extend_mha(q, k, v, layer, forward_batch)
+            return self._forward_extend_mha(
+                q, k, v, layer, forward_batch, save_kv_cache
+            )
 
     def _forward_extend_native_dense_mha(self, q, layer, forward_batch):
         k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
@@ -2161,12 +2193,97 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
         )
         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
-    def _forward_extend_mha(self, q, k, v, layer, forward_batch):
-        """Non-MLA extend path: standard MHA with flash_attn_varlen_func."""
-        seqlens_in_batch = forward_batch.seq_lens
+    def _build_extend_prefix(self, bs, forward_batch) -> ExtendPrefix:
+        """The extend's query / key lengths, once a forward for every layer.
+
+        q, k and v hold only the extend tokens. A request with a prefix (a
+        chunked prefill's later chunk, a radix-cache hit) attends over its
+        cached keys too: those are gathered from the paged cache.
+        """
+        extend_lens = forward_batch.extend_seq_lens[:bs]
         cu_seqlens_q = torch.nn.functional.pad(
-            torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
+            torch.cumsum(extend_lens, dim=0, dtype=torch.int32), (1, 0)
         )
+        prefix_lens_cpu = forward_batch.extend_prefix_lens_cpu
+        if prefix_lens_cpu is None or not any(prefix_lens_cpu[:bs]):
+            return ExtendPrefix(cu_seqlens_q, cu_seqlens_q)
+
+        seq_lens = forward_batch.seq_lens[:bs].to(torch.int32)
+        seq_lens_cpu = forward_batch.seq_lens_cpu
+        if seq_lens_cpu is None:
+            seq_lens_cpu = forward_batch.seq_lens.cpu()
+        seq_lens_cpu = seq_lens_cpu[:bs]
+        num_kv_tokens = int(seq_lens_cpu.sum())
+        max_num_pages = (int(seq_lens_cpu.max()) + self.page_size - 1) // self.page_size
+        block_tables = (
+            self.req_to_token[
+                forward_batch.req_pool_indices[:bs, None],
+                self.strided_indices[:max_num_pages][None, :],
+            ]
+            // self.page_size
+        ).to(torch.int32)
+        return ExtendPrefix(
+            cu_seqlens_q,
+            torch.nn.functional.pad(
+                torch.cumsum(seq_lens, dim=0, dtype=torch.int32), (1, 0)
+            ),
+            num_kv_tokens=num_kv_tokens,
+            block_tables=block_tables,
+            batch_id_per_k_token=build_batch_ids_device(seq_lens, total=num_kv_tokens),
+            seq_starts=torch.zeros(bs, dtype=torch.int32, device=seq_lens.device),
+        )
+
+    def _gather_extend_kv(self, layer, dtype):
+        """Cached + new keys and values of every request, dequantized.
+
+        The extend's own tokens are already in the cache (forward_extend
+        writes them first), so one gather reads each request's whole context.
+        """
+        extend_prefix = self.extend_prefix
+        k_buffer, v_buffer = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        num_slots, num_kv_heads, head_dim = k_buffer.shape
+        num_blocks = num_slots // self.page_size
+        x = 16 // k_buffer.element_size()
+        key_cache = k_buffer[: num_blocks * self.page_size].view(
+            num_blocks, num_kv_heads, head_dim // x, self.page_size, x
+        )
+        value_cache = v_buffer[: num_blocks * self.page_size].view(
+            num_blocks, num_kv_heads, self.page_size // x, head_dim, x
+        )
+        k = torch.empty(
+            (extend_prefix.num_kv_tokens, num_kv_heads, head_dim),
+            dtype=dtype,
+            device=k_buffer.device,
+        )
+        v = torch.empty_like(k)
+        is_fp8 = self.kv_cache_dtype == dtypes.fp8
+        cp_mha_gather_cache(
+            key_cache=key_cache,
+            value_cache=value_cache,
+            key=k,
+            value=v,
+            block_tables=extend_prefix.block_tables,
+            k_scales=layer.k_scale if is_fp8 else None,
+            v_scales=layer.v_scale if is_fp8 else None,
+            cu_seqlens_kv=extend_prefix.cu_seqlens_k,
+            batch_id_per_k_token=extend_prefix.batch_id_per_k_token,
+            seq_starts=extend_prefix.seq_starts,
+            dequant=is_fp8,
+            kv_cache_layout="SHUFFLE",
+            total_tokens=extend_prefix.num_kv_tokens,
+        )
+        return k, v
+
+    def _forward_extend_mha(self, q, k, v, layer, forward_batch, save_kv_cache):
+        """Non-MLA extend path: standard MHA with flash_attn_varlen_func."""
+        extend_prefix = self.extend_prefix
+        if extend_prefix.block_tables is not None:
+            if not save_kv_cache:
+                raise NotImplementedError(
+                    "an MHA extend with a cached prefix gathers its keys from the "
+                    "cache, so it must write the new ones there first"
+                )
+            k, v = self._gather_extend_kv(layer, q.dtype)
         # hd256 varlen on gfx95 is the bf16 FMHA kernel. Casting Q down to FP8
         # still launches that kernel and then strides off the FP8 allocation.
         if k.dtype != q.dtype:
@@ -2177,8 +2294,8 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
             q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
             k.contiguous().view(-1, layer.tp_k_head_num, layer.head_dim),
             v.contiguous().view(-1, layer.tp_v_head_num, layer.head_dim),
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_q,
+            cu_seqlens_q=extend_prefix.cu_seqlens_q,
+            cu_seqlens_k=extend_prefix.cu_seqlens_k,
             max_seqlen_q=self.forward_metadata.max_q_len,
             max_seqlen_k=self.forward_metadata.max_kv_len,
             min_seqlen_q=0,
@@ -2849,7 +2966,7 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
                 K=new_key_cache,
                 V=new_value_cache,
                 block_tables=page_table,
-                context_lens=self.forward_metadata.kv_lens,
+                context_lens=self._decode_context_lens(),
                 block_tables_stride0=page_table.stride(0),
                 K_QScale=k_qscale,
                 V_QScale=v_qscale,
@@ -2885,7 +3002,7 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
             )
             q_3d = q.view(-1, layer.tp_q_head_num, layer.head_dim)
             out = torch.empty_like(q_3d, dtype=self.input_dtype)
-            num_seqs = self.forward_metadata.kv_lens.shape[0]
+            num_seqs = self._decode_context_lens().shape[0]
             max_context_partition_num = get_recommended_splits(
                 num_seqs, layer.tp_k_head_num
             )
@@ -2895,7 +3012,7 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
                 q=q_3d,
                 k_cache=k_cache,
                 v_cache=v_cache,
-                context_lens=self.forward_metadata.kv_lens,
+                context_lens=self._decode_context_lens(),
                 block_tables=self.forward_metadata.page_table,
                 softmax_scale=layer.scaling,
                 max_seqlen_q=1,

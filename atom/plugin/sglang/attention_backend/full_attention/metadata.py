@@ -37,3 +37,24 @@ class ForwardMetadata:
     pa_metadata_kv_indices: torch.Tensor | None = None
     pa_metadata_context_lens: torch.Tensor | None = None
     pa_metadata_max_qlen: int | None = None
+    # Decode lengths for the paged-attention kernels where kv_lens may hold a
+    # CUDA graph's zeroed padded rows (None: kv_lens).
+    decode_context_lens: torch.Tensor | None = None
+
+
+@dataclass
+class ExtendPrefix:
+    """An MHA extend's query and key offsets, and its cached-prefix gather.
+
+    cu_seqlens_q counts each request's extend tokens. Without a cached prefix
+    the keys are those tokens too (cu_seqlens_k is cu_seqlens_q) and the rest
+    is None; with one, cu_seqlens_k counts each request's whole context, which
+    cp_mha_gather_cache reads from the paged cache by block_tables.
+    """
+
+    cu_seqlens_q: torch.Tensor
+    cu_seqlens_k: torch.Tensor
+    num_kv_tokens: int = 0
+    block_tables: torch.Tensor | None = None
+    batch_id_per_k_token: torch.Tensor | None = None
+    seq_starts: torch.Tensor | None = None

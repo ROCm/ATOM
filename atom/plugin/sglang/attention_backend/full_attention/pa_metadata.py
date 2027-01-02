@@ -55,7 +55,7 @@ def build_pa_metadata_for_decode(
     allocate_pa_metadata_buffers(backend, buffer_specs)
     qo_indptr = backend.pa_decode_qo_indptr[: batch_size + 1]
 
-    context_lens = backend.forward_metadata.kv_lens
+    context_lens = backend._decode_context_lens()
 
     kernel_block_size = backend.page_size
     num_blocks_per_seq = (context_lens + kernel_block_size - 1) // kernel_block_size
