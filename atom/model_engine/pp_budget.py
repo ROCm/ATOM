@@ -62,4 +62,9 @@ def choose_pass_budget(sched: Scheduler, config: Config) -> AdaptivePassBudget |
     lo, _, div = spec.partition(",")
     if not (lo.isdigit() and div.isdigit() and int(div) > 0):
         raise ValueError(f"ATOM_PP_ADAPTIVE_BUDGET={spec!r} is not 'lo,div'")
-    return AdaptivePassBudget(max(int(lo), sched._chunk_alignment()), int(div))
+    # A resumed prompt may recompute rows below where it was (`replay_start`): a pass
+    # no wider than those would never move it on.
+    bm = sched.block_manager
+    recomputed = bm.min_final_prefill_rows + 2 * bm.hash_block_size
+    least = sched._chunk_alignment() + recomputed
+    return AdaptivePassBudget(max(int(lo), least), int(div))

@@ -79,7 +79,7 @@ def test_the_expected_need_falls_over_a_second_not_at_once(make):
     for passed in (0, 1, 10):  # 16 requests of 64, 16 / e, none: at least `lo`
         clock[0] += passed
         budgets.append(sched.pass_budget.tokens(sched, CAP))
-    assert budgets == [256, 256, 128, 64]
+    assert budgets == [256, 256, 128, sched.pass_budget.lo]
 
 
 def test_a_request_that_prefills_whole_gets_a_full_pass(make):
@@ -91,8 +91,13 @@ def test_a_request_that_prefills_whole_gets_a_full_pass(make):
     assert taken(sched) == 2000
 
 
-def test_the_least_budget_is_a_chunk(make):
-    assert make("1,1000")[0].pass_budget.lo == 64
+def test_the_least_budget_moves_every_prompt_on(make):
+    """DeepSeek-V4.1's last forward takes up to 128 rows below where it resumes."""
+    sched, _ = make("1,1000", min_final_prefill_rows=128, pool_entries={"state": 8})
+    ask(sched, 1000, has_per_req_cache=True)
+    for _ in range(9):
+        sched.schedule()
+    assert sched.running and not sched.running[0].is_partial_prefill
 
 
 @pytest.mark.parametrize(
