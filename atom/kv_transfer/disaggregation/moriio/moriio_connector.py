@@ -1711,7 +1711,8 @@ class MoRIIOConnector(KVConnectorBase):
 
         Runs on the worker thread from ``get_finished``, which the engine keeps
         calling while finished prefills hold deferred blocks, so a request is
-        served even when no batch is running.
+        served even when no batch is running. ``MoRIIOFabricConnector`` runs
+        it on its producer write thread instead.
         """
         while True:
             try:

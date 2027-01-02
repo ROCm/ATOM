@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
+import threading
 import time
 from collections import deque
 from typing import Any, NamedTuple
@@ -51,6 +53,12 @@ if _MORIIO_AVAILABLE:
     from atom.utils.mori_fabric import wrap_device_ptr
 
 logger = logging.getLogger("atom")
+
+# Producer write thread: how long it waits for the next WRITE_REQ while pushes
+# or handshakes are in flight (their poll interval) and while none is (which
+# also bounds how long `close` waits for an idle thread).
+_WRITE_POLL_BUSY_S = 0.0005
+_WRITE_POLL_IDLE_S = 0.05
 
 
 class _FabricTransferStats(NamedTuple):
@@ -96,6 +104,11 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         # event recorded on the runner's compute stream so an in-flight forward
         # of a freed block or STATE slot finishes before the producer pushes.
         self._gated_recvs: deque[tuple[Any, list[tuple[ReqId, ReqMeta]]]] = deque()
+        # Producer: the thread serving WRITE_REQs (`_serve_writes`), and the
+        # error it stopped on, raised by the next `get_finished`.
+        self._write_thread: threading.Thread | None = None
+        self._write_thread_stop = threading.Event()
+        self._write_thread_error: BaseException | None = None
 
     def _create_backend(self, kv_transfer_config: dict) -> None:
         # FABRIC only, never RDMA next to it: mori would pick RDMA for any peer
@@ -222,7 +235,39 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             page_desc=desc,
             page_offsets=self._page_offsets,
         )
+        if self.is_producer:
+            self._write_thread = threading.Thread(
+                target=self._serve_writes,
+                args=(self._cuda_device,),
+                daemon=True,
+                name="moriio-write-worker",
+            )
+            self._write_thread.start()
         self._start_handshake_listener(metadata)
+
+    def _serve_writes(self, device: int) -> None:
+        """Producer write thread: take each WRITE_REQ as it arrives and run
+        `_service_write_requests`, which the base connector runs from
+        `get_finished` on the worker loop, so building, posting and polling
+        pushes and sending WRITE_DONE stay out of the step and the DP
+        `_sync_dp_state` after it. From here on this thread alone touches the
+        pending and sending pushes and the wrapper's ZMQ sockets."""
+        try:
+            torch.cuda.set_device(device)
+            while not self._write_thread_stop.is_set():
+                busy = self._pending_writes or self._sending_writes
+                try:
+                    request = self._write_requests.get(
+                        timeout=_WRITE_POLL_BUSY_S if busy else _WRITE_POLL_IDLE_S
+                    )
+                except queue.Empty:
+                    request = None
+                if request is not None and self._is_valid_write_request(request):
+                    self._accept_write_request(request)
+                self._service_write_requests()
+        except BaseException as exc:
+            logger.exception("MoRIIO fabric write thread stopped on an error")
+            self._write_thread_error = exc
 
     def _registered_cuda_device(self) -> int:
         if self._cuda_device is None:
@@ -260,14 +305,21 @@ class MoRIIOFabricConnector(MoRIIOConnector):
                 self._request_write(req_id, meta)
 
     def get_finished(self) -> KVConnectorOutput:
-        if not self.is_producer:
-            self._start_gated_recvs()
+        if self.is_producer:
+            # `_serve_writes` serves the pushes; report the finished ones.
+            if self._write_thread_error is not None:
+                raise RuntimeError(
+                    "the MoRIIO fabric write thread stopped"
+                ) from self._write_thread_error
+            with self._done_sending_lock:
+                done_sending, self.done_sending = self.done_sending, set()
+            return KVConnectorOutput(finished_sending=done_sending)
+        self._start_gated_recvs()
         output = super().get_finished()
-        if not self.is_producer:
-            for req_id in output.finished_recving:
-                self.request_id_to_transfer_id.pop(req_id, None)
-            for req_id in output.failed_recving:
-                self.request_id_to_transfer_id.pop(req_id, None)
+        for req_id in output.finished_recving:
+            self.request_id_to_transfer_id.pop(req_id, None)
+        for req_id in output.failed_recving:
+            self.request_id_to_transfer_id.pop(req_id, None)
         return output
 
     def _rejects_write_request(
@@ -604,7 +656,11 @@ class MoRIIOFabricConnector(MoRIIOConnector):
 
     def close(self) -> None:
         """Synchronize GPU work and release fabric sessions and registrations
-        before the KV pool's ``fabric_free`` runs on teardown."""
+        before the KV pool's ``fabric_free`` runs on teardown, once the write
+        thread has finished its pass."""
+        if self._write_thread is not None:
+            self._write_thread_stop.set()
+            self._write_thread.join()
         self._gated_recvs.clear()
         self._handshake_executor.shutdown(wait=True, cancel_futures=True)
         if self._cuda_device is not None:

@@ -1508,5 +1508,152 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
         )
 
 
+class FabricProducerWriteThreadTest(unittest.TestCase):
+    """The producer serves WRITE_REQs on its write thread, not in `get_finished`."""
+
+    def make_producer(self):
+        kv_cfg = {
+            "kv_connector": "moriio",
+            "moriio_backend": "fabric",
+            "kv_role": "kv_producer",
+            "handshake_port": 7400,
+        }
+        conn, wrapper = build_worker(self, make_config(kv_cfg))
+        view = SimpleNamespace(device=SimpleNamespace(type="cuda", index=3))
+        page = PageRegion(
+            region=KVTransferRegion(0x1040, 128, 16, semantic_role="k"), view=view
+        )
+        slot = KVTransferRegion(0x1200, 200, 50, semantic_role="state")
+        tt = KVTransferTensors(pages=[page], slot_regions=[slot])
+        self.bound, self.sent, self.wrote = [], [], []
+        self.settled = threading.Event()
+        status = SimpleNamespace(Succeeded=self.settled.is_set, Failed=lambda: False)
+        wrapper.write_remote_data_status.side_effect = lambda *args: (
+            self.wrote.append(threading.current_thread().name) or status
+        )
+        wrapper.send_message.side_effect = lambda frames, host, port: (
+            self.sent.append((threading.current_thread().name, frames))
+        )
+        set_device = mock.patch.object(
+            torch.cuda, "set_device", side_effect=self.bound.append
+        )
+        set_device.start()
+        self.addCleanup(set_device.stop)
+        with mock.patch.object(fabric_connector, "wrap_device_ptr", create=True):
+            conn.register_kv_caches({}, transfer_tensors=tt, num_blocks=8)
+        self.addCleanup(conn._write_thread_stop.set)
+        conn._get_or_build_page_session = lambda eid: (
+            "pool",
+            list(conn._page_regions),
+            list(conn._page_offsets),
+        )
+        return conn
+
+    @staticmethod
+    def write_req(transfer_id: int) -> dict:
+        return {
+            "transfer_id": transfer_id,
+            "decode_req_id": f"d{transfer_id}",
+            "decode_host": "10.0.0.1",
+            "decode_handshake_port": 7300,
+            "decode_tp_size": 8,
+            "dst_block_ids": [3],
+            "src_block_ids": [2],
+            "src_slot_index": 1,
+            "dst_slot_index": 2,
+            "deadline": time.time() + 60,
+        }
+
+    def wait_for(self, cond) -> None:
+        start = time.monotonic()
+        while not cond():
+            self.assertLess(time.monotonic() - start, 2.0)
+            time.sleep(0.001)
+
+    def test_push_runs_on_the_write_thread_and_get_finished_only_reports(self):
+        # Idle waits last 5 s, so a push that starts and settles within 2 s
+        # was woken by the WRITE_REQ, then polled (handshake, then the posted
+        # push) at the busy interval.
+        with mock.patch.object(fabric_connector, "_WRITE_POLL_IDLE_S", 5.0):
+            conn = self.make_producer()
+            served_on = []
+            serve = conn._service_write_requests
+
+            def spy():
+                served_on.append(threading.current_thread().name)
+                serve()
+
+            conn._service_write_requests = spy
+            entered, shaken = threading.Event(), threading.Event()
+            conn._execute_handshake = lambda *args: (
+                entered.set() or shaken.wait() and set()
+            )
+            with self.assertLogs("atom", "ERROR") as logs:
+                conn._write_requests.put({"transfer_id": 4})
+                self.wait_for(lambda: logs.output)
+            self.assertIn("malformed WRITE_REQ", logs.output[0])
+            conn._write_requests.put(self.write_req(5))
+            self.wait_for(entered.is_set)
+            time.sleep(0.1)  # the pass ends while the handshake still runs
+            shaken.set()
+            self.wait_for(lambda: self.wrote)
+            self.settled.set()
+            self.wait_for(lambda: self.sent)
+        self.assertEqual(self.bound, [3])
+        self.assertTrue(conn._write_thread.daemon)
+        self.assertEqual(self.wrote, ["moriio-write-worker"])
+        name, frames = self.sent[0]
+        self.assertEqual(
+            (name, frames[0]), ("moriio-write-worker", MoRIIOConstants.WRITE_DONE)
+        )
+        self.assertEqual(conn.get_finished().finished_sending, {5})
+        self.assertEqual(conn.get_finished().finished_sending, set())
+        self.assertEqual(set(served_on), {"moriio-write-worker"})
+
+    def test_get_finished_raises_once_the_write_thread_failed(self):
+        conn = self.make_producer()
+        with (
+            mock.patch.object(
+                conn, "_forget_finished_writes", side_effect=KeyError("boom")
+            ),
+            self.assertLogs("atom", "ERROR"),
+        ):
+            conn._write_thread.join(timeout=5)
+        self.assertFalse(conn._write_thread.is_alive())
+        with self.assertRaisesRegex(RuntimeError, "write thread stopped") as ctx:
+            conn.get_finished()
+        self.assertIsInstance(ctx.exception.__cause__, KeyError)
+
+    def test_close_stops_the_thread_before_tearing_down_and_consumer_has_none(self):
+        conn = self.make_producer()
+        thread = conn._write_thread
+        alive_at = []
+        conn.moriio_wrapper.deregister_local_buffers.side_effect = lambda: (
+            alive_at.append(thread.is_alive())
+        )
+        with mock.patch.object(torch.cuda, "synchronize"):
+            closer = threading.Thread(target=conn.close, daemon=True)
+            closer.start()
+            closer.join(timeout=5)
+        self.assertFalse(closer.is_alive())
+        self.assertEqual(alive_at, [False])
+
+        kv_cfg = {
+            "kv_connector": "moriio",
+            "moriio_backend": "fabric",
+            "kv_role": "kv_consumer",
+            "moriio_mode": "write",
+        }
+        consumer, _ = build_worker(self, make_config(kv_cfg))
+        view = SimpleNamespace(device=SimpleNamespace(type="cuda", index=0))
+        page = PageRegion(
+            region=KVTransferRegion(0x1040, 128, 16, semantic_role="k"), view=view
+        )
+        consumer.register_kv_caches(
+            {}, transfer_tensors=KVTransferTensors(pages=[page]), num_blocks=8
+        )
+        self.assertIsNone(consumer._write_thread)
+
+
 if __name__ == "__main__":
     unittest.main()
