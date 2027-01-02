@@ -2905,8 +2905,8 @@ class BlockManager:
 
     def cancel_state_load(self, seq: Sequence) -> bool:
         """Withdraw a load requested this pass, before anything was issued.
-        Only legal before `take_state_loads` handed it over; afterwards the
-        bytes are on their way and the slot must be held. The boundary is
+        Only legal before `take_state_loads` or `take_state_loads_of` handed it
+        over; afterwards the bytes are on their way and the slot must be held. The boundary is
         disowned exactly as `allocate` would have -- including privatising the
         claimed prefix (finding #2) so the recompute cannot tear a shared
         decode.
@@ -3148,6 +3148,13 @@ class BlockManager:
             return []
         out, self._state_loads = self._state_loads, []
         return out
+
+    def take_state_loads_of(self, req_ids: set) -> list[tuple]:
+        """`take_state_loads` for the requests `req_ids` alone, whose KV legs
+        leave in the metadata being built."""
+        taken = [entry for entry in self._state_loads if entry[0] in req_ids]
+        self._state_loads = [e for e in self._state_loads if e[0] not in req_ids]
+        return taken
 
     def _chain_parent_hash(self, seq: Sequence, start: int) -> int | None:
         """Return the chained hash of block ``start - 1``, or ``None`` on a gap.
