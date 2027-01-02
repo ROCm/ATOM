@@ -11,15 +11,23 @@ held for ``interval`` steps, or the decode batch is starved below
 what a step computes, only the composition of the batch.
 
 The stock constants are 96/7/1 (the released Muse Spark TP4 + EP4 configuration).
-``ADMISSION_LIMITS_BY_MAX_NUM_SEQS`` can pin explicit constants for a
-serving concurrency point; any point without an entry falls back to the stock
-constants.  These are hardcoded defaults: no environment variable selects
-them.
+``ADMISSION_LIMIT_TIERS`` scales them by the serving concurrency point
+(``max_num_seqs``), in ascending bounds:
+  - ``<= 12``: interval 104, decode floor 6;
+  - ``13``: 108 / 7;
+  - ``14..16``: the stock 96 / 7 (for p90 interactivity);
+  - ``17..30``: 76 / 10;
+  - ``31..36``: 68 / 10;
+  - ``37..48``: 48 / 14;
+  - ``49`` and up: 36 / 16.
+Higher concurrency relaxes the interval and raises the decode floor so waiting
+prefills are not starved.  These are hardcoded defaults: no environment
+variable selects them.
 
 ``STREAM_INTERVAL`` is the chunk-coalescing threshold of Muse Spark's OpenAI
 streams; the API server hands it to a stream's collector only when
-``is_muse_spark`` says the served model is Muse Spark, every other model
-publishes each delta at once.
+``atom.config.is_muse_spark_hf`` says the served model is Muse Spark, every
+other model publishes each delta at once.
 """
 
 from dataclasses import dataclass, field
@@ -41,41 +49,38 @@ TINY_RESUME_TOKENS = 512
 # Muse Spark's OpenAI streams: once an unpublished chunk has buffered this
 # many token ids it is flushed to the client (the first token, a chunk without
 # tokens and the last chunk are sent at once; a stream that goes quiet is
-# flushed by the collector's idle timer).
-STREAM_INTERVAL = 20
+# flushed by the collector's idle timer).  Raised from 20 to 60 to coalesce
+# the detokenizer/serializer work on the scheduler thread without changing the
+# served token stream or the SA `full_response_itl` measurement.
+STREAM_INTERVAL = 60
 
 
-def is_muse_spark(hf_config) -> bool:
-    """Muse Spark by architecture or model type, on the wrapper or its text config."""
-    for candidate in (hf_config, getattr(hf_config, "text_config", None)):
-        if candidate is None:
-            continue
-        architectures = getattr(candidate, "architectures", None) or ()
-        if any("musespark" in str(arch).lower() for arch in architectures):
-            return True
-        if (
-            str(getattr(candidate, "model_type", "") or "")
-            .lower()
-            .startswith("muse_spark")
-        ):
-            return True
-    return False
-
-
-# Per-concurrency admission point: max_num_seqs -> (interval, min_decoding).
-# 28 and 40 are listed at the stock constants so the decision is explicit;
-# any point without an entry falls back to the stock constants.
-ADMISSION_LIMITS_BY_MAX_NUM_SEQS = {
-    28: (STOCK_INTERVAL, STOCK_MIN_DECODING),
-    40: (STOCK_INTERVAL, STOCK_MIN_DECODING),
-}
+# Per-concurrency admission tiers: (max_num_seqs upper bound, (interval,
+# min_decoding)), in ascending order; None is the open-ended last tier.
+# ``<= 12`` runs a longer 104-step decode interval with a lower 6 decode
+# floor; 13 runs 108/7; 14..16 keeps the tight 96/7/1 point for p90
+# interactivity; 17..30, 31..36 and 37..48 relax the interval and raise the
+# decode floor so waiting prefills are not starved; 49 and up runs the high
+# concurrency point.
+ADMISSION_LIMIT_TIERS = (
+    (12, (104, 6)),
+    (13, (108, 7)),
+    (16, (96, 7)),
+    (30, (76, 10)),
+    (36, (68, 10)),
+    (48, (48, 14)),
+    (None, (36, 16)),
+)
 
 
 def admission_limits(max_num_seqs):
-    """Return ``(interval, min_decoding)`` for a serving concurrency point."""
-    return ADMISSION_LIMITS_BY_MAX_NUM_SEQS.get(
-        int(max_num_seqs), (STOCK_INTERVAL, STOCK_MIN_DECODING)
-    )
+    """Return ``(interval, min_decoding)`` for a serving concurrency point
+    (``max_num_seqs``)."""
+    point = int(max_num_seqs)
+    for upper, limits in ADMISSION_LIMIT_TIERS:
+        if upper is None or point <= upper:
+            return limits
+    raise AssertionError("ADMISSION_LIMIT_TIERS must end with an open tier")
 
 
 @dataclass

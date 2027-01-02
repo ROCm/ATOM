@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, replace
 from math import ceil
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -44,13 +44,37 @@ _WINDOW_OFFLOAD_ONLY = frozenset({"DFlash2DraftModel"})
 logger = logging.getLogger("atom")
 
 
-#: Ring entries a kept draft window holds past what a reader takes on either
-#: side of a P/D pair (`draft_window`), so a P/D producer takes the prompt-end
-#: anchor checkpoint from the forward that runs past it to the prompt's end
-#: instead of cutting the prefill onto the anchor and running the tail as a
-#: forward of its own (`BlockManager.late_anchor_tokens`). P and D derive the
-#: same ring geometry from it; other servers keep the plain ring.
+@runtime_checkable
+class DraftAuxWindowTarget(Protocol):
+    """A model target whose aux-tap writes filter rows by the draft's window
+    ring (`DSparkProposer._bind_kv_writers`): at draft load it is handed the
+    runner's ``draft_ring_slots`` buffer, one ring slot per target row (-1
+    outside the draft's window)."""
+
+    def bind_draft_window_aux(self, ring_slots: Any) -> None: ...
+
+
+#: How many tokens past the prompt-end anchor a late anchor must cover: the
+#: chunk grid (the Store's 256-token chunk, or the hash block) leaves a tail
+#: of at most that many tokens behind the anchor.
+LATE_ANCHOR_TOKENS = 256
+
+#: Largest ring entry count past what a reader takes for the M3.1 P/D pair
+#: (128-token blocks, 2 extra entries -> 370 tokens); kept as the floor for
+#: the computed extra blocks.
 LATE_ANCHOR_BLOCKS = 2
+
+
+def late_anchor_blocks(window: DraftWindow) -> int:
+    """Ring entries past what a reader takes so `late_anchor_tokens` covers
+    `LATE_ANCHOR_TOKENS` at this window's block size and geometry."""
+    need = (
+        LATE_ANCHOR_TOKENS
+        + window.read_back_tokens
+        + window.lookahead
+        - window.ring_tokens
+    )
+    return max(LATE_ANCHOR_BLOCKS, -(-need // window.block_size))
 
 
 @dataclass(frozen=True)
@@ -62,8 +86,9 @@ class DraftWindow:
     lookahead: int  # rows past the anchor a step writes (block, verify)
     block_size: int  # tokens per ring entry, the scheduler's block
     by_default: bool = False  # kept as state unless `draft_window_state` is False
-    # Entries past what a reader takes: `LATE_ANCHOR_BLOCKS` for a kept ring
-    # on a P/D pair, 0 elsewhere (`draft_window`).
+    # Entries past what a reader takes (`late_anchor_blocks`), so a forward
+    # ending past a prompt-end anchor still leaves the rows a resume reads
+    # whole in the ring (`BlockManager.late_anchor_tokens`).
     extra_blocks: int = 0
 
     @property
@@ -186,11 +211,16 @@ def windowed_draft(config: Any) -> DraftWindow | None:
         return None
     # The draft's architecture is the gate: every one in the table is DSpark.
     draft = spec.draft_model_hf_config
-    architectures = getattr(draft, "architectures", None) or ()
+    if draft is None:
+        return None
+    architectures = draft.architectures or ()
     arch = architectures[0] if architectures else None
     page = _WINDOW_READ_PAGES.get(arch)
+    if page is None:
+        return None
+    # HF draft configs declare `sliding_window` only when their model has one.
     window = int(getattr(draft, "sliding_window", None) or 0)
-    if page is None or window <= 0:
+    if window <= 0:
         return None
     return DraftWindow(
         window=window,
@@ -199,6 +229,49 @@ def windowed_draft(config: Any) -> DraftWindow | None:
         block_size=int(config.kv_cache_block_size),
         by_default=arch in _WINDOW_STATE_DEFAULT,
     )
+
+
+def prefill_ring_filter_ok(fc: Any, config: Any) -> bool:
+    """Whether a pure-prefill step may filter its rows to the draft's ring
+    slots: not a graph, draft, dummy or mixed step, and outside DP attention,
+    data/pipeline/context parallel and TBO, where every TP rank stages the same
+    ``draft_ring_slots`` batch mirror."""
+    ctx = fc.context
+    if ctx is None or not ctx.is_prefill:
+        return False
+    if ctx.is_draft or ctx.is_dummy_run:
+        return False
+    if fc.in_hipgraph or fc.tr_graph is not None:
+        return False
+    meta = fc.attn_metadata
+    if meta is None or isinstance(meta, dict) or meta.is_mixed:
+        return False
+    if config.enable_dp_attention:
+        return False
+    if config.parallel_config.data_parallel_size > 1:
+        return False
+    return not (
+        config.pipeline_parallel_size != 1
+        or config.prefill_context_parallel_size != 1
+        or config.decode_context_parallel_size != 1
+        or config.enable_tbo
+        or config.enable_tbo_decode
+    )
+
+
+def _draft_arch(config: Any) -> str:
+    return config.speculative_config.draft_model_hf_config.architectures[0]
+
+
+def _late_anchor_tokens_of(window: DraftWindow, config: Any) -> int:
+    """A kept ring's late window where the server files the anchor: every
+    server for an offload-only ring (Muse Spark's DFlash2), only a P/D
+    producer for the other windowed drafts."""
+    if _draft_arch(config) in _WINDOW_OFFLOAD_ONLY:
+        return window.late_anchor_tokens
+    from atom.kv_transfer.disaggregation.pd_producer import pd_roles
+
+    return window.late_anchor_tokens if pd_roles(config).producer else 0
 
 
 def draft_window(config: Any) -> DraftWindow | None:
@@ -221,10 +294,16 @@ def draft_window(config: Any) -> DraftWindow | None:
         )
     if not state:
         return None
-    # The late anchor's blocks on both sides of a P/D pair (any P/D transport,
-    # whatever its role), so their ring geometry agrees; only the producer
-    # files the anchor (`state_rebuild`). A standalone or offload-only server
-    # keeps the plain ring.
+    arch = _draft_arch(config)
+    # The offload-only drafts (Muse Spark's DFlash2) file their late prompt-end
+    # anchor on every server whose offload tier (or local cache) keeps their
+    # ring, standalone included, so their extra blocks scale with the block
+    # size to cover `LATE_ANCHOR_TOKENS`. The other windowed drafts (MiniMax-
+    # M3.1's) keep `LATE_ANCHOR_BLOCKS` on both sides of a P/D pair (any P/D
+    # transport, whatever its role), so their ring geometry agrees with main;
+    # only a producer files the anchor (`Config.late_anchor_tokens`).
+    if arch in _WINDOW_OFFLOAD_ONLY:
+        return replace(window, extra_blocks=late_anchor_blocks(window))
     from atom.kv_transfer.disaggregation.pd_producer import pd_roles
 
     roles = pd_roles(config)
@@ -233,33 +312,37 @@ def draft_window(config: Any) -> DraftWindow | None:
     return replace(window, extra_blocks=LATE_ANCHOR_BLOCKS)
 
 
+def late_anchor_tokens(config: Any) -> int:
+    """How far past a prompt-end anchor a forward may run with the ring still
+    holding every row a resume from the anchor reads: the one value
+    `Config.late_anchor_tokens` stores for `BlockManager` and the runner.
+
+    0 where the draft window is not kept, and for a P/D pair's consumer (only
+    the producer files the anchor). A draft whose ring is only the offload
+    tier's (Muse Spark's DFlash2) files the anchor on every kept ring,
+    standalone or offload-only.
+    """
+    window = draft_window(config)
+    if window is None:
+        return 0
+    return _late_anchor_tokens_of(window, config)
+
+
 def state_rebuild(config: Any) -> StateRebuild | None:
     """How a prefill rebuilds the ring on a fresh slot, for a config that keeps
     it (`per_request_state.state_rebuild`): it holds the last `ring_tokens`
     positions, and a resume from a checkpoint needs the draft's `window` rows
     back (`resume_read_tokens`); its reads reach `read_back_tokens` back, the
-    window less one rounded up to the read page, which `late_anchor_tokens`
-    keeps. Late anchors are filed only by a P/D producer (the
-    prompt-end cut they save is a forward of the prefill server's pipeline),
-    so only there `late_anchor_tokens` is the window's late window; 0
-    elsewhere, where every prefill is cut onto its anchor.
+    window less one rounded up to the read page.
 
     None for a draft in `_WINDOW_OFFLOAD_ONLY`: its ring keeps the
     checkpoint-image resume path rather than the joint-boundary rebuild."""
-    from atom.kv_transfer.disaggregation.pd_producer import pd_roles
-
     window = draft_window(config)
-    if window is None:
-        return None
-    arch = config.speculative_config.draft_model_hf_config.architectures[0]
-    if arch in _WINDOW_OFFLOAD_ONLY:
+    if window is None or _draft_arch(config) in _WINDOW_OFFLOAD_ONLY:
         return None
     return StateRebuild(
         tokens=window.ring_tokens,
         resume_read_tokens=window.window,
-        late_anchor_tokens=(
-            window.late_anchor_tokens if pd_roles(config).producer else 0
-        ),
     )
 
 
@@ -306,7 +389,7 @@ def draft_window_refusal(config: Any) -> str | None:
         KVConnectorFactory,
     )
 
-    arch = config.speculative_config.draft_model_hf_config.architectures[0]
+    arch = _draft_arch(config)
     leaves = KVConnectorFactory.leaf_connectors(config)
     if arch in _WINDOW_OFFLOAD_ONLY:
         if leaves is None:
@@ -365,9 +448,13 @@ def draft_window_refusal(config: Any) -> str | None:
 
 
 __all__ = [
+    "DraftAuxWindowTarget",
     "DraftWindow",
     "draft_window",
     "draft_window_refusal",
+    "late_anchor_blocks",
+    "late_anchor_tokens",
+    "prefill_ring_filter_ok",
     "ring_checkpoint_interval",
     "state_rebuild",
     "windowed_draft",

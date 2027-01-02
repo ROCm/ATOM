@@ -16,7 +16,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import queue
-import threading
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
@@ -38,6 +37,10 @@ from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
 from atom.kv_transfer.offload.kv_store import pool as pool_mod
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store.async_lookup import DaemonExecutor
+from atom.kv_transfer.offload.mooncake_store.deferred_remover import (
+    DeferredRemover,
+    store_code_outcome,
+)
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
     MooncakeStoreOffloadScheduler,
     monotonic_clock_id,
@@ -45,13 +48,13 @@ from atom.kv_transfer.offload.mooncake_store.scheduler import (
 from atom.kv_transfer.offload.mooncake_store.superseded_images import (
     StateProbeId,
     SupersededImages,
+    store_drop_superseded_enabled,
 )
 from atom.kv_transfer.offload.mooncake_store.worker import (
     MooncakeStoreOffloadConnector,
 )
 from atom.model_engine.prefix_hash import chained_block_hashes
 from atom.model_engine.state_offload import state_tier_chunk_tokens
-from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -61,7 +64,7 @@ STATE_LANES = 2
 LANE_WAIT_S = 30.0
 _HASH_MASK = (1 << 64) - 1
 # ATOM_STORE_STATE_DROP_SUPERSEDED: hashes a worker queues while a remove batch
-# is out.
+# is out (the rest are left to the Store's eviction).
 _REMOVE_QUEUE_CAP = 4096
 
 
@@ -429,32 +432,31 @@ class MooncakeStoreStateConnector(
         self._probe_queue: list[StateProbeId] = []
         self._touch_inflight: tuple[list, Future] | None = None
         self._probed_last = True  # the kind of the last batch (`_send_touches`)
-        # ATOM_STORE_STATE_DROP_SUPERSEDED: one remove batch at a time on its
-        # own thread (touches never wait behind it); hashes asked while one is
-        # out ride the next, up to `_REMOVE_QUEUE_CAP` (the rest are left to
-        # the Store's eviction). One still inside the Store keeps the client
-        # open (`_stop_client_users`).
-        # Started on the first removal: most workers never remove anything.
-        self._remove_executor: DaemonExecutor | None = None
-        self._removes_closed = False
-        # Guards the queue and the batch out: a finished batch sends the next
-        # from the remove thread, so an idle engine still drains the queue.
-        self._remove_lock = threading.Lock()
-        self._remove_queue: dict[int, None] = {}
-        self._remove_inflight: Future | None = None
-        self.state_images_removed = 0
-        self.state_image_removes_refused = 0
-        self.state_image_removes_leased = 0  # those refused for a read lease
-        self.state_image_removes_dropped = 0
-        self._warned_remove_failure = False
+        # ATOM_STORE_STATE_DROP_SUPERSEDED: one non-force remove batch at a time
+        # on a daemon thread of its own (touches never wait behind it); a refusal
+        # (a reader's lease, -706) is retried after 13 s, twice, and a live
+        # generation stops a batch out from removing an image stored or touched
+        # again. One still inside the Store keeps the client open
+        # (`_stop_client_users`). Started on the first removal: most workers
+        # never remove anything.
+        self._remover = DeferredRemover(
+            self._state_remove_batch,
+            executor=lambda: DaemonExecutor("state-remove"),
+            on_done=self._note_removes,
+            warn_failed=(
+                "Mooncake Store state tier: removing superseded state images "
+                "failed; they are left to the Store's eviction"
+            ),
+            warn_no_thread=(
+                "Mooncake Store state tier: no thread for state-image removals; "
+                "superseded images are left to the Store's eviction from now on"
+            ),
+            queue_cap=_REMOVE_QUEUE_CAP,
+        )
 
     def close(self) -> None:
         self._touch_executor.shutdown()
-        with self._remove_lock:
-            self._removes_closed = True
-            executor = self._remove_executor
-        if executor is not None:
-            executor.shutdown()
+        self._remover.close()
         super().close()
 
     def _state_transfer_deadline(self, metadata) -> float:
@@ -475,18 +477,20 @@ class MooncakeStoreStateConnector(
     def _maybe_log_store_stats(self) -> None:
         logged_at = self._next_stats_log_at
         super()._maybe_log_store_stats()
+        remover = self._remover
         removes = (
-            self.state_images_removed,
-            self.state_image_removes_refused,
-            self.state_image_removes_dropped,
-            self.state_image_removes_leased,
+            remover.removed,
+            remover.refused,
+            remover.dropped,
+            remover.leased,
+            remover.retried,
         )
         # On the base's cadence, as a line of its own, once any is non-zero.
         if self._next_stats_log_at != logged_at and any(removes):
             logger.info(
                 "[OFFLOAD-STORE-STATS] rank=%s state_images_removed=%d "
                 "state_image_removes_refused=%d state_image_removes_dropped=%d "
-                "state_image_removes_leased=%d",
+                "state_image_removes_leased=%d state_image_removes_retried=%d",
                 self._rank,
                 *removes,
             )
@@ -495,7 +499,7 @@ class MooncakeStoreStateConnector(
         # A batch of touches or questions, or the remove batch, still inside the
         # Store keeps the client open.
         inflight = self._touch_inflight
-        remove = self._remove_inflight
+        remove = self._remover.inflight
         return (inflight is None or inflight[1].done()) and (
             remove is None or remove.done()
         )
@@ -526,7 +530,7 @@ class MooncakeStoreStateConnector(
         policy's questions (`StateProbeId`) have a queue of their own and go in
         one `probe`; touches and questions take turns (`_send_touches`)."""
         self._remove_states(metadata)
-        touches = getattr(metadata, "state_touches", None)
+        touches = metadata.state_touches
         if not touches or self._state_tier is None:
             super()._touch_states(metadata)
             return
@@ -543,78 +547,39 @@ class MooncakeStoreStateConnector(
                 queue.append(touch)
         self._send_touches()
 
+    def _state_remove_batch(self, batch):
+        codes = self._state_tier.codec.remove_many(
+            [key for key, _value, _generation in batch]
+        )
+        return [store_code_outcome(code) for code in codes]
+
     def _remove_states(self, metadata) -> None:
         """The step's superseded images, queued for the remove thread: a Store
         remove is a master round trip with no timeout. Best effort; a refusal
-        or failure leaves the image to the Store's eviction."""
-        removes = metadata.state_removes
-        stores = metadata.state_stores
-        if self._state_tier is None or not (removes or self._remove_queue):
+        is retried after the read lease expires (bounded), and a failure leaves
+        the image to the Store's eviction."""
+        if self._state_tier is None:
             return
-        with self._remove_lock:
-            for h in removes:
-                if len(self._remove_queue) >= _REMOVE_QUEUE_CAP:
-                    self.state_image_removes_dropped += 1
-                else:
-                    self._remove_queue[int(h)] = None
-            # An image this step stores again is live: its queued removal
-            # must not run after the new put.
-            for op, _units in stores:
-                self._remove_queue.pop(op.prefix_hash, None)
+        remover = self._remover
+        removes = metadata.state_removes
+        if not removes and not remover.has_pending():
+            return
+        enqueues = [(h, None) for h in removes]
+        cancels = [op.prefix_hash for op, _units in metadata.state_stores]
+        # A touched image is a live hit/restore: a refusal retry waits for it
+        # no longer.
+        cancels += [touch.prefix_hash for touch in metadata.state_touches]
+        # A load being dispatched for an image is a live resume too.
+        cancels += [load[1] for load in metadata.state_loads]
+        remover.submit(enqueues, cancels)
         self._send_removes()
 
     def _send_removes(self) -> None:
-        with self._remove_lock:
-            inflight = self._remove_inflight
-            if (inflight is not None and not inflight.done()) or not self._remove_queue:
-                return
-            if self._removes_closed:
-                return
-            batch = list(self._remove_queue)
-            self._remove_queue.clear()
-            try:
-                if self._remove_executor is None:
-                    self._remove_executor = DaemonExecutor("state-remove")
-                future = self._remove_executor.submit(
-                    self._state_tier.codec.remove_many, batch
-                )
-            except RuntimeError:
-                # The OS refused the thread (a thread or pids limit). Never
-                # out of the serving step: give removals up for good and
-                # leave superseded images to the Store's eviction.
-                self._removes_closed = True
-                logger.warning(
-                    "Mooncake Store state tier: no thread for state-image "
-                    "removals; superseded images are left to the Store's "
-                    "eviction from now on",
-                    exc_info=True,
-                )
-                return
-            if future is None:
-                return
-            self._remove_inflight = future
-        future.add_done_callback(self._note_removes)
+        self._remover.send()
 
     def _note_removes(self, future) -> None:
-        if future.cancelled():  # the tier closed before the batch ran
-            return
-        failure = future.exception()
-        # What queued behind this batch goes now, even with no further step.
-        self._send_removes()
-        if failure is None:
-            codes = future.result()
-            self.state_images_removed += sum(1 for code in codes if code == 0)
-            self.state_image_removes_refused += sum(1 for code in codes if code != 0)
-            self.state_image_removes_leased += codes.count(
-                store_client.OBJECT_HAS_LEASE
-            )
-        elif not self._warned_remove_failure:
-            self._warned_remove_failure = True
-            logger.warning(
-                "Mooncake Store state tier: removing superseded state images "
-                "failed; they are left to the Store's eviction",
-                exc_info=failure,
-            )
+        if self._remover.note(future):
+            self._send_removes()
 
     def _send_touches(self) -> None:
         if self._touch_inflight is not None:
@@ -700,6 +665,12 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     _state_dispatched_at: float | None = None
     # ATOM_STORE_STATE_DROP_SUPERSEDED's policy (`bind_block_manager`).
     _superseded: SupersededImages | None = None
+    # Grace before a superseded image is retired; Muse's hybrid scheduler
+    # overrides it with `muse_swa.SUPERSEDED_GRACE_S`.
+    _superseded_grace_s = 0.0
+
+    def _make_superseded_policy(self) -> SupersededImages:
+        return SupersededImages(grace_seconds=self._superseded_grace_s)
 
     def can_partially_deallocate_state(self, seq) -> bool:
         """A finished request's state slot is not a source of anything queued.
@@ -730,6 +701,11 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
 
     def enqueue_state_loads(self, loads) -> bool:
         self._stamp_state_dispatch(loads)
+        policy = self._superseded
+        if policy is not None and loads:
+            index = self._block_manager.state_offload
+            for load in loads:
+                policy.load_started(index, load[1])
         return super().enqueue_state_loads(loads)
 
     def enqueue_state_stores(self, stores) -> bool:
@@ -771,6 +747,8 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             self._renew_lone_images(meta)
         policy = self._superseded
         if policy is not None:
+            index = self._block_manager.state_offload
+            policy.drain_due(index)
             meta.state_removes = policy.take_removes()
             meta.state_touches += policy.take_probes()
         if meta.state_stores or meta.state_loads:
@@ -786,37 +764,25 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         coordinator = block_manager.paged_state_checkpoints
         index = block_manager.state_offload
         if (
-            envs.ATOM_STORE_STATE_DROP_SUPERSEDED
-            and index is not None
+            index is not None
             and index.can_store
+            and store_drop_superseded_enabled(
+                self._config, label="Mooncake Store state tier"
+            )
         ):
+            # A producer never loads: retention needs no `StoreImageProbe` (below).
+            self._superseded = index.retention = self._make_superseded_policy()
             dp_size = self._config.parallel_config.data_parallel_size
-            if dp_size > 1 and not envs.ATOM_DP_SESSION_AFFINITY:
-                # Every DP rank reads and writes the same image keys, and the
-                # policy sees only this engine's resumes: an image another
-                # rank resumes from would not count as shared. Session affinity
-                # leaves that to the images conversations share, and to
-                # conversations whose requests carry no session id.
-                logger.warning(
-                    "Mooncake Store state tier: ATOM_STORE_STATE_DROP_SUPERSEDED "
-                    "is off: %d DP ranks share the Store namespace, and the "
-                    "policy counts only this engine's resumes; "
-                    "ATOM_DP_SESSION_AFFINITY=1 turns it on",
+            if dp_size > 1:
+                logger.info(
+                    "Mooncake Store state tier: superseded state images are "
+                    "dropped over %d DP ranks; a conversation stays on one "
+                    "rank only if its requests carry X-Dynamo-Session-ID, "
+                    "X-Session-ID or X-Correlation-ID (`dp_session_id` over "
+                    "gRPC), and without one a turn may find its image removed, "
+                    "fail the load and recompute",
                     dp_size,
                 )
-            else:
-                # A producer never loads: retention needs no `StoreImageProbe` (below).
-                self._superseded = index.retention = SupersededImages()
-                if dp_size > 1:
-                    logger.info(
-                        "Mooncake Store state tier: superseded state images are "
-                        "dropped over %d DP ranks; a conversation stays on one "
-                        "rank only if its requests carry X-Dynamo-Session-ID, "
-                        "X-Session-ID or X-Correlation-ID (`dp_session_id` over "
-                        "gRPC), and without one a turn may find its image removed, "
-                        "fail the load and recompute",
-                        dp_size,
-                    )
         if coordinator is None or index is None or not index.can_load:
             return
         hbs = block_manager.hash_block_size
@@ -867,7 +833,8 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         policy = self._superseded
         for h in self._lookup_client.backend.take_found_images(str(seq.id)):
             if policy is None or h not in policy.retired:
-                # Adopted, not stored: no residency evidence for the
+                # Grace is cancelled on actual restore/load, not the lookup
+                # probe. Adopted, not stored: no residency evidence for the
                 # retention policy and no revival of a pending retirement.
                 self._block_manager.state_offload.note_stored(h, found=True)
         return matched

@@ -19,8 +19,10 @@ from types import SimpleNamespace
 import pytest
 from conftest import MockConfig, _MockHFConfig
 
-from atom.model_engine.muse_admission_policy import (
-    ADMISSION_LIMITS_BY_MAX_NUM_SEQS,
+from atom.config import is_muse_spark_hf
+from atom.model_engine.scheduler import Scheduler
+from atom.models.muse_spark.admission_policy import (
+    ADMISSION_LIMIT_TIERS,
     MAX_BYPASSES,
     MAX_CONSECUTIVE,
     STOCK_INTERVAL,
@@ -29,33 +31,56 @@ from atom.model_engine.muse_admission_policy import (
     TINY_RESUME_TOKENS,
     MuseAdmissionPolicy,
     admission_limits,
-    is_muse_spark,
 )
-from atom.model_engine.scheduler import Scheduler
 
 
 def test_constants_are_the_stock_admission_point():
     assert (STOCK_INTERVAL, STOCK_MIN_DECODING, MAX_CONSECUTIVE) == (96, 7, 1)
     assert MAX_BYPASSES == 8
     assert TINY_RESUME_TOKENS == 512
-    assert STREAM_INTERVAL == 20
+    assert STREAM_INTERVAL == 60
 
 
-def test_every_concurrency_point_uses_the_stock_constants():
-    for max_num_seqs in (1, 4, 14, 22, 28, 36, 40, 512):
-        assert admission_limits(max_num_seqs) == (96, 7)
+def test_concurrency_tiers_scale_the_admission_limits():
+    # The tiers match the serving concurrency points: <= 12 uses 104/6, 13 uses
+    # 108/7, <= 16 keeps 96/7, <= 30 uses 76/10, <= 36 uses 68/10, <= 48 uses
+    # 48/14, and > 48 uses 36/16.
+    expected = {
+        1: (104, 6),
+        4: (104, 6),
+        12: (104, 6),
+        13: (108, 7),
+        14: (96, 7),
+        16: (96, 7),
+        17: (76, 10),
+        22: (76, 10),
+        28: (76, 10),
+        30: (76, 10),
+        32: (68, 10),
+        36: (68, 10),
+        37: (48, 14),
+        40: (48, 14),
+        44: (48, 14),
+        48: (48, 14),
+        49: (36, 16),
+        56: (36, 16),
+        512: (36, 16),
+    }
+    for max_num_seqs, limits in expected.items():
+        assert admission_limits(max_num_seqs) == limits
         assert MuseAdmissionPolicy.for_max_num_seqs(max_num_seqs).limits == (
-            96,
-            7,
-            1,
+            *limits,
+            MAX_CONSECUTIVE,
         )
-    # The obsolete 36-entry 80/6 override is gone: 28 and 40 pin the stock
-    # point explicitly, and any other concurrency falls back to it.
-    assert set(ADMISSION_LIMITS_BY_MAX_NUM_SEQS) == {28, 40}
-    assert all(
-        limits == (STOCK_INTERVAL, STOCK_MIN_DECODING)
-        for limits in ADMISSION_LIMITS_BY_MAX_NUM_SEQS.values()
-    )
+    assert [upper for upper, _ in ADMISSION_LIMIT_TIERS] == [
+        12,
+        13,
+        16,
+        30,
+        36,
+        48,
+        None,
+    ]
 
 
 def test_initial_policy_allows_a_waiting_prefill():
@@ -87,7 +112,7 @@ def test_initial_policy_allows_a_waiting_prefill():
     ],
 )
 def test_muse_spark_is_told_by_architecture_or_model_type(hf_config, expected):
-    assert is_muse_spark(hf_config) is expected
+    assert is_muse_spark_hf(hf_config) is expected
 
 
 def test_a_prefill_charges_the_interval_and_holds_the_next_one():
@@ -294,10 +319,20 @@ def test_note_fresh_admission_charges_only_the_passed_over_oldest():
 
 
 def test_scheduler_picks_the_policy_from_max_num_seqs():
-    for max_num_seqs in (4, 28, 36, 40):
+    for max_num_seqs, limits in (
+        (4, (104, 6, 1)),
+        (12, (104, 6, 1)),
+        (13, (108, 7, 1)),
+        (14, (96, 7, 1)),
+        (28, (76, 10, 1)),
+        (36, (68, 10, 1)),
+        (40, (48, 14, 1)),
+        (48, (48, 14, 1)),
+        (56, (36, 16, 1)),
+    ):
         scheduler = Scheduler(MockConfig(max_num_seqs=max_num_seqs))
         assert isinstance(scheduler.admission_policy, MuseAdmissionPolicy)
-        assert scheduler.admission_policy.limits == (96, 7, 1)
+        assert scheduler.admission_policy.limits == limits
 
 
 def test_scheduler_applies_the_policy_to_muse_models_only():

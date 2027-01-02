@@ -20,7 +20,7 @@ def _ensure_flydsl() -> None:
     """Import FlyDSL and its AITER helpers on first kernel build."""
     global _flydsl_ready, flyc, fx, kernel_signature
     global bld, rsrc, ptr_buf_tensor, llvm
-    global Float32, Int32, Int64, range_constexpr, T
+    global Float32, Int32, Int64, const_expr, range_constexpr, T
     if _flydsl_ready:
         return
     import flydsl.compiler as flyc
@@ -29,7 +29,7 @@ def _ensure_flydsl() -> None:
     from aiter.ops.flydsl.kernels.mega_moe_tp.common import bld, rsrc
     from aiter.ops.flydsl.kernels.tensor_shim import ptr_buf_tensor
     from flydsl._mlir.dialects import llvm
-    from flydsl.expr import Float32, Int32, Int64, range_constexpr
+    from flydsl.expr import Float32, Int32, Int64, const_expr, range_constexpr
     from flydsl.expr.typing import T
 
     _flydsl_ready = True
@@ -40,6 +40,11 @@ EXPERTS = 256
 TOPK = 8
 PER_LANE = EXPERTS // WAVE  # 4: lane l owns experts 4l .. 4l+3
 WAVES_PER_BLOCK = 4
+# Merged [pre_expert_proj | router hi | router lo] FP32 GEMM output layout (Muse Spark 4096-wide expert space).
+MERGED_HIDDEN = 4096
+MERGED_COLS = MERGED_HIDDEN + 2 * EXPERTS  # 4608
+MERGED_ROW_BYTES = MERGED_COLS * 4  # 18432 bytes
+_MERGED_HI_OFF = MERGED_HIDDEN * 4  # 16384 bytes; lo at +EXPERTS*4
 MULT = 0.17677669529663687  # output_multiplier (architecture constant of Muse-Spark)
 _NEG_MULT = -MULT
 _LOG2E = 1.4426950216293335  # fp32(log2 e), the constant Triton folds in
@@ -86,10 +91,19 @@ def _scalar_sigmoid(xv):
 
 
 @cache
-def build_g1_route_module(ks: int, wpb: int = WAVES_PER_BLOCK):
-    """``wpb`` rows a workgroup (one wave a row): the launch geometry, a tuning knob only."""
+def build_g1_route_module(ks: int, wpb: int = WAVES_PER_BLOCK, merged: bool = False):
+    """``wpb`` rows a workgroup (one wave a row): the launch geometry, a tuning knob only.
+
+    ``merged=True`` reads the single-row-strided FP32 merged GEMM output ``[rows, 4608]``
+    (hi at columns 4096..4351, lo at 4352..4607) instead of the split-K partials
+    ``[ks, rows, 512]``: one 16-byte load of hi and one of lo per lane, added directly in
+    place of the fixed-order split-K reduction (``ks`` is ignored; pass 1).
+    """
     _ensure_flydsl()
-    name = f"muse_g1_route_ks{ks}_w{wpb}_" + kernel_signature(e=EXPERTS, k=TOPK)
+    eff_ks = 1 if merged else ks
+    name = (
+        f"muse_g1_route_merged_w{wpb}_" if merged else f"muse_g1_route_ks{ks}_w{wpb}_"
+    ) + kernel_signature(e=EXPERTS, k=TOPK)
 
     @flyc.kernel(name=name, known_block_size=[WAVE * wpb, 1, 1])
     def route_kernel(
@@ -107,23 +121,37 @@ def build_g1_route_module(ks: int, wpb: int = WAVES_PER_BLOCK):
         lane = tid & Int32(WAVE - 1)
         row = fx.block_idx.x * Int32(wpb) + (tid >> Int32(6))
         if row < rows:
-            # the split-K partials of this lane's 4 experts: one 16-byte load per (K slice, hi|lo), all independent, summed in a fixed order
-            his, los = [], []
-            for k_ in range_constexpr(ks):
+            if const_expr(merged):
+                # this lane's 4 experts in the merged row: hi columns 4096..4351, lo 4352..4607
                 base = (
-                    (Int32(k_) * rows + row) * Int32(2 * EXPERTS)
-                    + lane * Int32(PER_LANE)
-                ) * Int32(4)
-                his.append(fx.Vector(bld(p_rs, base, 0, T.vec(4, T.f32))))
-                los.append(
-                    fx.Vector(bld(p_rs, base + Int32(EXPERTS * 4), 0, T.vec(4, T.f32)))
+                    row * Int32(MERGED_ROW_BYTES)
+                    + Int32(_MERGED_HI_OFF)
+                    + lane * Int32(PER_LANE * 4)
                 )
+                his = [fx.Vector(bld(p_rs, base, 0, T.vec(4, T.f32)))]
+                los = [
+                    fx.Vector(bld(p_rs, base + Int32(EXPERTS * 4), 0, T.vec(4, T.f32)))
+                ]
+            else:
+                # the split-K partials of this lane's 4 experts: one 16-byte load per (K slice, hi|lo), all independent, summed in a fixed order
+                his, los = [], []
+                for k_ in range_constexpr(ks):
+                    base = (
+                        (Int32(k_) * rows + row) * Int32(2 * EXPERTS)
+                        + lane * Int32(PER_LANE)
+                    ) * Int32(4)
+                    his.append(fx.Vector(bld(p_rs, base, 0, T.vec(4, T.f32))))
+                    los.append(
+                        fx.Vector(
+                            bld(p_rs, base + Int32(EXPERTS * 4), 0, T.vec(4, T.f32))
+                        )
+                    )
             vals, scs, ids = [], [], []
             for j in range_constexpr(PER_LANE):
                 e = lane * Int32(PER_LANE) + Int32(j)
                 hi = his[0][j]
                 lo = los[0][j]
-                for k_ in range_constexpr(1, ks):
+                for k_ in range_constexpr(1, eff_ks):
                     hi = hi + his[k_][j]
                     lo = lo + los[k_][j]
                 s = _scalar_sigmoid(hi + lo)

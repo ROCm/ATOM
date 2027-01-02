@@ -6,17 +6,17 @@
 
 The row-sharded prefill step of ``sp_prefill`` used to
 
-    gather the bf16 pre-expert projection [S,4096] -> [t,4096]            (bf16 all-gather)
+    gather the bf16 pre-expert projection [rows,4096] -> [tokens,4096]     (bf16 all-gather)
     pre-expert RMSNorm + top_k-fold row expansion -> slots [8t,4096] bf16  (fused norm + expand, 1.6 GB written)
     FusedMoE (top-1 over the 8t slots): quantize all 8t rows to MXFP4, sort, GEMM1, quantize, GEMM2 (zeroed 8t rows out)
     combine (read all 8t rows, 3/4 of them zero because the experts are on other ranks).
 
 Here, per layer:
 
-    norm + MXFP4 quantize the rank's own S rows (the quantizer is the one FusedMoE runs on the same rows),
+    norm + MXFP4 quantize the rank's own rows (the quantizer is the one FusedMoE runs on the same rows),
     ONE all-gather of [fp4 row | e8m0 scales | expert ids | routing scores] (2240 B/row instead of 8192 B + 64 B),
     aiter's ``fused_moe_prepare_stage2`` / ``fused_moe_run_stage2(per_slot=True)`` (prequantized A, top-8 routes over the
-    t gathered rows: no expansion, no 8t-row quantization, kernels and tuned config of the top-1 call via ``config_shape``),
+    tokens gathered rows: no expansion, no 8x-row quantization, kernels and tuned config of the top-1 call via ``config_shape``),
     a combine that skips the slots whose expert lives on another rank (OOB buffer loads return 0, no HBM traffic).
 
 Numerics: bit-identical to the previous path (same quantizer, same kernels; the skipped slots were exact zeros).
@@ -40,7 +40,7 @@ def _ensure_flydsl():
     helper locally instead of reading lazily bound module globals.
     """
     global _flydsl_ready, flyc, fx, bld, bst, lds_ld, lds_st, rsrc, _run_compiled
-    global gpu, range_constexpr, fmath, Int32, Int64, T
+    global const_expr, gpu, range_constexpr, fmath, Int32, Int64, T
     if _flydsl_ready:
         return _run_compiled, fx
     import flydsl.compiler as flyc
@@ -53,7 +53,7 @@ def _ensure_flydsl():
         rsrc,
     )
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-    from flydsl.expr import gpu, range_constexpr
+    from flydsl.expr import const_expr, gpu, range_constexpr
     from flydsl.expr import math as fmath
     from flydsl.expr.typing import Int32, Int64, T
 
@@ -196,13 +196,13 @@ def build_combine_masked(
         ids_addr: Int64,
         w_addr: Int64,
         out_addr: Int64,
-        rows: Int32,
+        num_rows: Int32,
         lo: Int32,
         eps: fx.Float32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         kernel(y_addr, scores_addr, ids_addr, w_addr, out_addr, lo, eps).launch(
-            grid=(fx.Int64(rows), 1, 1), block=(threads, 1, 1), stream=stream
+            grid=(fx.Int64(num_rows), 1, 1), block=(threads, 1, 1), stream=stream
         )
 
     return launch
@@ -251,51 +251,274 @@ def combine_masked(y, scores, ids, lo, weight, eps, out):
     return out
 
 
+# Fused pack / unpack of the gathered rows: one 2240 B row = 140 x 16 B chunks
+# (a1 [0,2048), sc [2048,2176), ids [2176,2208), score [2208,2240)); 128 threads
+# per row, one launch per layer, layout/dtype identical to the old copies.
+
+_VEC_BYTES = 16
+_ROW_VECS = ROW_BYTES // _VEC_BYTES  # 140
+_PACK_THREADS = 128
+_SC_VECS = SCALE_BYTES // _VEC_BYTES  # 8
+_ID_VECS = ID_BYTES // _VEC_BYTES  # 2
+_SCORE_VECS = SCORE_BYTES // _VEC_BYTES  # 2
+
+
+@functools.cache
+def _build_pack_kernel(pack: bool):
+    """Single-launch pack / unpack of ``[a1 | sc | ids | scores]`` and the packed ``[num_rows, ROW_BF16]`` rows."""
+    _ensure_flydsl()
+    threads = _PACK_THREADS
+
+    def ptr(addr):
+        return fx.inttoptr(
+            fx.PointerType.get(T.i32, fx.AddressSpace.Global, 16), fx.Int64(addr)
+        )
+
+    def move16(src, dst):
+        fx.ptr_store(
+            fx.ptr_load(ptr(src), result_type=T.vec(4, T.i32)),
+            ptr(dst),
+        )
+
+    @flyc.kernel(
+        name="muse_l3_pack" if pack else "muse_l3_unpack",
+        known_block_size=[threads, 1, 1],
+    )
+    def kernel(
+        a1_addr: Int64,
+        sc_addr: Int64,
+        ids_addr: Int64,
+        scores_addr: Int64,
+        packed_addr: Int64,
+    ):
+        tid = fx.Int64(gpu.thread_id("x"))
+        row = fx.Int64(gpu.block_id("x"))
+        byte = tid * fx.Int64(_VEC_BYTES)
+        packed_row = packed_addr + row * fx.Int64(ROW_BYTES)
+        # threads 0..127: the 128 a1 chunks that open every packed row
+        if const_expr(pack):
+            move16(a1_addr + row * fx.Int64(FP4_BYTES) + byte, packed_row + byte)
+        else:
+            move16(packed_row + byte, a1_addr + row * fx.Int64(FP4_BYTES) + byte)
+        # threads 0..11: the 12 tail chunks (sc 0..7, ids 8..9, scores 10..11)
+        if tid < fx.Int64(_SC_VECS + _ID_VECS + _SCORE_VECS):
+            is_sc = tid < fx.Int64(_SC_VECS)
+            is_scores = tid >= fx.Int64(_SC_VECS + _ID_VECS)
+            off = is_sc.select(
+                byte,
+                is_scores.select(
+                    byte - fx.Int64((_SC_VECS + _ID_VECS) * _VEC_BYTES),
+                    byte - fx.Int64(_SC_VECS * _VEC_BYTES),
+                ),
+            )
+            arr = is_sc.select(
+                sc_addr + row * fx.Int64(SCALE_BYTES),
+                ids_addr + row * fx.Int64(ID_BYTES),
+            )
+            arr = is_scores.select(scores_addr + row * fx.Int64(SCORE_BYTES), arr)
+            dst = is_sc.select(
+                packed_row + fx.Int64(_OFF_SC),
+                packed_row + fx.Int64(_OFF_ID),
+            )
+            dst = is_scores.select(packed_row + fx.Int64(_OFF_SCORE), dst)
+            if const_expr(pack):
+                move16(arr + off, dst + off)
+            else:
+                move16(dst + off, arr + off)
+
+    default_stream = fx.Stream(None)
+
+    @flyc.jit
+    def launch(
+        a1_addr: Int64,
+        sc_addr: Int64,
+        ids_addr: Int64,
+        scores_addr: Int64,
+        packed_addr: Int64,
+        num_rows: Int32,
+        stream: fx.Stream = default_stream,
+    ):
+        kernel(a1_addr, sc_addr, ids_addr, scores_addr, packed_addr).launch(
+            grid=(fx.Int64(num_rows), 1, 1), block=(threads, 1, 1), stream=stream
+        )
+
+    return launch
+
+
+def _pack_ref(a1, sc, ids, scores, packed) -> None:
+    """The original four strided PyTorch copies into ``packed``: the fallback for
+    CPU / refused inputs and the GPU tests' reference."""
+    a1 = a1 if a1.is_contiguous() else a1.contiguous()
+    sc = sc if sc.is_contiguous() else sc.contiguous()
+    u8 = packed.view(torch.uint8)
+    u8[:, :_OFF_SC].copy_(a1.view(torch.uint8))
+    u8[:, _OFF_SC:_OFF_ID].copy_(sc.view(torch.uint8))
+    i32 = packed.view(torch.int32)
+    i32[:, _OFF_ID // 4 : _OFF_SCORE // 4].copy_(ids.to(torch.int32))
+    i32[:, _OFF_SCORE // 4 :].copy_(scores.float().view(torch.int32))
+
+
+_ARRAY_SPEC = (
+    (torch.uint8, FP4_BYTES),
+    (torch.uint8, SCALE_BYTES),
+    (torch.int32, TOP_K),
+    (torch.float32, TOP_K),
+)
+_PK_SPEC = ((torch.bfloat16, ROW_BF16),)
+
+
+def _row_arrays_ok(objs, spec, num_rows: int, dev, exact: bool) -> bool:
+    """CUDA / device / contiguous / dtype / shape / 16-B alignment of one row array set."""
+    if num_rows <= 0:
+        return False
+    for o, (dt, col) in zip(objs, spec):
+        if not (
+            o.is_cuda
+            and o.device == dev
+            and o.is_contiguous()
+            and o.dtype == dt
+            and o.dim() == 2
+            and o.shape[1] == col
+            and (o.shape[0] == num_rows if exact else o.shape[0] >= num_rows)
+            and o.data_ptr() % 16 == 0
+        ):
+            return False
+    return True
+
+
+def _pack_kernel_ok(a1, sc, ids, scores, num_rows: int, packed=None) -> bool:
+    """Whether the single-launch pack covers these arguments."""
+    dev = a1.device
+    if not _row_arrays_ok(
+        (a1, sc, ids, scores), _ARRAY_SPEC, num_rows, dev, exact=True
+    ):
+        return False
+    return packed is None or _row_arrays_ok(
+        (packed,), _PK_SPEC, num_rows, dev, exact=True
+    )
+
+
+def _pack_launch(a1, sc, ids, scores, packed) -> None:
+    run, fx = _ensure_flydsl()
+    fn = _build_pack_kernel(True)
+    run(
+        fn,
+        a1.data_ptr(),
+        sc.data_ptr(),
+        ids.data_ptr(),
+        scores.data_ptr(),
+        packed.data_ptr(),
+        int(a1.shape[0]),
+        fx.Stream(torch.cuda.current_stream()),
+    )
+
+
+def pack_arrays(a1, sc, ids, scores, packed=None):
+    """Pack ``a1/sc/ids/scores`` (one row each) into ``packed [num_rows, ROW_BF16]`` bf16 bytes.
+
+    Bit-identical to the original copies: ``ids`` is converted with
+    ``to(torch.int32)`` and ``scores`` with ``float()`` first, then their 4-byte
+    words are moved byte for byte.  A non-CUDA host, empty rows, a non-contiguous
+    or non-standard-dtype input fall back to the PyTorch copies.
+    """
+    num_rows = a1.shape[0]
+    ids32 = ids if ids.dtype == torch.int32 else ids.to(torch.int32)
+    scores32 = scores if scores.dtype == torch.float32 else scores.float()
+    if packed is None:
+        packed = torch.empty(
+            (num_rows, ROW_BF16), dtype=torch.bfloat16, device=a1.device
+        )
+    if _pack_kernel_ok(a1, sc, ids32, scores32, num_rows, packed):
+        _pack_launch(a1, sc, ids32, scores32, packed)
+        return packed
+    _pack_ref(a1, sc, ids, scores, packed)
+    return packed
+
+
+def _unpack_ref_into(packed_all, num_rows: int, a1_b, sc_b, ids_b, scores_b) -> None:
+    """The original four strided PyTorch copies out of ``packed_all[:num_rows]`` (fallback)."""
+    packed = packed_all if packed_all.is_contiguous() else packed_all.contiguous()
+    u8 = packed.view(torch.uint8)
+    i32 = packed.view(torch.int32)
+    a1_b[:num_rows].copy_(u8[:num_rows, :_OFF_SC])
+    sc_b[:num_rows].copy_(u8[:num_rows, _OFF_SC:_OFF_ID])
+    ids_b[:num_rows].copy_(i32[:num_rows, _OFF_ID // 4 : _OFF_SCORE // 4])
+    scores_b.view(torch.int32)[:num_rows].copy_(i32[:num_rows, _OFF_SCORE // 4 :])
+
+
+def _unpack_kernel_ok(packed_all, num_rows: int, out=None) -> bool:
+    """Whether the single-launch unpack covers these arguments."""
+    dev = packed_all.device
+    if not _row_arrays_ok((packed_all,), _PK_SPEC, num_rows, dev, exact=False):
+        return False
+    return out is None or _row_arrays_ok(out, _ARRAY_SPEC, num_rows, dev, exact=False)
+
+
+def _unpack_launch(packed_all, num_rows: int, a1_b, sc_b, ids_b, scores_b) -> None:
+    run, fx = _ensure_flydsl()
+    fn = _build_pack_kernel(False)
+    run(
+        fn,
+        a1_b.data_ptr(),
+        sc_b.data_ptr(),
+        ids_b.data_ptr(),
+        scores_b.data_ptr(),
+        packed_all.data_ptr(),
+        int(num_rows),
+        fx.Stream(torch.cuda.current_stream()),
+    )
+
+
+def unpack_packed(packed_all, num_rows: int, out=None):
+    """Unpack ``packed_all[:num_rows]`` into 4 contiguous raw arrays ``(a1_u8, sc_u8, ids_i32, scores_f32)``.
+
+    ``out`` is an optional tuple of preallocated ``[>=num_rows, ...]`` buffers (the
+    ``_State`` static workspace, so ``run`` saves the four allocations too);
+    returns ``out_buf[:num_rows]`` views.  Non-CUDA / empty / non-contiguous inputs use
+    the PyTorch copies.
+    """
+    if out is None:
+        a1_b = torch.empty(
+            (num_rows, FP4_BYTES), dtype=torch.uint8, device=packed_all.device
+        )
+        sc_b = torch.empty(
+            (num_rows, SCALE_BYTES), dtype=torch.uint8, device=packed_all.device
+        )
+        ids_b = torch.empty(
+            (num_rows, TOP_K), dtype=torch.int32, device=packed_all.device
+        )
+        scores_b = torch.empty(
+            (num_rows, TOP_K), dtype=torch.float32, device=packed_all.device
+        )
+    else:
+        a1_b, sc_b, ids_b, scores_b = out
+    if num_rows:
+        if _unpack_kernel_ok(packed_all, num_rows, (a1_b, sc_b, ids_b, scores_b)):
+            _unpack_launch(packed_all, num_rows, a1_b, sc_b, ids_b, scores_b)
+            return (
+                a1_b[:num_rows],
+                sc_b[:num_rows],
+                ids_b[:num_rows],
+                scores_b[:num_rows],
+            )
+        _unpack_ref_into(packed_all, num_rows, a1_b, sc_b, ids_b, scores_b)
+    return a1_b[:num_rows], sc_b[:num_rows], ids_b[:num_rows], scores_b[:num_rows]
+
+
 # ── experts on the prequantized, gathered rows ─────────────────────────────────────────
 
 
 class _State:
     ybuf = None
     ones = None
+    a1_buf = None
+    sc_buf = None
+    ids_buf = None
+    scores_buf = None
     quant = None
     supported: ClassVar[dict] = {}
     logged = False
     seen: ClassVar[dict] = {}
-
-
-_untuned_flydsl_reported: set = set()
-
-
-def _silence_dead_lookup_warning() -> None:
-    """``fused_moe_prepare_stage2`` selects the kernels from the top-1 shape (``config_shape``), but
-    ``fused_moe_2stages`` still looks up the real (rows, top-8) shape once and discards the result
-    (``_metadata_transform``); with no tuned row for it aiter logs "no tuned FlyDSL config ... heuristic"
-    once per process.  The experts do run the tuned / heuristic top-1 rows.  Track the shape in a
-    module-local set instead of writing aiter's private state; best effort.
-    """
-    try:
-        from aiter import ActivationType, QuantType
-        from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-
-        keys = (
-            get_gfx_runtime(),
-            get_cu_num(),
-            0,
-            HIDDEN,
-            HIDDEN,
-            LOCAL_EXPERTS,
-            TOP_K,
-            ActivationType.Silu,
-            "torch.bfloat16",
-            "torch.float4_e2m1fn_x2",
-            "torch.float4_e2m1fn_x2",
-            str(QuantType.per_1x32),
-            True,
-            False,
-        )
-        _untuned_flydsl_reported.add(keys[:2] + keys[3:])
-    except Exception:
-        logger.debug("dead-lookup warning left as is", exc_info=True)
 
 
 def supported(mlp, world: int, rank: int) -> bool:
@@ -339,7 +562,6 @@ def supported(mlp, world: int, rank: int) -> bool:
     _State.seen[ok] = _State.seen.get(ok, 0) + 1
     if ok and not _State.logged:
         _State.logged = True
-        _silence_dead_lookup_warning()
         from aiter.dist.parallel_state import get_tp_group
 
         if get_tp_group().rank_in_group == 0:
@@ -352,11 +574,11 @@ def supported(mlp, world: int, rank: int) -> bool:
 
 
 def pack(mlp, proj, ids, scores):
-    """Norm + MXFP4 quantize this rank's rows and pack [fp4 | scales | ids | scores] into ``[S, ROW_BF16]`` bf16."""
+    """Norm + MXFP4 quantize this rank's rows and pack [fp4 | scales | ids | scores] into ``[num_rows, ROW_BF16]`` bf16."""
     from aiter import QuantType, dtypes
     from aiter.fused_moe import get_quant
 
-    S = proj.shape[0]
+    num_rows = proj.shape[0]
     pre_norm = mlp.pre_expert_norm
     h = torch.ops.muse_k1.pre_expert_norm_expand(
         proj, pre_norm.effective_weight, pre_norm.eps, 1
@@ -364,41 +586,55 @@ def pack(mlp, proj, ids, scores):
     if _State.quant is None:
         _State.quant = get_quant(QuantType.per_1x32)
     a1, sc = _State.quant(h, quant_dtype=dtypes.fp4x2)
-    assert tuple(a1.shape) == (S, FP4_BYTES) and tuple(sc.shape) == (S, SCALE_BYTES), (
+    assert tuple(a1.shape) == (num_rows, FP4_BYTES) and tuple(sc.shape) == (
+        num_rows,
+        SCALE_BYTES,
+    ), (
         a1.shape,
         sc.shape,
     )
-    pk = torch.empty((S, ROW_BF16), dtype=torch.bfloat16, device=proj.device)
-    u8 = pk.view(torch.uint8)
-    u8[:, :_OFF_SC].copy_(a1.view(torch.uint8))
-    u8[:, _OFF_SC:_OFF_ID].copy_(sc.view(torch.uint8))
-    i32 = pk.view(torch.int32)
-    i32[:, _OFF_ID // 4 : _OFF_SCORE // 4].copy_(ids.to(torch.int32))
-    i32[:, _OFF_SCORE // 4 :].copy_(scores.float().view(torch.int32))
-    return pk
+    return pack_arrays(a1, sc, ids, scores)
 
 
-def run(mlp, pk_all, t):
-    """The experts of this rank on the gathered packed rows ``pk_all`` [>=t, ROW_BF16].
-    Returns ``(y [t,8,4096] bf16, scores [t,8] fp32, ids [t,8] int32)``; y rows of slots whose expert is not local are
-    NOT written (stale), ``combine_masked`` does not read them."""
+def run(mlp, packed_all, num_rows):
+    """The experts of this rank on the gathered packed rows ``packed_all`` [>=num_rows, ROW_BF16].
+    Returns ``(y [num_rows,8,4096] bf16, scores [num_rows,8] fp32, ids [num_rows,8] int32)``; y rows of slots whose expert is not local are
+    NOT written (stale), ``combine_masked`` does not read them.  ``scores`` and
+    ``ids`` (like ``y``) are views of the static ``_State`` workspace and stay
+    valid until the next ``run`` call."""
     import aiter.fused_moe as fm
     from aiter import ActivationType, QuantType, dtypes
     from aiter.fused_moe import GateMode
 
-    dev = pk_all.device
-    u8 = pk_all.view(torch.uint8)
-    i32 = pk_all.view(torch.int32)
-    a1 = u8[:t, :_OFF_SC].contiguous().view(dtypes.fp4x2)
-    sc = u8[:t, _OFF_SC:_OFF_ID].contiguous().view(dtypes.fp8_e8m0)
-    ids = i32[:t, _OFF_ID // 4 : _OFF_SCORE // 4].contiguous()
-    scores = i32[:t, _OFF_SCORE // 4 :].contiguous().view(torch.float32)
-    if _State.ones is None or _State.ones.device != dev:
+    dev = packed_all.device
+    if _State.ones is None or _State.ones.device != dev or _State.a1_buf is None:
         _State.ones = torch.ones((MAX_ROWS, TOP_K), dtype=torch.float32, device=dev)
         _State.ybuf = torch.empty(
             (MAX_ROWS, TOP_K, HIDDEN), dtype=torch.bfloat16, device=dev
         )
-    assert t <= MAX_ROWS, f"prefill experts: {t} rows > {MAX_ROWS}"
+        _State.a1_buf = torch.empty(
+            (MAX_ROWS, FP4_BYTES), dtype=torch.uint8, device=dev
+        )
+        _State.sc_buf = torch.empty(
+            (MAX_ROWS, SCALE_BYTES), dtype=torch.uint8, device=dev
+        )
+        _State.ids_buf = torch.empty((MAX_ROWS, TOP_K), dtype=torch.int32, device=dev)
+        _State.scores_buf = torch.empty(
+            (MAX_ROWS, TOP_K), dtype=torch.float32, device=dev
+        )
+    assert num_rows <= MAX_ROWS, f"prefill experts: {num_rows} rows > {MAX_ROWS}"
+    a1_u8, sc_u8, ids, scores = unpack_packed(
+        packed_all,
+        num_rows,
+        out=(
+            _State.a1_buf,
+            _State.sc_buf,
+            _State.ids_buf,
+            _State.scores_buf,
+        ),
+    )
+    a1 = a1_u8.view(dtypes.fp4x2)
+    sc = sc_u8.view(dtypes.fp8_e8m0)
     ex = mlp.experts
     gate_mode = (
         GateMode.INTERLEAVE.value
@@ -409,7 +645,7 @@ def run(mlp, pk_all, t):
         a1,
         ex.w13_weight,
         ex.w2_weight,
-        _State.ones[:t],
+        _State.ones[:num_rows],
         ids,
         expert_mask=ex.expert_mask,
         activation=ActivationType.Silu,
@@ -420,7 +656,7 @@ def run(mlp, pk_all, t):
         dtype=torch.bfloat16,
         gate_mode=gate_mode,
         swiglu_limit=getattr(ex, "swiglu_limit", 0.0) or 0.0,
-        config_shape=(t * TOP_K, 1),
+        config_shape=(num_rows * TOP_K, 1),
     )
-    y = fm.fused_moe_run_stage2(inp, per_slot=True, out=_State.ybuf[:t])
+    y = fm.fused_moe_run_stage2(inp, per_slot=True, out=_State.ybuf[:num_rows])
     return y, scores, ids

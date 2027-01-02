@@ -235,12 +235,15 @@ def _sched(chunk=256):
     s.virtual_block_size = 64
     s._swa_on = True
     s._swa_tails = OrderedDict()
+    s._swa_tail_index = muse_swa._TailIndex(s._swa_tails)
+    s._swa_resumed, s._swa_boundaries = OrderedDict(), OrderedDict()
     s._swa_pending = {}
     s._swa_inflight = set()
     s._swa_pre = {}
     s._swa_pre_missed = set()
     s._swa_load_digest = {}
     s._swa_ttl = 310.0
+    s._swa_policy, s._lookup_client = None, None
     s.swa_stats = {
         k: 0
         for k in (

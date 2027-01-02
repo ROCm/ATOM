@@ -35,6 +35,7 @@ does in the TP path.
 import logging
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -447,6 +448,96 @@ def _l3():
     return _L3[0]
 
 
+# ── aux-tap writes under a DFlash2 draft window ring ──────────────────────
+
+
+def bind_draft_window_aux(model, ring_slots) -> None:
+    """Register the DFlash2 draft's ``draft_ring_slots`` buffer (its host
+    ``.np`` mirror holds one ring slot per target row, -1 outside the window)
+    with the target text model.
+
+    The row-sharded prefill then writes only the aux-tap rows whose ring slot is
+    >= 0 and skips the tap all-gather entirely when the whole batch is outside
+    the window.  Called by the DSpark proposer for a draft whose window is kept
+    as per-request state."""
+    model._sp_draft_window_aux = ring_slots
+
+
+@dataclass(slots=True)
+class _AuxRowPlan:
+    """How one row-sharded prefill gathers only its valid aux-tap rows.
+
+    ``local_idx`` selects this rank's valid rows out of its ``sp.rows`` local
+    stream rows; ``src_idx`` / ``dst_idx`` put the packed gathered rows back
+    at their original global row indices in every rank's aux buffer.  All four
+    fields are built from the host ``draft_ring_slots`` mirror, which is the
+    same on every TP rank."""
+
+    skip: bool = False
+    max_rows: int = 0
+    count: int = 0
+    local_idx: torch.Tensor | None = None
+    src_idx: torch.Tensor | None = None
+    dst_idx: torch.Tensor | None = None
+
+
+def _make_aux_row_plan(ring_slots, sp: SeqShard, device):
+    """Plan the aux-tap gather from the host ``draft_ring_slots`` mirror, or
+    None for the unchanged full gather (no ring source, all rows valid, or the
+    packing would not shrink it)."""
+    t = sp.num_tokens
+    if t <= 0 or ring_slots is None or len(ring_slots) < t:
+        return None
+    mask = np.asarray(ring_slots[:t]) >= 0
+    if mask.all():
+        return None
+    per_rank = []
+    for rank in range(sp.world):
+        start = rank * sp.rows
+        end = min(t, start + sp.rows)
+        if end <= start:
+            per_rank.append(np.empty(0, dtype=np.int64))
+        else:
+            per_rank.append(np.flatnonzero(mask[start:end]).astype(np.int64))
+    counts = [int(rows.shape[0]) for rows in per_rank]
+    max_rows = max(counts) if counts else 0
+    if max_rows == 0:
+        return _AuxRowPlan(skip=True)
+    if max_rows >= sp.rows:
+        return None
+    dst = np.concatenate([rank * sp.rows + rows for rank, rows in enumerate(per_rank)])
+    src = np.concatenate(
+        [
+            rank * max_rows + np.arange(counts[rank], dtype=np.int64)
+            for rank in range(sp.world)
+        ]
+    )
+    return _AuxRowPlan(
+        max_rows=max_rows,
+        count=counts[sp.rank],
+        local_idx=torch.as_tensor(per_rank[sp.rank], dtype=torch.long, device=device),
+        src_idx=torch.as_tensor(src, dtype=torch.long, device=device),
+        dst_idx=torch.as_tensor(dst, dtype=torch.long, device=device),
+    )
+
+
+def _prefill_aux_plan(model, sp: SeqShard, device):
+    """The step's aux-tap gather plan when a DFlash2 ring mirror is registered
+    and this is a pure prefill; None keeps the original full gather."""
+    ring_slots = model._sp_draft_window_aux
+    if ring_slots is None:
+        return None
+    from atom.spec_decode.draft_window import prefill_ring_filter_ok
+    from atom.utils.forward_context import get_forward_context
+
+    fc = get_forward_context()
+    if not prefill_ring_filter_ok(fc, model.atom_config):
+        return None
+    if fc.context.running_tokens < sp.num_tokens:
+        return None
+    return _make_aux_row_plan(ring_slots.np, sp, device)
+
+
 def _experts_combine(
     model, mlp, proj, ids, scores, k, t, sp, comm, f_expand, f_comb, f_k2
 ):
@@ -492,7 +583,33 @@ def _experts_combine(
     return part
 
 
-def layer_tail(model, layers, i, o, stream, sp: SeqShard, comm, aux=None):
+def _write_aux_rows(comm, stream, buf, t: int, aux_plan) -> None:
+    """Write this layer's aux tap rows into ``buf`` (bf16 ``[max_tokens, hidden]``).
+
+    ``aux_plan`` None keeps the original full all-gather; a skip plan (all rows
+    outside the draft window) launches nothing; otherwise only the rows with a
+    draft ring slot travel, packed to ``max_rows`` per rank and put back at
+    their global row indices (the other rows stay stale and the draft's
+    context-KV writer filters the same mask before reading them)."""
+    if aux_plan is None:
+        # the TP path copies the fp32 stream into the tap, rounding to its dtype
+        buf[:t].copy_(comm.all_gather(stream.to(buf.dtype))[:t])
+        return
+    if aux_plan.skip:
+        return
+    packed = stream.new_zeros((aux_plan.max_rows, stream.shape[1]), dtype=buf.dtype)
+    if aux_plan.count:
+        sel = stream.index_select(0, aux_plan.local_idx).to(buf.dtype)
+        packed[: aux_plan.count].copy_(sel)
+    gathered = comm.all_gather(packed)
+    if aux_plan.dst_idx.numel():
+        picked = gathered.index_select(0, aux_plan.src_idx)
+        buf.index_copy_(0, aux_plan.dst_idx, picked)
+
+
+def layer_tail(
+    model, layers, i, o, stream, sp: SeqShard, comm, aux=None, aux_plan=None
+):
     """One layer from this rank's heads' attention output ``o`` ``[t, heads_local * head_dim]``
     to the next layer's attention input (the final-norm output after the last layer).
     Returns ``(stream, x_next)``: this rank's ``[rows, hidden]`` fp32 stream and the
@@ -618,8 +735,7 @@ def layer_tail(model, layers, i, o, stream, sp: SeqShard, comm, aux=None):
             nxt_in = _c(_final_norm)(stream, nxt.effective_weight, nxt.eps)
     buf = aux.get(model.start_layer + i) if aux else None
     if buf is not None:
-        # the TP path copies the fp32 stream into the tap, rounding to its dtype
-        buf[:t].copy_(comm.all_gather(stream.to(buf.dtype))[:t])
+        _write_aux_rows(comm, stream, buf, t, aux_plan)
     if Features.fp8_gather and not last and fp8_gather_ok(layers[i + 1], t, nxt_in):
         # the next layer's input travels as E4M3 rows + per-row scales (half the bytes of the bf16 gather) and feeds the
         # verify step's fp8 qkvg projection (hipBLASLt row-scaled GEMM) directly
@@ -676,10 +792,13 @@ def forward(
     )
     stream = _c(_embed_stream)(h_loc, norm_embed, cfg.rms_norm_eps)
     aux = model._aux_taps
+    aux_plan = _prefill_aux_plan(model, sp, h.device) if aux else None
     for i, layer in enumerate(layers):
         # attention: this rank's heads over all rows (the o_proj half is in layer_tail)
         o = layer.self_attn.forward_heads(positions, x_full, fuse, **_attn_kw(layer))
-        stream, x_full = layer_tail(model, layers, i, o, stream, sp, comm, aux)
+        stream, x_full = layer_tail(
+            model, layers, i, o, stream, sp, comm, aux, aux_plan
+        )
     return x_full  # after the last layer: the gathered final-norm output
 
 

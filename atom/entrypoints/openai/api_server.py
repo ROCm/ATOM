@@ -52,6 +52,7 @@ from starlette.requests import ClientDisconnect
 from transformers import AutoProcessor, AutoTokenizer
 
 from atom import SamplingParams
+from atom.config import is_muse_spark_hf
 from atom.entrypoints.chat_utils import has_multimodal_content, parse_chat_messages
 from atom.kv_transfer.disaggregation.chunked_prefill import chunked_topology_supported
 from atom.kv_transfer.disaggregation.mooncake.early_answer import (
@@ -64,13 +65,13 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
 )
 from atom.model_engine.arg_utils import EngineArgs
 from atom.model_engine.llm_engine import load_tokenizer
-from atom.model_engine.muse_admission_policy import STREAM_INTERVAL, is_muse_spark
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S
 from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
 from atom.model_loader.weight_cache import session as weight_session
+from atom.models.muse_spark.admission_policy import STREAM_INTERVAL
 from atom.multimodal.processing import prepare_multimodal_inputs
 from atom.multimodal.registry import get_native_multimodal_processor, keeps_alpha
 from atom.observability.tracing import TraceMiddleware, set_request_id
@@ -2135,7 +2136,7 @@ def _stream_interval() -> int:
     whose engine is not up, publishes each delta as it arrives (0).
     """
     hf_config = getattr(getattr(engine, "config", None), "hf_config", None)
-    return STREAM_INTERVAL if is_muse_spark(hf_config) else 0
+    return STREAM_INTERVAL if is_muse_spark_hf(hf_config) else 0
 
 
 async def setup_streaming_request(

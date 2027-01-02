@@ -102,7 +102,8 @@ def attach(moe, layer: int) -> bool:
 
 
 def permute_router(gate) -> None:
-    """Called from MuseRouter.process_weights_after_loading (once): row P of weight / bias := row of the expert stored at P."""
+    """Called once from ``MuseRouter.process_weights_after_loading`` before the hi/lo
+    split: row P of weight / bias := row of the logical expert stored at P."""
     perm = getattr(gate, "place_perm", None)
     if perm is None or getattr(gate, "_place_done", False):
         return

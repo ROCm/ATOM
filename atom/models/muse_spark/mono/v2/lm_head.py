@@ -46,8 +46,11 @@ class MuseV2VerifyHead(VerifyHead):
     supports_lm_head_graph = False
     scheduled_rows_only = True
 
-    def __init__(self, fallback, max_num_tokens: int | None = None) -> None:
+    def __init__(
+        self, fallback, max_num_tokens: int | None = None, ratio_head=None
+    ) -> None:
         self._fallback = fallback
+        self._ratio_head = ratio_head
         self.ids_agree = fallback.ids_agree
         self.lm_head = fallback.lm_head
         self.verifiers = fallback.verifiers
@@ -280,6 +283,11 @@ class MuseV2VerifyHead(VerifyHead):
             stream=torch.cuda.current_stream().cuda_stream,
         )
         return self._tk_drafts
+
+    def _verify_ratio(self, hidden, batch_size, sampling, lossless):
+        if self._ratio_head is None:
+            return None
+        return self._ratio_head._verify_ratio(hidden, batch_size, sampling, lossless)
 
     def picks(self, rows: int) -> bool:
         return self._fallback.picks(rows)

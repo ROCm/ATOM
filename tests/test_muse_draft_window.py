@@ -30,6 +30,16 @@ MUSE = dw.DraftWindow(
     block_size=BLOCK,
     by_default=True,
 )
+# Kept as per-request state: 4 extra blocks so a late prompt-end anchor covers
+# every tail the 256-token chunk grid leaves (307 tokens >= 256).
+MUSE_KEPT = dw.DraftWindow(
+    window=WINDOW_TOKENS,
+    read_page=0,
+    lookahead=2 * SPEC_TOKENS,
+    block_size=BLOCK,
+    by_default=True,
+    extra_blocks=4,
+)
 
 
 def _config(*, state=None, block=BLOCK, arch="DFlash2DraftModel", transfer=None):
@@ -63,11 +73,32 @@ def test_the_muse_ring_is_33_blocks_of_64():
     assert dw.windowed_draft(_config()) == MUSE
 
 
+def test_the_kept_muse_ring_carries_the_late_anchor_blocks():
+    assert MUSE_KEPT.ring_blocks == 37 and MUSE_KEPT.ring_tokens == 37 * 64
+    assert MUSE_KEPT.late_anchor_tokens == 307
+    assert MUSE_KEPT.late_anchor_tokens >= 256
+    assert dw.draft_window(_config()) == MUSE_KEPT
+    # The extra blocks scale with the block size so the late window stays >= 256.
+    for block in (16, 32, 64, 128):
+        window = dw.draft_window(_config(block=block))
+        assert window.late_anchor_tokens >= 256, block
+    assert dw.draft_window(_config(block=16)).extra_blocks == 16
+    assert dw.draft_window(_config(block=64)).extra_blocks == 4
+
+
+def test_late_anchor_blocks_keeps_the_two_block_floor():
+    assert dw.late_anchor_blocks(MUSE_KEPT) == dw.LATE_ANCHOR_BLOCKS == 2
+
+
 def test_the_muse_ring_at_the_16_token_block():
     window = dw.windowed_draft(_config(block=16))
     assert window.ring_blocks == 129 and window.ring_tokens == 2064
     # still room for the lookahead past the window
     assert window.ring_tokens >= WINDOW_TOKENS + window.lookahead
+    kept = dw.draft_window(_config(block=16))
+    assert kept.ring_blocks == 145 and kept.ring_tokens == 145 * 16
+    assert kept.late_anchor_tokens == 259
+    assert kept.late_anchor_tokens >= 256
 
 
 def test_the_draft_reads_pages_of_the_scheduler_block():
@@ -94,9 +125,15 @@ def test_the_dflash2_draft_is_a_windowed_draft():
 
 
 def test_muse_keeps_the_ring_unless_told_not_to():
-    assert dw.draft_window(_config()) == MUSE
-    assert dw.draft_window(_config(state=True)) == MUSE
+    assert dw.draft_window(_config()) == MUSE_KEPT
+    assert dw.draft_window(_config(state=True)) == MUSE_KEPT
     assert dw.draft_window(_config(state=False)) is None
+
+
+def test_the_muse_late_window_is_read_for_a_kept_ring_only():
+    assert dw.late_anchor_tokens(_config()) == 307
+    assert dw.late_anchor_tokens(_config(state=True)) == 307
+    assert dw.late_anchor_tokens(_config(state=False)) == 0
 
 
 def test_minimax_still_keeps_pages_unless_asked():
@@ -104,6 +141,35 @@ def test_minimax_still_keeps_pages_unless_asked():
     assert dw.draft_window(m3) is None
     m3.dspark.draft_window_state = True
     assert dw.draft_window(m3) is not None
+
+
+@pytest.mark.parametrize("block", [16, 32, 64, 128])
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+        {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+    ],
+    ids=["producer", "consumer"],
+)
+def test_minimax_pd_keeps_the_two_late_anchor_blocks(block, transfer):
+    """MiniMax-M3.1's P/D ring keeps main's `LATE_ANCHOR_BLOCKS` (2) on both
+    sides whatever the block size; only the offload-only Muse ring scales its
+    extra blocks (`late_anchor_blocks`)."""
+    config = _config(
+        arch="DSparkMiniMaxDraftModel", state=True, block=block, transfer=transfer
+    )
+    window = dw.windowed_draft(config)
+    kept = dw.draft_window(config)
+    assert dw.LATE_ANCHOR_BLOCKS == 2
+    assert window.extra_blocks == 0
+    assert kept.extra_blocks == dw.LATE_ANCHOR_BLOCKS == 2
+    base = -(-window.read_tokens // block)
+    assert kept.ring_blocks == base + 2
+    if block < 128:
+        # The pre-PR geometry `late_anchor_blocks` would have grown it here.
+        assert dw.late_anchor_blocks(window) > 2
+        assert kept.ring_blocks < base + dw.late_anchor_blocks(window)
 
 
 def test_a_ring_is_a_state_holder_for_the_engine():
@@ -124,9 +190,9 @@ def test_muse_keeps_its_ring_under_the_mooncake_store():
     ):
         config = _config(transfer=transfer)
         assert dw.draft_window_refusal(config) is None
-        assert dw.draft_window(config) == MUSE
+        assert dw.draft_window(config) == MUSE_KEPT
         config.dspark.draft_window_state = True
-        assert dw.draft_window(config) == MUSE
+        assert dw.draft_window(config) == MUSE_KEPT
 
 
 @pytest.mark.parametrize(
@@ -179,7 +245,7 @@ def test_muse_keeps_pages_under_dp_attention_unless_asked():
     config.enable_dp_attention = True
     assert dw.draft_window(config) is None
     config.dspark.draft_window_state = True
-    assert dw.draft_window(config) == MUSE
+    assert dw.draft_window(config) == MUSE_KEPT
 
 
 def test_muse_refuses_rapidserve():
@@ -245,6 +311,11 @@ def test_the_draft_no_longer_adds_a_page_share_to_every_block():
     assert ring.paged_pool_bytes(10_000) == 0
     # the full pool's block: 16 fp8 layers' 524,288 B alone, not 851,968 with it
     assert 524_288 + page.entry_bytes == 851_968
+    kept = DraftWindowStateBuilder(runner, (lambda **_: None), MUSE_KEPT)
+    kept._kv_pool = _draft_pool()
+    [state] = kept.sub_pool_specs()
+    assert state.entry_bytes == 37 * 327_680
+    assert kept.state_transfer().paged_layout_id == "dspark-window-v1:w2048r37"
 
 
 def test_a_ring_is_sized_for_pages_of_the_scheduler_block():
@@ -295,7 +366,7 @@ def test_the_ring_holds_every_row_a_block_pass_reads(block):
     """A long prompt in chunks, then decode steps that verify 8 rows and accept
     a random prefix of them: at every anchor the window is still in the ring,
     and rejected rows written past it never overwrite one."""
-    window = dw.windowed_draft(_config(block=block))
+    window = dw.draft_window(_config(block=block))
     state = {}
     rng = np.random.default_rng(7)
     end = 0

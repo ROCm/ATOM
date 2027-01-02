@@ -74,8 +74,10 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         if self.has_pool:
             # The geometry P and D must agree on (slot size, layout id), one
             # line per draft-holding rank, to compare the two servers' logs.
-            # `late_anchor_tokens` is the window's; only a P/D producer files
-            # late anchors (`draft_window.state_rebuild`).
+            # `late_anchor_tokens` is the window's late window; the server's
+            # late-anchor width (`Config.late_anchor_tokens`) is this value
+            # where the server files the anchor (a P/D producer, or every
+            # server of an offload-only ring).
             logger.info(
                 "draft window ring: window %d read_page %d lookahead %d "
                 "block %d ring_blocks %d extra_blocks %d late_anchor_tokens %d",

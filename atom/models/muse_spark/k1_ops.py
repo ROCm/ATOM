@@ -84,6 +84,73 @@ def _(x, stream, alpha, beta, w_pre, w2, aux, eps1, eps2):
     )
 
 
+# ---- gate boundary + next layer's E4M3 qkvg input (encode_rows fusion) ------------------------
+@torch.library.custom_op(
+    "muse_k1::gate_boundary_encode", mutates_args=("aux", "codes_buf", "scales_buf")
+)
+def gate_boundary_encode(
+    x: torch.Tensor,
+    stream: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    w_pre: torch.Tensor | None,
+    w2: torch.Tensor,
+    aux: torch.Tensor | None,
+    codes_buf: torch.Tensor,
+    scales_buf: torch.Tensor,
+    eps1: float,
+    eps2: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``gate_boundary`` that also writes the next layer's E4M3 codes and fp32
+    scales into the reusable ``codes_buf`` / ``scales_buf`` scratch when
+    ``fp8_projection_applies`` holds for the current step's row count and phase.
+
+    Evaluated inside an opaque custom op so ``@support_torch_compile`` does not
+    fold the prefill warm-up's phase decision into captured decode graphs, and
+    outside the FP8 window runs ``boundary_flydsl`` with zero extra allocation."""
+    from atom.models.muse_spark.fixed_fp8 import fp8_projection_applies
+    from atom.models.muse_spark.k1_flydsl import (
+        boundary_encode_flydsl,
+        boundary_flydsl,
+    )
+    from atom.utils.forward_context import get_forward_context
+
+    x = x if x.is_contiguous() else x.contiguous()
+    if fp8_projection_applies(x.shape[0], get_forward_context().context.is_prefill):
+        s_out, out2, _, _ = boundary_encode_flydsl(
+            x,
+            stream,
+            alpha,
+            beta,
+            eps1,
+            w_pre,
+            w2,
+            eps2,
+            aux=aux,
+            codes_out=codes_buf,
+            scales_out=scales_buf,
+        )
+        return s_out, out2
+    return boundary_flydsl(x, stream, alpha, beta, eps1, w_pre, w2, eps2, aux=aux)
+
+
+@gate_boundary_encode.register_fake
+def _gate_boundary_encode_fake(
+    x, stream, alpha, beta, w_pre, w2, aux, codes_buf, scales_buf, eps1, eps2
+):
+    return (
+        torch.empty_like(stream),
+        torch.empty(x.shape, dtype=torch.bfloat16, device=x.device),
+    )
+
+
+def warm_up(device=None) -> None:
+    """Build and load the boundary-encode FlyDSL kernel variants before graph capture."""
+    from atom.models.muse_spark.k1_flydsl import boundary_encode_warm_up
+
+    boundary_encode_warm_up(device)
+
+
 # ---- post-expert combine --------------------------------------------------------------------
 @torch.library.custom_op("muse_k1::post_expert_combine", mutates_args=())
 def post_expert_combine(

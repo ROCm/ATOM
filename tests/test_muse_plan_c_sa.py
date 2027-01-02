@@ -71,9 +71,13 @@ def test_the_ring_the_hybrid_layout_and_the_store_do_not_turn_one_another_off():
     assert draft_window_refusal(config) is None
     ring = draft_window(config)
     assert ring is not None and holds_per_request_state(config)
-    # a ring of the scheduler's 64-token blocks: the window, the draft's lookahead (2 x 7), no read page
+    # a ring of the scheduler's 64-token blocks: the window, the draft's lookahead (2 x 7), no read page,
+    # plus 4 extra blocks so the late prompt-end anchor covers the 256-token chunk grid tail
     assert (ring.block_size, ring.read_page, ring.lookahead) == (64, 0, 14)
-    assert ring.ring_blocks == 33 and ring.ring_tokens == 2112
+    assert ring.extra_blocks == 4
+    assert ring.ring_blocks == 37 and ring.ring_tokens == 2368
+    assert ring.late_anchor_tokens == 307
+    assert ring.late_anchor_tokens >= 256
     assert offcfg.select_offload_layout(config) == "muse"
     assert swa_hybrid_reason(config) is None
     assert store_state_tier(config)
@@ -170,6 +174,7 @@ def _scheduler():
     scheduler.chunk_size = 256
     scheduler.virtual_block_size = 64
     scheduler._swa_tails = {}
+    scheduler._swa_policy = None
     return scheduler
 
 
@@ -196,6 +201,34 @@ def test_the_tail_is_kept_at_the_last_full_chunk_short_of_the_prompts_final_bloc
 ):
     seq = SimpleNamespace(num_prompt_tokens=prompt)
     assert _scheduler()._tail_boundary(seq) == boundary
+
+
+def test_the_late_anchor_leaves_the_store_tail_boundary_at_the_anchor():
+    """A prompt whose anchor is filed from the forward running past it keeps
+    the same Store tail boundary a cut at the anchor used."""
+    from atom.kv_transfer.offload.load_math import anchor_end, anchor_floor
+
+    config = _muse_hybrid()
+    ring = draft_window(config)
+    assert ring.late_anchor_tokens == 307
+    assert ring.late_anchor_tokens >= 256
+    # The 256-token Store chunk grid leaves at most a 256-token tail behind
+    # the anchor, and the late window covers every one of them.
+    for prompt in range(1, 4096):
+        anchor = anchor_floor(anchor_end(prompt, 0, 64), 256, 64)
+        if anchor:
+            assert prompt - anchor <= 256
+            assert prompt - anchor <= ring.late_anchor_tokens, prompt
+    sched = _scheduler()
+    for prompt in (260, 320, 1024, 1100, 4096):
+        anchor = anchor_floor(anchor_end(prompt, 0, 64), 256, 64)
+        seq = SimpleNamespace(num_prompt_tokens=prompt, swa_tail_anchor=anchor)
+        assert sched._tail_boundary(seq) == anchor
+        # Without `swa_tail_anchor` (a cut/older path) the same boundary is
+        # still the prompt's last full chunk when the anchor is on the chunk grid.
+        if anchor and anchor % 64 == 0:
+            fallback = SimpleNamespace(num_prompt_tokens=prompt)
+            assert sched._tail_boundary(fallback) == anchor
 
 
 def test_a_joint_load_asks_the_tail_index_for_a_chunk_boundary_only(monkeypatch):
@@ -288,13 +321,17 @@ def test_the_scheduler_adopts_the_tails_a_lookup_found_into_its_index(monkeypatc
     from atom.kv_transfer.offload import muse_swa
 
     scheduler = _scheduler()
+    scheduler._swa_policy = None
     scheduler._swa_inflight = set()
     scheduler.swa_stats = {}
     scheduler._swa_tails = muse_swa.OrderedDict()
     known, found = b"\x06" * 16, b"\x07" * 16
     scheduler._swa_tails[known] = 0.0
     scheduler._lookup_client = SimpleNamespace(
-        backend=SimpleNamespace(take_found_windows=lambda sid: [known, found])
+        backend=SimpleNamespace(
+            take_found_windows=lambda sid: [known, found],
+            take_dropped_windows=lambda sid: (),
+        )
     )
     scheduler._adopt_found_tails(SimpleNamespace(id=5))
     assert found in scheduler._swa_tails

@@ -500,6 +500,9 @@ def attention(
     layer.swa_hybrid = swa_hybrid
     layer.sliding_window = sliding_window
     layer.fused_prologue = fused
+    layer.uses_flydsl_prologue_store = False
+    layer._prologue_store_key = None
+    layer._prologue_store_plan = None
     layer.muse_q_scale = 0.125 if fused else None
     layer.muse_norm_eps = 1e-6
     layer.rotary_emb = rotary_emb
@@ -524,7 +527,10 @@ def forward_context(caches, *, prefill, slots, max_seqlen_q=8, **meta):
             )
         },
         attn_metadata=SimpleNamespace(
-            slot_mapping=slots, max_seqlen_q=max_seqlen_q, **meta
+            slot_mapping=slots,
+            max_seqlen_q=max_seqlen_q,
+            is_mixed=meta.pop("is_mixed", False),
+            **meta,
         ),
     )
 
@@ -546,9 +552,12 @@ def run_write(
 ):
     """``rope_cache`` on random inputs; returns (result, (q, k, v), (k_cache, v_cache,
     k_shape, v_shape), slots)."""
-    caches = empty_kv_caches(POOL_BLOCKS, KV_HEADS, DIM, PAGE)
-    if slots is None:  # scattered, distinct (3 is coprime to 160)
-        slots = (torch.arange(rows, dtype=torch.int64) * 3 + 1) % (POOL_BLOCKS * PAGE)
+    pool_blocks = max(POOL_BLOCKS, (rows + PAGE - 1) // PAGE + 1)
+    while (pool_blocks * PAGE) % 3 == 0:  # keep the step-3 slot walk unique
+        pool_blocks += 1
+    caches = empty_kv_caches(pool_blocks, KV_HEADS, DIM, PAGE)
+    if slots is None:  # scattered, distinct (3 is coprime to the pool's slots)
+        slots = (torch.arange(rows, dtype=torch.int64) * 3 + 1) % (pool_blocks * PAGE)
     q, k, v = qkv_inputs(rows, seed=rows + 7, q_heads=q_heads)
     ctx = forward_context(
         caches[:2], prefill=prefill, slots=slots, max_seqlen_q=max_seqlen_q
@@ -591,10 +600,10 @@ def test_verify_batch_skips_the_rows_of_a_negative_slot(fixed):
     [
         {"prefill": True, "rows": 16},
         {"prefill": False, "rows": 16, "max_seqlen_q": 4},
-        {"prefill": False, "rows": 129},
+        {"prefill": False, "rows": 513},
         {"prefill": False, "rows": 16, "q_heads": 16},
     ],
-    ids=["prefill", "q_len_4", "129_rows", "16_q_heads"],
+    ids=["prefill", "q_len_4", "513_rows", "16_q_heads"],
 )
 def test_other_batches_write_k_v_and_return_q_unencoded(fixed, case):
     out, (q, k, v), (k_cache, v_cache, k_shape, v_shape), slots = run_write(
@@ -641,17 +650,28 @@ def test_sliding_window_hybrid_layer_without_swa_slots_writes_nothing(fixed):
     assert bool((v_cache.view(torch.uint8) == 0x55).all())
 
 
-def test_fused_prologue_verify_hands_the_raw_projection_to_prologue_store(
+def test_fused_prologue_verify_hands_the_raw_projection_to_the_bound_store(
     fixed, stack, monkeypatch
 ):
-    calls = []
+    calls, binds = [], []
     q_back = torch.zeros(8, Q_HEADS, DIM, dtype=torch.float8_e4m3fn)
 
-    def prologue_store(*args):
-        calls.append(args)
-        return q_back
+    class FakePlan:
+        def accepts(self, qkv, position, slots):
+            calls.append(("accepts", position, slots))
+            return True
 
-    monkeypatch.setattr(stack["k1_store"], "prologue_store", prologue_store)
+        def __call__(self, qkv, position, cos, sin, scale, eps, slots):
+            calls.append((qkv, position, cos, sin, scale, eps, slots))
+            return q_back
+
+    def fake_bind(k_cache, v_cache, rope, k1, bound_qkv, bound_cos, bound_sin):
+        binds.append((k_cache, v_cache, rope, k1))
+        assert bound_qkv.shape[1] >= (Q_HEADS + 2 * KV_HEADS) * DIM
+        assert (bound_cos is None) == (not rope) and (bound_sin is None) == (not rope)
+        return FakePlan()
+
+    monkeypatch.setattr(stack["k1_store"], "bind_prologue_store", fake_bind)
     k_cache, v_cache, _, _ = empty_kv_caches(3, KV_HEADS, DIM, PAGE)
     cos = torch.randn(128, 1, 32).to(torch.bfloat16)
     sin = torch.randn(128, 1, 32).to(torch.bfloat16)
@@ -665,17 +685,64 @@ def test_fused_prologue_verify_hands_the_raw_projection_to_prologue_store(
     q_out, k_ret, v_ret, k_out, v_out, scale_k, scale_v = layer.rope_cache(
         q, k, v, qkv, position, ctx
     )
-    ((c_qkv, c_pos, c_cos, c_sin, c_scale, c_eps, c_k, c_v, c_slots),) = calls
+    assert binds == [(k_cache, v_cache, True, False)]
+    assert calls[0] == ("accepts", position, slots)
+    c_qkv, c_pos, c_cos, c_sin, c_scale, c_eps, c_slots = calls[1]
     assert q_out is q_back and k_ret is k and v_ret is v
     assert c_qkv is qkv and c_pos is position and c_slots is slots
     assert c_cos.shape == (128, 32) and torch.equal(c_cos, cos.view(128, 32))
     assert c_sin.shape == (128, 32) and torch.equal(c_sin, sin.view(128, 32))
     assert (c_scale, c_eps) == (0.125, 1e-6)
-    assert c_k is k_cache and c_v is v_cache and k_out is k_cache and v_out is v_cache
+    assert k_out is k_cache and v_out is v_cache
     assert scale_k is scale_v is layer._pa_decode_bf16_asm_scale
     assert layer._cache_format == "SHUFFLE"
-    # nothing else wrote the cache: the prologue kernel does
+    # nothing else wrote the cache: the bound store kernel does
     assert bool((k_cache.view(torch.uint8) == 0x55).all())
+
+
+def test_plan_rebinds_layer_flag_and_mixed_prefill_gate(
+    fixed, stack, monkeypatch, prologue_op
+):
+    ks = stack["k1_store"]
+    binds, launches = [], []
+    real_bind = ks.bind_prologue_store
+
+    def counting_bind(*args):
+        binds.append(args)
+        return real_bind(*args)
+
+    monkeypatch.setattr(ks, "bind_prologue_store", counting_bind)
+    monkeypatch.setattr(
+        ks, "_launch_triton_prologue_store", lambda *a: launches.append(a)
+    )
+    cos = torch.zeros(64, 1, 32, dtype=torch.bfloat16)
+    sin = torch.zeros(64, 1, 32, dtype=torch.bfloat16)
+    rotary = SimpleNamespace(cos_cache=cos, sin_cache=sin)
+    q, k, v = qkv_inputs(8, seed=31)
+    qkv, position = projection_rows(8, seed=32), torch.arange(8)
+    slots = torch.arange(8, dtype=torch.int64)
+    ca = empty_kv_caches(8, KV_HEADS, DIM, 64)
+    cb = empty_kv_caches(8, KV_HEADS, DIM, 64)
+    cache_a = SimpleNamespace(k_cache=ca[0], v_cache=ca[1])
+    cache_b = SimpleNamespace(k_cache=cb[0], v_cache=cb[1])
+    layer = attention(fixed, fused=True, rotary_emb=rotary)
+    # mixed prefill keeps the op chain; plain prefill takes the bound store.
+    for mixed, want_ops, want_packed in ((False, 0, 1), (True, 1, 1)):
+        ctx = forward_context(
+            ca[:2], prefill=True, slots=slots, scheduled_bs=1, is_mixed=mixed
+        )
+        layer.rope_cache(q, k, v, qkv, position, ctx)
+        assert len(prologue_op) == want_ops and len(launches) == want_packed
+    cos_v, sin_v = cos.view(64, 32), sin.view(64, 32)
+    plan_a = layer._prologue_store_for(cache_a, qkv, cos_v, sin_v)
+    assert plan_a is not None and plan_a.uses_flydsl is False and len(binds) == 1
+    assert layer._prologue_store_for(cache_a, qkv, cos_v, sin_v) is plan_a
+    plan_b = layer._prologue_store_for(cache_b, qkv, cos_v, sin_v)
+    assert plan_b is not None and plan_b is not plan_a and len(binds) == 2
+    layer.uses_flydsl_prologue_store = True
+    layer._prologue_store_key = None
+    plan_f = layer._prologue_store_for(cache_a, qkv, cos_v, sin_v)
+    assert plan_f is not None and plan_f.uses_flydsl is True and len(binds) == 3
 
 
 # ---- MuseFixedFp8Attention: the read ----------------------------------------------------------
@@ -1185,12 +1252,15 @@ def projection_inputs(rows, n=96, k=64):
         (33, False, True),
         (64, False, True),
         (128, False, True),
-        (129, False, False),
+        (136, False, True),
+        (256, False, True),
+        (512, False, True),
+        (513, False, False),
         (64, True, False),
         (40, True, False),
     ],
 )
-def test_projection_runs_fp8_only_for_decode_batches_of_33_to_128_rows(
+def test_projection_runs_fp8_only_for_decode_batches_of_33_to_512_rows(
     projection, rows, prefill, fp8
 ):
     qkvg, state = projection
@@ -1223,6 +1293,48 @@ def test_projection_hands_the_gemm_per_row_codes_and_scales(projection):
     bound = 0.0625 * x.double().abs() + row_amax.double().reshape(-1, 1) * 0.002
     assert bool(((back - x.double()).abs() <= bound).all())
     assert w is weight_fp8 and w_scale is scale
+
+
+@pytest.mark.parametrize(
+    "rows,prefill,want_fp8", [(40, False, True), (8, False, False), (64, True, False)]
+)
+def test_encoded_projection_slices_buffers_inside_window_and_uses_bf16_outside(
+    projection, monkeypatch, rows, prefill, want_fp8
+):
+    qkvg, state = projection
+    state.prefill = prefill
+    x, weight, weight_fp8, weight_scale = projection_inputs(rows)
+    codes_buf = torch.zeros((512, 64), dtype=torch.float8_e4m3fn)
+    scales_buf = torch.ones((512, 1), dtype=torch.float32)
+
+    def no_reencode(inp):
+        raise AssertionError("the encoded consumer must not re-encode x")
+
+    monkeypatch.setattr(qkvg, "encode_rows", no_reencode)
+    out = qkvg.muse_qkvg_project_encoded(
+        x, weight, weight_fp8, weight_scale, codes_buf, scales_buf
+    )
+    assert out.shape == (rows, 96) and out.dtype == torch.bfloat16
+    if want_fp8:
+        ((got_codes, got_weight, got_scales, got_w_scale),) = state.fp8_calls
+        assert got_codes.shape == (rows, 64) and got_scales.shape == (rows, 1)
+        assert got_codes.data_ptr() == codes_buf.data_ptr()
+        assert got_weight is weight_fp8 and got_w_scale is weight_scale
+        assert state.bf16_calls == []
+    else:
+        assert state.fp8_calls == [] and len(state.bf16_calls) == 1
+
+
+def test_encoded_projection_fake_shape(stack):
+    x = torch.zeros((40, 64), dtype=torch.bfloat16)
+    weight = torch.zeros((96, 64), dtype=torch.bfloat16)
+    codes = torch.zeros((512, 64), dtype=torch.float8_e4m3fn)
+    scales = torch.ones((512, 1), dtype=torch.float32)
+    weight_fp8 = torch.zeros((96, 64), dtype=torch.float8_e4m3fn)
+    out = stack["qkvg"]._muse_qkvg_project_encoded_fake(
+        x, weight, weight_fp8, torch.ones(96, 1), codes, scales
+    )
+    assert out.shape == (40, 96) and out.dtype == torch.bfloat16
 
 
 def test_qkvg_project_fake_has_the_shape_and_dtype_of_the_real_op(stack):

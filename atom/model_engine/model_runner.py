@@ -4811,12 +4811,12 @@ class ModelRunner:
     def _reserve_post_forward_descriptors(self) -> None:
         """Allocate the post-forward stores' pinned staging before serving
         (allocating it synchronizes), where they can occur: PAGE checkpoints
-        and a late prompt-end anchor, which only a P/D producer files
-        (`StateRebuild.late_anchor_tokens`, as `BlockManager` reads it)."""
+        and a late prompt-end anchor (`Config.late_anchor_tokens`, as
+        `BlockManager.late_anchor_tokens` reads it: a P/D producer's, or any
+        server of a kept offload-only ring)."""
         if self.state_runtime.checkpoint_spec is None:
             return
-        rebuild = self.config.state_rebuild
-        if rebuild is None or not rebuild.late_anchor_tokens:
+        if not self.config.late_anchor_tokens:
             return
         self.state_builder.reserve_checkpoint_descriptors(
             self._post_forward_descriptor_slots()

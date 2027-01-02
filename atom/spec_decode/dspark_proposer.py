@@ -4,6 +4,7 @@
 import logging
 from functools import partial
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -12,6 +13,10 @@ from torch.profiler import record_function
 
 from atom.distributed.dcp_utils import get_dcp_rank, get_dcp_world_size
 from atom.spec_decode.draft_graph import DraftGraph, StagedInput
+from atom.spec_decode.draft_window import (
+    DraftAuxWindowTarget,
+    prefill_ring_filter_ok,
+)
 from atom.spec_decode.drafter import (
     AuxCaptureSpec,
     Drafter,
@@ -632,6 +637,18 @@ class DSparkProposer(Drafter):
             # ring's table, then prepares it like a pool's.
             self._write_context = self._write_window_state_context
             self._block_tables = self._window_state_block_tables
+            self._bind_aux_window_source(builder)
+
+    def _bind_aux_window_source(self, builder) -> None:
+        """Tell the target model how to filter its aux taps when the draft
+        keeps its window as a ring: the model that declares
+        `DraftAuxWindowTarget` is handed the runner's ``draft_ring_slots``
+        buffer."""
+        runner = self.runner
+        target = runner.model
+        if not isinstance(target, DraftAuxWindowTarget):
+            return
+        target.bind_draft_window_aux(runner.forward_vars["draft_ring_slots"])
 
     @property
     def draft_tokens_per_seq(self) -> int:
@@ -1105,14 +1122,51 @@ class DSparkProposer(Drafter):
         self._context_kv_graphs = None
         return dropped
 
+    def _window_prefill_filtering_ok(self, forward_context, kw) -> bool:
+        """Whether a prefill context-KV write may drop the rows whose ring slot
+        is -1 (outside the draft's window): `prefill_ring_filter_ok` with no
+        extra model kwargs. Serves every kept-ring draft window
+        (`DraftWindowStateBuilder`), MiniMax-M3.1's included: each stages the
+        same ``draft_ring_slots`` batch mirror."""
+        return not kw and prefill_ring_filter_ok(forward_context, self.config)
+
     def _write_window_state_context(
         self, taps, positions, kw, forward_context, n
     ) -> None:
         """`compute_draft_kv`'s write for a draft window kept as per-request
         state (`DraftWindowStateBuilder`): its rows go to the ring's slots,
-        which the builder staged (`draft_ring_slots`)."""
+        which the builder staged (`draft_ring_slots`).
+
+        In prefill only the rows with a ring slot are kept: the rest are
+        outside the ring's window and are discarded after the projection
+        anyway (the target's row-sharded prefill also leaves their tap rows
+        unwritten).  Compact the taps, positions and slots to that mask before
+        the projection and the 5 layer writes; an all -1 batch returns with no
+        launch at all.  The mask is the builder's staged ``draft_ring_slots``
+        mirror, identical on every TP rank, so the row-parallel all-reduce and
+        all ranks' writes see the same row count.  Applies to every kept-ring
+        draft window, MiniMax-M3.1's included."""
         num_rows = positions.shape[0]
-        slot_mapping = self.runner.forward_vars["draft_ring_slots"].gpu[:num_rows]
+        ring = self.runner.forward_vars["draft_ring_slots"]
+        slot_mapping = ring.gpu[:num_rows]
+        ctx = forward_context.context
+        if self._window_prefill_filtering_ok(forward_context, kw):
+            ring_np = ring.np
+            running_tokens = ctx.running_tokens
+            if len(ring_np) >= num_rows and num_rows <= running_tokens:
+                mask = np.asarray(ring_np[:num_rows]) >= 0
+                if not mask.any():
+                    return
+                if not mask.all():
+                    idx = torch.as_tensor(
+                        np.flatnonzero(mask),
+                        dtype=torch.long,
+                        device=positions.device,
+                    )
+                    taps = [t.index_select(0, idx) for t in taps]
+                    positions = positions.index_select(0, idx)
+                    slot_mapping = slot_mapping.index_select(0, idx)
+                    num_rows = idx.numel()
         scheduled_bs = forward_context.context.scheduled_bs
         with record_function(f"draft_kv[bs={scheduled_bs} tok={min(n, num_rows)}]"):
             self.model.write_context_kv(taps, positions, slot_mapping, **kw)

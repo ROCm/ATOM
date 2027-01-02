@@ -67,7 +67,9 @@ def _build_verify_head(model, runner):
     from atom.models.muse_spark.mono.v2.lm_head import MuseV2VerifyHead
 
     try:
-        head = MuseV2VerifyHead(picks, max_num_tokens)
+        head = MuseV2VerifyHead(
+            picks, max_num_tokens, ratio_head=getattr(model, "verify_head", None)
+        )
     except (MonoUnsupported, GateRefused) as why:
         logger.info("%s verify head not bound: %s", WHAT, why)
         return None
@@ -117,7 +119,10 @@ class MonoDecodeModel(StepOverrideModel, nn.Module):
     @property
     def verify_head(self):
         if not self._verify_head_set:
-            self._verify_head_obj = _build_verify_head(self.model, self._runner)
+            head = _build_verify_head(self.model, self._runner)
+            if head is None:
+                head = getattr(self.model, "verify_head", None)
+            self._verify_head_obj = head
             self._verify_head_set = True
         return self._verify_head_obj
 

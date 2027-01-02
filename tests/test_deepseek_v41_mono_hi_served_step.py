@@ -26,7 +26,7 @@ def _context(monkeypatch, module, service, slot_mapping=None):
         attn_metadata=SimpleNamespace(
             served_by_round=service, slot_mapping=slot_mapping
         ),
-        context=SimpleNamespace(scheduled_bs=1),
+        context=SimpleNamespace(scheduled_bs=1, is_prefill=False),
     )
     monkeypatch.setattr(module, "get_forward_context", lambda: fwd)
 
@@ -89,7 +89,8 @@ def test_a_draft_window_kept_as_state_writes_the_context_at_its_ring_slots(
         slot_mapping
     )
     ring = SimpleNamespace(gpu=torch.arange(100, 108))
-    p.runner = SimpleNamespace(forward_vars={"draft_ring_slots": ring})
+    p.config = None
+    p.runner = SimpleNamespace(model=None, forward_vars={"draft_ring_slots": ring})
     # What `_build_draft_model` binds for a `DraftWindowStateBuilder`.
     p._write_context = p._write_window_state_context
     p.compute_draft_kv(torch.arange(6), torch.zeros(6, 4), None)
@@ -133,6 +134,7 @@ def test_the_context_writer_and_block_tail_are_bound_once_by_the_kv_builder(
         assert p._block_tables.__func__ is cls._pooled_block_tables
         assert p._block_tail.__func__ is cls._pooled_block_tail
     p = cls.__new__(cls)
+    p.runner = SimpleNamespace(model=None)
     p._bind_kv_writers(DraftWindowStateBuilder.__new__(DraftWindowStateBuilder), model)
     assert p._write_context.__func__ is cls._write_window_state_context
     assert p._block_tables.__func__ is cls._window_state_block_tables
@@ -162,7 +164,7 @@ def test_building_the_draft_binds_its_kv_writers(monkeypatch, proposer_module):
         draft_kv_dtype="bf16",
         use_dspark_with_draft=lambda: True,
     )
-    p.runner = SimpleNamespace()
+    p.runner = SimpleNamespace(model=None)
     p.config = SimpleNamespace(
         kv_cache_dtype="bf16",
         hf_config=SimpleNamespace(num_hidden_layers=3),

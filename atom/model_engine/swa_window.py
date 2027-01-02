@@ -801,6 +801,11 @@ class SwaWindowManager:
         for p in list(self._cold):
             self._free_page(p)
 
+    def page_ref_count(self, block_id: int) -> int:
+        """References pinned on `block_id`'s SWA page (0 when it holds no page)."""
+        page = self._page_of.get(block_id)
+        return 0 if page is None else self._ref[page]
+
     def held_pages(self, seq_id: int) -> dict[int, int]:
         return self._held.get(seq_id, {})
 
