@@ -336,6 +336,10 @@ pub struct RouterConfig {
     /// one on its device; 0, the default, ignores share groups.
     #[serde(default)]
     pub kv_share_weight: f64,
+    /// What a token a worker loads from the store under the pools of its share group
+    /// counts for in routing, against one on its device; 0, the default, ignores them.
+    #[serde(default)]
+    pub kv_dram_weight: f64,
     pub api_key: Option<String>,
     pub metrics: Option<MetricsConfig>,
     pub log_dir: Option<String>,
@@ -960,6 +964,7 @@ impl Default for RouterConfig {
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
             kv_storage_weight: 0.0,
             kv_share_weight: 0.0,
+            kv_dram_weight: 0.0,
             api_key: None,
             metrics: None,
             log_dir: None,
@@ -1170,11 +1175,13 @@ impl RouterConfig {
         matches!(self.backend, BackendType::Atom) && self.atom_pd_concurrent
     }
 
-    /// What `kv_share_weight` and `kv_storage_weight` count the tiers below a worker's
-    /// device cache for, as the `KvTiers` of the context built from this config hold them.
+    /// What `kv_share_weight`, `kv_dram_weight` and `kv_storage_weight` count the tiers
+    /// below a worker's device cache for, as the `KvTiers` of the context built from this
+    /// config hold them.
     pub fn kv_tier_weights(&self) -> TierWeights {
         TierWeights {
             shared: self.kv_share_weight,
+            dram: self.kv_dram_weight,
             stored: self.kv_storage_weight,
         }
     }

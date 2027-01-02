@@ -13,7 +13,8 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 use super::{
     hash,
     index::{HolderTable, Op, PrefixIndex},
-    match_groups, match_lanes, Copies, HolderId, Lane, Partition, PrefixHash,
+    match_backed, match_groups, match_lanes, BackingIndex, Copies, HolderId, Lane, Partition,
+    PrefixHash,
 };
 use crate::kv_events::{
     model::{DropReason, EngineHash, KvEvent, StoredBlock},
@@ -501,6 +502,82 @@ async fn a_lane_is_not_given_away_while_its_holder_is_held() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the lane was never freed");
+}
+
+/// The store under a share group's pools is counted to hold every block a holder of the
+/// group placed, whichever holder removes it, until an engine reports it missed, the group
+/// clears, or more came after it than the table keeps; a run is the blocks counted in it
+/// in a row from a start.
+#[test]
+fn a_store_keeps_what_its_holders_placed_until_it_is_missed_or_cleared() {
+    let stores = BackingIndex::new(4);
+    let (store, other) = (stores.hold().unwrap(), stores.hold().unwrap());
+    let seq: Vec<u32> = (0..33).collect();
+    let mut tables = [HolderTable::default(), HolderTable::default()];
+    let mut tell = |holder: usize, event: KvEvent| {
+        let (mut ops, mut backed) = (Vec::new(), Vec::new());
+        let placed = tables[holder].translate(&event, &mut ops, &mut backed);
+        (placed, store.apply(&mut backed))
+    };
+    // Tokens the store adds for a rank that holds `held` tokens without it.
+    let adds = |held: u32| match_backed(&seq, &[(store.clone(), held)])[0];
+    // Holder 0 places the first five blocks, holder 1 the first two and two of its own.
+    assert_eq!(tell(0, stored(0, &seq, 0..5, 4)), (Ok(()), 5));
+    assert_eq!(tell(1, stored(0, &seq, 0..2, 4)), (Ok(()), 5));
+    assert_eq!((adds(0), adds(8), adds(20), adds(32)), (20, 12, 0, 0));
+    assert_eq!(match_backed(&seq, &[(other.clone(), 0)]), [0]);
+    // Several ranks in one walk, each from its own start; a start past the prompt adds
+    // nothing.
+    {
+        let asked = [
+            (store.clone(), 16),
+            (other.clone(), 0),
+            (store.clone(), 4),
+            (store.clone(), 64),
+        ];
+        assert_eq!(match_backed(&seq, &asked), [4, 0, 16, 0]);
+    }
+    // What a holder removes stays; a block that was not placed is not told to the store.
+    let hashes = |blocks: std::ops::Range<usize>| -> Vec<EngineHash> {
+        blocks
+            .map(|b| engine_hash(0, &seq[..(b + 1) * 4]))
+            .collect()
+    };
+    let removed = KvEvent::Removed {
+        hashes: hashes(0..5),
+    };
+    assert_eq!(tell(0, removed), (Ok(()), 5));
+    assert_eq!(adds(0), 20);
+    let orphan = stored(0, &seq, 6..7, 4);
+    assert_eq!(tell(0, orphan), (Err(DropReason::UnknownParent), 5));
+    // A block an engine misses ends the run before it; one it never held changes nothing.
+    let missed = KvEvent::Missed {
+        hashes: hashes(2..3),
+    };
+    assert_eq!(tell(1, missed), (Ok(()), 4));
+    assert_eq!((adds(0), adds(12)), (8, 8));
+    assert_eq!(
+        tell(
+            1,
+            KvEvent::Missed {
+                hashes: hashes(7..8)
+            }
+        ),
+        (Ok(()), 4)
+    );
+    // Stored again by a holder that still has its parent, it is back.
+    assert_eq!(tell(1, stored(0, &seq, 2..3, 4)), (Ok(()), 5));
+    assert_eq!(adds(0), 20);
+    // Past what the table keeps, the oldest leave: the first two blocks, for two more.
+    store.keep(5);
+    assert_eq!(tell(1, stored(0, &seq, 3..7, 4)), (Ok(()), 5));
+    assert_eq!((adds(0), adds(8)), (0, 20));
+    // A clear of either holder empties the store, and the lane is free once it is dropped.
+    assert_eq!(tell(0, KvEvent::Cleared), (Ok(()), 0));
+    assert_eq!(adds(8), 0);
+    assert_eq!(stores.stats(), (0, 2));
+    drop((store, other));
+    assert_eq!(stores.hold().map(|store| store.lane()), Some(0));
 }
 
 fn resident_bytes() -> u64 {

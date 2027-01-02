@@ -113,6 +113,7 @@ Defaults are the CLI defaults.
 | | `no_tree` | No tree for the model and pool: a random healthy worker. | |
 | | `kv_affinity` | With `--kv-events`: the worker with the largest match rate over the KV tiers (its device cache, and its store at `--kv-storage-weight` per token), above the threshold, then the least loaded, at equal load one at random. | ratio |
 | | `kv_shared` | The same, where that worker's match rate counts what its engine will copy in from the device pools of its share group, at `--kv-share-weight` per token (0 by default, so the branch appears only once the flag is set). | ratio |
+| | `kv_dram` | The same, where that worker's match rate also counts what its engine will load from the DRAM store under the pools of its share group, at `--kv-dram-weight` per token (0 by default). | ratio |
 | `prefix_hash` | `ring_hit` | The hash ring owner of the first `--prefix-token-count` (256) tokens, when its load is at most `--prefix-hash-load-factor` (1.25) times the average load including this request. | |
 | | `load_balance_walk` | The owner is over that bound: the least-loaded worker within it, or the owner if none is. | |
 | | `fallback_least_load` | No ring, or the owner is not healthy: the least-loaded worker. | |
@@ -337,7 +338,8 @@ every `affinity` decision and any `relocate` that happened to pick it. With
 `--kv-events`, its `kv_affinity` decisions estimate the selection from the KV
 event index, short of the block of the prompt's last token, which the engine
 always computes. `kv_shared` decisions add what the engine will copy in from
-the device pools of its share group, which it reports cached as well. With
+the device pools of its share group, and `kv_dram` decisions what it will load
+from the DRAM store under those pools; the engine reports both cached as well. With
 `--kv-storage-weight`, they add what the engine will load from the Mooncake
 Store the worker reads, by ATOM's load rule. When that store does not answer,
 the match rate leaves the store out and the decision has no estimate. The
@@ -354,7 +356,12 @@ eviction, chat templates or KV offload. `kv_affinity` counts tokens: the
 blocks the index matches, short of the last token's block, and with
 `--kv-storage-weight` what the engine will load from the store, over the
 prompt's tokens; `kv_shared` also counts what the engine will copy in from its
-share group. It differs where the index is not the engine's cache at that
+share group, and `kv_dram` what it will load from the store under the group's
+pools. That store evicts without telling the router, which counts a block there
+until an engine reports it missed, so `kv_dram` estimates run high while the
+store is full. At a `--kv-share-weight` of 0 a `kv_dram` estimate leaves out
+what the engine copies in from its share group before the store's blocks, and
+runs low by it. It differs where the index is not the engine's cache at that
 moment: batches not applied yet, blocks evicted since, and predictions for a
 worker without exact events. A positive error means the router overestimated; a
 negative one means the engine reused more than predicted.
