@@ -266,6 +266,8 @@ def test_a_draft_step_reads_its_window_alone(bridges, monkeypatch):
     monkeypatch.setattr(bridges.sglang, "_geometry_serves_ratio", lambda *_: False)
     md, tables = MagicMock(swa_window=128, index_topk=512), torch.zeros(3, 3).int()
     md.kv_indptr_swa, md.kv_indptr_csa, md.kv_indptr_hca = tables
-    md.batch_id_per_q_token = md.csa_n_committed_per_token = torch.arange(2)
+    md.batch_id_per_q_token, visible = torch.arange(2), torch.zeros(3).int()
+    md.csa_n_committed_per_token = visible
     bridges.sglang.refresh_v4_decode_graph_window(md, torch.tensor([20, 5000]))
     assert tables.diff().tolist() == [[21, 128], [26, 640], [21, 167]]
+    assert visible.tolist() == [5, 1250, 0]

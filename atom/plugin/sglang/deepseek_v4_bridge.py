@@ -1942,7 +1942,7 @@ def refresh_v4_decode_graph_window(md, positions: torch.Tensor) -> None:
         swa_indptr=swa_indptr,
         csa_indptr=csa_indptr,
         hca_indptr=hca_indptr,
-        csa_n_committed_per_token=md.csa_n_committed_per_token,
+        csa_n_committed_per_token=md.csa_n_committed_per_token[:total],
         T_pad=total,
         win=win,
         index_topk=index_topk,

@@ -591,7 +591,7 @@ def build_v4_paged_decode_indptr(
 ) -> None:
     """Fill the three ragged indptr cumsums and the CSA per-token visibility.
 
-    Every argument is a persistent forward_vars buffer already on the device,
+    Every argument is a persistent buffer already on the device,
     so this replaces the host's per-token arithmetic, three numpy cumsums and
     four H2D copies with one launch. Call it before
     `write_v4_paged_decode_indices`, which reads all three indptrs.

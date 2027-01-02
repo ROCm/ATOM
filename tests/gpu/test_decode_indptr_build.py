@@ -126,15 +126,15 @@ def test_padded_tail_is_flat_and_zero():
 def test_a_position_past_its_sequence_is_not_clamped():
     """Positive control for a bound that was deleted, not a behaviour anyone
     wants. `min(per-token, ctx//ratio)` used to sit in both builders; it never
-    fired, because every caller derives `positions` FROM `context_lens` --
+    fired, because ATOM's callers derive `positions` FROM `context_lens` --
     `prepare_decode` and `build_for_cudagraph_capture` -- so `pos + 1 <= ctx`.
-    (SGLang's draft graph moves on from there, and has to be sized by position.)
     (Named, not cited by
     line: a line number in a docstring is stale the next time anyone edits
     above it, and these three were already wrong.)
 
-    Feeding a position past its sequence's context is therefore off-contract,
-    and this pins what the builders now do with it: answer from the position.
+    SGLang's draft graph does pass a position past its sequence's context: it
+    moves on by one token a step. This pins that the builders answer from the
+    position.
     A reader who re-adds the clamp on the theory that it guarded something will
     find this red, with the count it would have produced spelled out.
     """
