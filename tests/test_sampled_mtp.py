@@ -140,6 +140,7 @@ def make_proposer(m, monkeypatch, draft, max_bs, *, flag=True, dp=1, k=2, pcp=1)
             "top_ps": SimpleNamespace(gpu=torch.ones(max_bs)),
         },
         attn_metadata_builder=None,
+        gpu_forward_metrics=None,
     )
     p.aux_for = lambda hidden: None
     p._publish_draft_shape = lambda *args, **kwargs: None

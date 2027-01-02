@@ -67,6 +67,9 @@ class _Runners:
         self.values, self.stuck, self.asked, self.payloads = values, set(stuck), [], []
         self.errors, self.timeouts = errors or {}, {}
 
+    def call_func(self, *args, **kwargs):
+        """The metrics push's poll: no reply."""
+
     def utility_rpc(self, method, payload, timeout):
         self.asked.append(method)
         self.payloads.append(payload)
@@ -292,6 +295,8 @@ def test_an_unverified_rpc_error_reply_wedges_the_engine():
 
 def test_a_runner_rpc_that_raised_got_no_answer_and_wedges_the_engine():
     class _Broken:
+        call_func = _Runners.call_func
+
         def utility_rpc(self, *a, **k):
             raise OSError("the pipe is gone")
 
@@ -2112,6 +2117,8 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
 
     # (d) Utility utility_rpc raising _Unlisted (e.g. ZMQError) returns wedged instead of crashing.
     class _FailingMgr:
+        call_func = _Runners.call_func
+
         def utility_rpc(self, method, payload, timeout):
             raise _Unlisted("zmq transport error")
 

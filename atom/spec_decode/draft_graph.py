@@ -90,6 +90,8 @@ class DraftGraph:
     # Keyed by `running_bs` alone: a pass drafts the same tokens per sequence
     # on every step.
     _graph: ReqGraph = field(init=False, default_factory=ReqGraph)
+    # Its `gpu_forward_metrics` count each run's route.
+    _runner: Any = field(init=False, default=None, repr=False, compare=False)
 
     @property
     def name(self) -> str:
@@ -103,7 +105,7 @@ class DraftGraph:
         name = self.forward.__qualname__
         return f"{name}[{self.variant}]" if self.variant else name
 
-    def bind(self, config: "Config", device) -> "DraftGraph":
+    def bind(self, config: "Config", device, runner) -> "DraftGraph":
         """Give the declared pass its storage. Once, at drafter init.
 
         Buffers are allocated now rather than on first use: a capture bakes
@@ -114,6 +116,7 @@ class DraftGraph:
             f"{self.name} stages nothing, so a fabricated row has no buffer "
             f"to land in -- declare no pass rather than an unpaddable one"
         )
+        self._runner = runner
         if self.buffers_of is not None:
             assert self.buffers_of._buffers, f"{self.name} is bound before its owner"
             self._buffers = self.buffers_of._buffers
@@ -292,9 +295,14 @@ class DraftGraph:
         the eager pass hands it. Only ``capture_epilogue`` can put a survivor
         in there; the eager path allocates normally and needs no copy.
         """
+        metrics = self._runner.gpu_forward_metrics
         if running_bs not in self._graph:
+            if metrics is not None:
+                metrics.count_draft(False)
             out = self._to_capture(running_bs, **staged)
         else:
+            if metrics is not None:
+                metrics.count_draft(True)
             out = self._graph.replay(key=running_bs)
             if self.capture_epilogue:
                 out = _owned(out, self._graph.allocated(running_bs, out))

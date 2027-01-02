@@ -94,6 +94,8 @@ class V4MonoReqGraph(ReqGraph):
                 return output
             output = engine.session.forward(ids, positions)
             engine.model_forwarded()
+            if runner.gpu_forward_metrics is not None:
+                runner.gpu_forward_metrics.count_target(False)
             runner.forward_vars["outputs"][: output.shape[0]].copy_(output)
             return None  # TP8 computes its logits outside the native FULL graph.
         finally:

@@ -472,7 +472,11 @@ def test_draft_graph_replay_reads_serving_slots_after_reorder(monkeypatch, two_s
             "anchor_ids": StagedInput(),
             "anchor_positions": StagedInput(dtype=torch.int64),
         },
-    ).bind(SimpleNamespace(max_num_seqs=4), "cuda")
+    ).bind(
+        SimpleNamespace(max_num_seqs=4),
+        "cuda",
+        SimpleNamespace(gpu_forward_metrics=None),
+    )
     window = builder.cache.state.view("window")[0]
     window.normal_()
     before = builder.cache.backing.clone()

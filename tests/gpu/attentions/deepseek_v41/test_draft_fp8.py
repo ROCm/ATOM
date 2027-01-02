@@ -367,7 +367,11 @@ def test_native_draft_graph_replays_live_requests_queries_and_sources(
             "query": StagedInput((5, 64, 512), torch.bfloat16),
             "kv": StagedInput((5, 512), torch.bfloat16),
         },
-    ).bind(SimpleNamespace(max_num_seqs=4), "cuda")
+    ).bind(
+        SimpleNamespace(max_num_seqs=4),
+        "cuda",
+        SimpleNamespace(gpu_forward_metrics=None),
+    )
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):

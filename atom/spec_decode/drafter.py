@@ -428,7 +428,7 @@ class Drafter(abc.ABC):
 
     def _build_draft_graphs(self) -> None:
         self.draft_graphs: tuple[DraftGraph, ...] = tuple(
-            pass_.bind(self.config, self.device)
+            pass_.bind(self.config, self.device, self.runner)
             for pass_ in self._declare_draft_graphs()
         )
 

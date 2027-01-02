@@ -67,7 +67,11 @@ from atom.kv_transfer.disaggregation import (
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
-from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
+from atom.metrics.gpu import (
+    GPUForwardMetrics,
+    build_forward_metrics,
+    record_gpu_forward,
+)
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
@@ -1065,6 +1069,8 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
+    # Installed after the initialization warmup (`__init__`); None until then.
+    gpu_forward_metrics: GPUForwardMetrics | None = None
     # ``StepOverrideModel`` state bound once at init; class defaults keep a runner built without ``__init__`` (tests)
     # safe: no step override, no step preparation hook, no served step, no output settle.
     _step_override = None
@@ -1382,19 +1388,12 @@ class ModelRunner:
         # Install after initialization warmup, which is not request traffic.
         # Graph capture runs later via RPC and bypasses run_model, so its
         # timing decorator does not run during capture.
-        self.gpu_forward_metrics = None
-        if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER:
-            self.gpu_forward_metrics = GPUForwardMetrics(
-                lambda: torch.cuda.Event(enable_timing=True),
-                dp_rank=config.parallel_config.data_parallel_rank,
-                pp_rank=config.parallel_config.pipeline_parallel_rank,
-                tp_rank=self.rank,
-                engine_role=(
-                    ("decode" if config.disagg_is_decode else "prefill")
-                    if config.enable_rapidserve
-                    else "default"
-                ),
-            )
+        self.gpu_forward_metrics = build_forward_metrics(
+            config,
+            self.rank,
+            envs.ATOM_ENABLE_METRICS_DEVICE_TIMER,
+            lambda: torch.cuda.Event(enable_timing=True),
+        )
 
     def _init_expert_load(self, mono_decode_installed: bool) -> None:
         """Bind the target's placement before attaching any profiler consumer."""
@@ -4010,6 +4009,9 @@ class ModelRunner:
         # Single canonical shape check; contract owned by ForwardMode, which
         # short-circuits only on prefill. The padded step is the one it is for.
         forward_mode.assert_shape_contract(input_ids, forward_context.attn_metadata)
+        metrics = self.gpu_forward_metrics
+        if metrics is not None:
+            metrics.begin(batch, is_prefill)
 
         # Profiler label. Kind (prefix) distinguishes real/dummy and
         # eager/cudagraph; `tbo=1` marks a step that ran TBO ubatches; `tok`
@@ -4075,6 +4077,8 @@ class ModelRunner:
             # prefill, or a decode no request graph serves (enforce_eager / DP
             # peer prefill / bs above the largest captured graph). Either may
             # still replay a token graph (`ForwardMode.token_graph`).
+            if metrics is not None:
+                metrics.count_target(forward_mode.token_graph)
             with record_function(label):
                 if forward_mode.running_tokens > forward_mode.scheduled_tokens:
                     input_ids, positions = self._padded_inputs(forward_mode)
@@ -4227,6 +4231,8 @@ class ModelRunner:
                 if self._tr_hybrid_active():
                     # Replays its token graph when the step settled on one
                     # (`ForwardContext.tr_graph`).
+                    if metrics is not None:
+                        metrics.count_target(forward_mode.token_graph)
                     _ids, _pos = self._padded_inputs(forward_mode)
                     model_output = self.model(_ids, _pos)
                     # model_output is always a plain Tensor; drafter aux capture
@@ -4238,6 +4244,9 @@ class ModelRunner:
                         running_bs, forward_context.attn_metadata.max_seqlen_q
                     )
                 )
+                # A request graph that ran the step eagerly counted it already.
+                if metrics is not None:
+                    metrics.count_target(True)
                 # Drafter aux buffers (if any) refresh on replay: their in-place
                 # copy ops were captured into the graph.
                 hidden_states = self.forward_vars["outputs"][:running_tokens]

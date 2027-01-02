@@ -1,4 +1,6 @@
-"""Nonblocking, bounded device-event timing for real target-model forwards."""
+"""Per-forward metrics of a worker: how each real forward ran (a captured
+CUDA graph replayed, or eager), and opt-in nonblocking, bounded device-event
+timing of real target-model forwards."""
 
 import logging
 import math
@@ -8,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
 
-from prometheus_client import Histogram
+from prometheus_client import Counter, Histogram
 
 from atom.metrics.histogram import LATENCY_BUCKETS
 from atom.utils import envs
@@ -87,10 +89,20 @@ class ForwardLaunchLog:
         )
 
 
+def _is_real(batch) -> bool:
+    """A forward with requests: not a dummy DP step, not an empty one."""
+    return batch is not None and not batch.is_dummy_run and bool(batch.req_ids)
+
+
 class GPUForwardMetrics:
+    """The runner's one per-forward metrics object. On TP rank 0 it counts
+    each real forward's route (`count_target`, `count_draft`) in plain ints
+    that `poll` publishes; with an ``event_factory`` it also times the target
+    forwards (and keeps the launch log)."""
+
     def __init__(
         self,
-        event_factory,
+        event_factory=None,
         max_pending=256,
         max_requests=4096,
         *,
@@ -101,6 +113,7 @@ class GPUForwardMetrics:
         registry=None,
     ):
         self.event_factory = event_factory
+        self.is_timed = event_factory is not None
         self.max_pending = max_pending
         self.pending = deque()
         self.free = []
@@ -110,6 +123,12 @@ class GPUForwardMetrics:
             "tp_rank": str(tp_rank),
             "engine_role": engine_role,
         }
+        self._init_route_counts(labels, registry)
+        self.launch_log = None
+        self.max_requests = max_requests
+        self.requests = OrderedDict()
+        if not self.is_timed:
+            return
         self.steps = Histogram(
             "atom:gpu_forward_seconds",
             "Per-worker target forward step device-event duration, including stream communication/waits; excludes input preparation, sampling and drafting.",
@@ -124,13 +143,73 @@ class GPUForwardMetrics:
             buckets=LATENCY_BUCKETS,
             registry=registry,
         ).labels(**labels)
-        self.max_requests = max_requests
-        self.requests = OrderedDict()
         self.launch_log = (
             ForwardLaunchLog(engine_role, dp_rank, pp_rank, tp_rank)
             if envs.ATOM_FORWARD_LAUNCH_LOG
             else None
         )
+
+    def _init_route_counts(self, labels, registry):
+        # TP rank 0 alone, so a count is forwards, not forwards times TP ranks.
+        self.route_counts = None
+        self._target_slot = self._draft_slot = None
+        if labels["tp_rank"] != "0":
+            return
+        steps = Counter(
+            "atom:forward_steps",
+            "Real forwards by model, step phase and whether they replayed a "
+            "captured CUDA graph.",
+            ["dp_rank", "pp_rank", "engine_role", "model", "phase", "cudagraph"],
+            registry=registry,
+        )
+        # Every series exists from startup, so a zero reads as zero, not absent.
+        # Slot = 4 * model + 2 * phase + is_cudagraph.
+        self._route_series = [
+            steps.labels(
+                labels["dp_rank"],
+                labels["pp_rank"],
+                labels["engine_role"],
+                model,
+                phase,
+                cudagraph,
+            )
+            for model in ("target", "draft")
+            for phase in ("prefill", "decode")
+            for cudagraph in ("false", "true")
+        ]
+        self.route_counts = [0] * len(self._route_series)
+
+    def begin(self, batch, is_prefill: bool) -> None:
+        """Open a step's route counts for a real forward; any other forward
+        (dummy, empty) closes them, so its routes are not counted."""
+        slot = None
+        if self.route_counts is not None and _is_real(batch):
+            slot = 0 if is_prefill else 2
+        self._target_slot = slot
+        self._draft_slot = None if slot is None else slot + 4
+
+    def count_target(self, is_cudagraph: bool) -> None:
+        """The open step's target forward took its route. Once per step: the
+        first route counted stands."""
+        slot = self._target_slot
+        if slot is not None:
+            self.route_counts[slot + is_cudagraph] += 1
+            self._target_slot = None
+
+    def count_draft(self, is_cudagraph: bool) -> None:
+        """One draft pass of the open step took its route."""
+        slot = self._draft_slot
+        if slot is not None:
+            self.route_counts[slot + is_cudagraph] += 1
+
+    def _publish_route_counts(self):
+        counts = self.route_counts
+        if counts is None:
+            return
+        for i, n in enumerate(counts):
+            if n:
+                self._route_series[i].inc(n)
+                counts[i] = 0
 
     def _discard_request(self, req_id):
         state = self.requests.pop(req_id, None)
@@ -161,6 +240,11 @@ class GPUForwardMetrics:
         return states
 
     def poll(self):
+        """Publish the route counts and the device timings that completed."""
+        self._publish_route_counts()
+        self._poll_events()
+
+    def _poll_events(self):
         # Stop at the first unfinished event instead of scanning the backlog.
         # Other streams may finish sooner; their samples wait for the head.
         while self.pending:
@@ -198,11 +282,14 @@ class GPUForwardMetrics:
 
     @contextmanager
     def measure(self, batch):
-        self.poll()
+        if not self.is_timed:
+            yield
+            return
+        self._poll_events()
         log = self.launch_log
         if log is not None:
             log.num_forwards += 1
-        if batch is None or batch.is_dummy_run or not batch.req_ids:
+        if not _is_real(batch):
             yield
             return
         requests = self._request_chunks(batch)
@@ -233,11 +320,29 @@ class GPUForwardMetrics:
         self.pending.append((start, end, requests))
 
 
+def build_forward_metrics(config, rank, is_timed, event_factory):
+    """The runner's metrics object: route counts on TP rank 0 always, device
+    timing opt-in on every rank; None on a rank that does neither."""
+    if not (is_timed or rank == 0):
+        return None
+    return GPUForwardMetrics(
+        event_factory if is_timed else None,
+        dp_rank=config.parallel_config.data_parallel_rank,
+        pp_rank=config.parallel_config.pipeline_parallel_rank,
+        tp_rank=rank,
+        engine_role=(
+            ("decode" if config.disagg_is_decode else "prefill")
+            if config.enable_rapidserve
+            else "default"
+        ),
+    )
+
+
 def record_gpu_forward(func):
     @wraps(func)
     def wrapped(self, input_ids, batch=None):
         metrics = getattr(self, "gpu_forward_metrics", None)
-        if metrics is None:
+        if metrics is None or not metrics.is_timed:
             return func(self, input_ids, batch)
         with metrics.measure(batch):
             return func(self, input_ids, batch)

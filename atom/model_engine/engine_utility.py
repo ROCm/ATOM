@@ -31,7 +31,6 @@ from atom.model_engine.collective_rpc import (
 )
 from atom.model_engine.recapture import RECAPTURE_CMD, UtilityRecapture
 from atom.model_engine.sequence import BlockTable, SequenceStatus
-from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -1619,9 +1618,10 @@ class EngineUtilityHandler:
         caller to mistake for its own. Pushing removes the deadline, and with it
         the last off-loop writer on the control socket.
         """
-        # Poll ready device events even after the final forward. Workers write
-        # native metrics directly; this RPC has no response payload.
-        if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER and self.runner_mgr is not None:
+        # Publish the workers' forward route counts and poll ready device
+        # events, even after the final forward. Workers write native metrics
+        # directly; this RPC has no response payload.
+        if self.runner_mgr is not None:
             self.runner_mgr.call_func("poll_forward_metrics")
         if scheduler_metrics:
             self.output_queue.put_nowait(("METRICS", self.collect_metrics()))
