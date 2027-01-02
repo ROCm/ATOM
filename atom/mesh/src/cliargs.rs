@@ -399,9 +399,9 @@ pub struct CliArgs {
     /// host>:<its metrics port>"]},"key_rule":{"vllm_block":{"key_prefix":"<model
     /// dir>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<the stored group's number>","hash_algo":"sha256","seed":"<the
     /// engines' PYTHONHASHSEED, else leave out>","hash_block_size":<N>,"block_size":<N>}},"readers":["http://<prefill
-    /// host>:*"]}. A registered worker that a pattern of readers names reads it, its KV
-    /// events followed or not; /kv_storage/sources shows it and its readers. No lookup
-    /// asks it what it holds of a prompt
+    /// host>:*"]}. A registered worker of the model that a pattern of readers names reads
+    /// it, its KV events followed or not; /kv_storage/sources shows it and its readers. No
+    /// lookup asks it what it holds of a prompt
     #[arg(long = "kv-storage-source", value_parser = parse_storage_source, help_heading = "Routing Policy")]
     pub kv_storage_source: Vec<StorageSourceConfig>,
 

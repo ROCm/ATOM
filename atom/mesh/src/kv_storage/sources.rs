@@ -81,9 +81,15 @@ impl std::fmt::Debug for StorageBackend {
     }
 }
 
-/// `admin` with `***` for what its authority has before an `@`, parsed as a URL or not.
+/// `admin` with `***` for what its authority has before an `@`, parsed as a URL or not:
+/// the authority follows the scheme's colon, where a slash follows that, and every slash
+/// after it, two in a URL and any other number in one that is mistyped.
 fn without_userinfo(admin: &str) -> String {
-    let start = admin.find("://").map_or(0, |at| at + 3);
+    let scheme = admin
+        .find(':')
+        .filter(|&at| admin[at + 1..].starts_with('/'));
+    let rest = &admin[scheme.map_or(0, |at| at + 1)..];
+    let start = admin.len() - rest.trim_start_matches('/').len();
     let end = admin[start..]
         .find(['/', '?', '#'])
         .map_or(admin.len(), |at| start + at);
@@ -786,6 +792,7 @@ mod tests {
         };
         let named = |id: &str, model: &str| declared(id, model, &["*"]);
         let secret = "https://opsuser:s3cr3t@10.0.0.9:9003/path@x";
+        let led = |lead: &str| one(&format!("{lead}{}", &secret[8..]));
         for (source, why) in [
             (named(&"p".repeat(64), "m"), None),
             (admins(64), None),
@@ -802,6 +809,9 @@ mod tests {
             (one("http://10.0.0.9:9003 "), Some("hold a space")),
             (one("http://10.0.0.9:9003\\"), Some("or a backslash")),
             (one(secret), Some("carry a user")),
+            (led("http:///"), Some("carry a user")),
+            (led("http:/"), Some("an http(s) URL")),
+            (led("//"), Some("an http(s) URL")),
             (one("http://10.0.0.9:9003?keys=a"), Some("carry a query")),
             (one("http://10.0.0.9:9003/#top"), Some("carry a query")),
             (with_readers(0), Some("readers must list")),
