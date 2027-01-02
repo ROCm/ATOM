@@ -2476,8 +2476,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # next `begin`, which waits for these uploads once they are recorded.
             owner = self.model_runner.h2d_owner
             owner.resume()
-            self._build_dcp_indexer_prefill_meta(attn_metadata, bs, "")
-            owner.finish()
+            try:
+                self._build_dcp_indexer_prefill_meta(attn_metadata, bs, "")
+            finally:  # a build that fails leaves the owner usable, too
+                owner.finish()
 
         attn_metadata.dcp_indexer_gather_unbuilt = build
 
@@ -3024,6 +3026,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
 
     @functools.cached_property
+    def _lazy_index_gather(self) -> bool:
+        return self._indexer_fp4 and envs.ATOM_DCP_LAZY_INDEX_GATHER
+
+    @functools.cached_property
     def _dsa_row_parallel(self) -> bool:
         """Whether this builder plans row-parallel DSA prefill steps
         (`ATOM_DSA_ROW_PARALLEL_PREFILL`), decided once at the first prefill
@@ -3176,11 +3182,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             elif self.dcp_world_size > 1:
                 # A micro-batch's layers always gather; a dummy run's never do, and
                 # the memory profile must still count what a live step builds.
-                if (
-                    self._indexer_fp4
-                    and not (prefix or batch.is_dummy_run)
-                    and envs.ATOM_DCP_LAZY_INDEX_GATHER
-                ):
+                if self._lazy_index_gather and not (prefix or batch.is_dummy_run):
                     self._defer_dcp_indexer_prefill_meta(attn_metadata, bs)
                 else:
                     self._build_dcp_indexer_prefill_meta(attn_metadata, bs, prefix)

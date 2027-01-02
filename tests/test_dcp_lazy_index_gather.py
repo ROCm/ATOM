@@ -23,7 +23,9 @@ def _modules():
         yield
 
 
-def _prepared(monkeypatch, on=True, prefix="", dummy=False, fp4=True):
+def _prepared(
+    monkeypatch, on=True, prefix="", dummy=False, fp4=True, owner=None, plan=lambda: 0
+):
     """A sparse prefill's metadata out of `_finish_prefill_batch`, and the log of what
     was built for its gather and of its epoch's records."""
     monkeypatch.setenv("ATOM_DCP_LAZY_INDEX_GATHER", str(int(on)))
@@ -36,7 +38,7 @@ def _prepared(monkeypatch, on=True, prefix="", dummy=False, fp4=True):
             for name in ("block_tables", "cu_seqlens_q")
         },
         config=NS(index_cache_layout="mfma"),
-        h2d_owner=h2d.PublicationOwner("cpu", done),
+        h2d_owner=owner or h2d.PublicationOwner("cpu", done),
     )
     b._indexer_fp4, b._dcp_sparse_prefill_mode = fp4, "kv"
     b.dcp_rank, b.dcp_world_size, b.cp_kv_cache_interleave_size = 0, 8, 1
@@ -45,7 +47,7 @@ def _prepared(monkeypatch, on=True, prefix="", dummy=False, fp4=True):
     b._dcp_shard_lengths = lambda *a: (None, None, None, None)
     b._dcp_gathers = lambda *a: log.append("gather") or [(None,) * 3]
     b._build_dcp_indexer_fp4_prefill_meta = lambda *a, gather=True: log.append(
-        "plan" if gather else "tables"
+        plan() or "plan" if gather else "tables"
     )
     staged = NS(index_rows=NS(rows=1, passes=None), sparse_counts=[1], total_kv=0)
     staged.pcp_split = False
@@ -71,6 +73,15 @@ def test_the_first_layer_that_gathers_builds_it(monkeypatch):
     for _ in range(2):
         indexer_forward._index_cache(indexer, None, md, True)
         assert log == ["tables", "record", "gather", "plan", "record"]
+
+
+def test_a_build_that_fails_leaves_the_next_step_its_owner(monkeypatch):
+    done = NS(synchronize=lambda: None, record=lambda _: None)
+    owner = h2d.PublicationOwner("cpu", done)
+    md, _ = _prepared(monkeypatch, owner=owner, plan=lambda: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        md.dcp_indexer_gather_unbuilt(md)
+    owner.begin()
 
 
 @pytest.mark.parametrize(
