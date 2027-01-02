@@ -151,6 +151,8 @@ def test_random_churn_with_dedupe_keeps_the_free_list_exact(policy):
             pool.set_retention(None)
         assert pool.num_free + pool.num_used == pool.num_usable_blocks
         assert_buckets_exact(pool)
+        for block_id in [*pool._cached, *pool._protected]:  # `_take_free` trusts it
+            assert block_id in pool._free and pool.blocks[block_id].hash != -1
     handed = []
     while pool.num_free:
         block_id = pool.pop()
