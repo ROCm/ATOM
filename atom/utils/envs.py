@@ -2030,6 +2030,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",
+    # Over that boundary the last stage launches a batch before it reads back the
+    # sampled ids of the one before, also with a drafter that only writes context K/V
+    # (a P/D producer's); without a drafter it always does. Default off.
+    "ATOM_PP_LAST_STAGE_AHEAD": lambda: _flag_env("ATOM_PP_LAST_STAGE_AHEAD"),
     # Engram: read the n-gram tables with a device kernel over UVA instead of
     # gathering them on the host. Each rank's shard stays in host memory,
     # page-locked (`engram.host_memory.pin_rows`), not copied to HBM; the
