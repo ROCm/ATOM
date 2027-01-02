@@ -178,6 +178,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             metrics_port=worker_metrics_port(
                 cfg, self._config, self._rank, self._world
             ),
+            put_release_s=cfg.put_release_timeout_s,
         )
         # Before the probe, whose put may leave a write behind.
         self._taint_marker = TaintMarker(client)

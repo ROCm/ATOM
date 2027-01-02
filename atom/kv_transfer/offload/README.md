@@ -817,6 +817,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.load_pool_mib` | 1024 | Load region per worker, MiB. |
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
+| `mooncake_store.put_release_timeout_s` | 600 | Seconds after which a put that the master refuses to end may have written memory that is another key's by then, and marks the Store. Must not exceed the master's `--put_start_release_timeout_sec`. |
 | `mooncake_store.session_migrate_margin` | unset | With DP session affinity, lets a session move off its owner once the owner holds `max(1, margin × mean)` requests above the per-rank mean and another rank is as far below it; the new rank may then reuse the session's saved chunks from the Store, as much of the history its new prompt still starts with (by prompt hash chain), past the new rank's own cached prefix, as clears the load floor (`OFFLOAD_MIN_LOAD_TOKENS`) in whole chunks and, for a model whose per-request state resumes only at a checkpoint or replays below the hit, up to where the load can restore that state; routing charges it the rest as prefill. Unset keeps sessions pinned. Needs one shared pool (refused with `pools` on distinct masters) and a role that both saves and loads (`offload` / `kv_both`; otherwise ignored, with a warning). With DP across nodes, every rank must reach that same Store: each node checks only its own config. Must be >= 0. |
 | `mooncake_store.worker_metrics_port_base` | unset | Every worker serves its Mooncake client's own metrics over HTTP (`/metrics`), on port `base + dp_rank * W + rank`, where `W` is the workers of one DP replica (pipeline stages × TP) and `rank` the worker's place among them. Servers that share a host need ranges that do not overlap: Mooncake goes on without the endpoint when its port is taken, and says so only in its own log. The lookup clients serve none. The endpoint has no authentication, and Mooncake has to be new enough to offer it (v0.3.14 is). Refused with prefill context parallelism, whose workers share a Store rank. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
@@ -868,9 +869,9 @@ this worker config.
 - **Leases and timeouts.** A read lease lasts 10 s (`--default_kv_lease_ttl`);
   a get that completes later returns `LEASE_EXPIRED` and fails its load. Every
   transfer batch waits at most 60 s, hard-coded in Mooncake.
-  Leave the master's `--put_start_release_timeout_sec` at its default of 600 s or
-  above: it gives the memory of an unfinished put away after that time, and a put
-  that ends sooner than 600 s is taken to have written its own memory.
+  The master gives the memory of an unfinished put away after its
+  `--put_start_release_timeout_sec` (600 s). A master started with a lower value
+  needs `mooncake_store.put_release_timeout_s` at most that high.
 - **HBM.** The pool (1.25 GiB per worker by default, plus 2 MiB to align it)
   is allocated after the KV cache, and so are the staging buffers scattered
   windows go through: one per save and load thread, each at most

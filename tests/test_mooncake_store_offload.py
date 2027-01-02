@@ -4350,6 +4350,15 @@ def test_a_put_that_may_write_late_frees_its_slot_and_taints_the_store(
     assert (keys.STORE_TAINT_KEY in cluster.objects[MASTER]) is tainted
 
 
+def test_the_master_may_give_the_memory_of_a_put_away_sooner(cluster):
+    config = _config(extra=_extra(put_release_timeout_s=61))
+    worker = MooncakeStoreOffloadConnector(config)
+    worker._rank, worker._world = 0, 1
+    client = worker._open_client((None, StorePool(MASTER, METADATA)))
+    assert client.put_settled(store_client.ILLEGAL_CLIENT, 60.9, 4096)
+    assert not client.put_settled(store_client.ILLEGAL_CLIENT, 61, 4096)
+
+
 def test_a_failed_get_of_chunks_on_disk_quarantines_all_of_them(
     cluster, make_worker, monkeypatch
 ):

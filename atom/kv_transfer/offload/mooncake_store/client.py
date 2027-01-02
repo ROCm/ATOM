@@ -112,7 +112,8 @@ _ERROR_NAMES = {
 BATCH_WAIT_S = 60.0
 
 # Seconds after its start that the master takes the memory of a put that has not
-# ended and gives it to another key (its flag put_start_release_timeout_sec).
+# ended and gives it to another key: the default of its flag
+# put_start_release_timeout_sec (`mooncake_store.put_release_timeout_s`).
 PUT_RELEASE_S = 600.0
 
 # Seconds after which Mooncake closes the socket of a TCP transfer that makes no
@@ -240,12 +241,14 @@ class MooncakeStoreClient:
         protocol: str,
         rdma_devices: str,
         metrics_port: int | None = None,
+        put_release_s: float = PUT_RELEASE_S,
     ) -> None:
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
         self.one_round_bytes = one_round_bytes(protocol)
         self._owners_use_disk = False  # until a replica says so
         self.put_wait_s = _put_wait_s(protocol)
+        self.put_release_s = put_release_s
         self._calls = CallStats()
         store = _new_distributed_store()
         # Positional: pybind requires all seven. global_segment_size=0 mounts
@@ -430,11 +433,11 @@ class MooncakeStoreClient:
         writes that to memory the Store has since given to another key. A put
         that fails sooner got no connection, or the owner refused or reset it.
         One whose bytes arrived may have written another key's memory if the
-        master refused its end after ``PUT_RELEASE_S``.
+        master refused its end after ``put_release_s``.
         """
         return self.buffer_settled(rc, call_seconds, nbytes) and (
             int(rc) >= 0
-            or call_seconds < (PUT_RELEASE_S if _ended(rc) else self.put_wait_s)
+            or call_seconds < (self.put_release_s if _ended(rc) else self.put_wait_s)
         )
 
     def submission_bytes(self, keys: list[str], codes: list[int], nbytes: int) -> int:
