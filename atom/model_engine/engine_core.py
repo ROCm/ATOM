@@ -592,15 +592,19 @@ class EngineCore:
         Starts no new transfer, except that with ``ATOM_STORE_ASYNC_RENEW`` the
         metadata build may dispatch the GET of a load parked on its lease
         renewal. Runs nothing while weights or the KV pool may be released.
+        A held engine admits nothing: no admission gate is charged for the hold.
         """
+        self.scheduler.metrics.report_gates(())
         if self._is_rl_weights_offloaded or self._is_rl_kv_offloaded:
             return
         if self.has_pending_kv_work():
             self._advance_idle_kv_transfer(dispatch_new=False)
 
     def pause_generation(self, deadline: float) -> None:
-        """Schedule nothing until ``resume_generation``; what runs stays put."""
+        """Schedule nothing until ``resume_generation``; what runs stays put.
+        No admission gate is charged for what the pause's command waits for."""
         self._generation_paused = True
+        self.scheduler.metrics.report_gates(())
 
     def resume_generation(self) -> None:
         self._generation_paused = False
@@ -621,8 +625,10 @@ class EngineCore:
         """Get ready for a weight sync's first update, or raise.
 
         A single stage has nothing to wait for: its workers run the update
-        after any forward they were already sent.
+        after any forward they were already sent. No admission gate is charged
+        for the update.
         """
+        self.scheduler.metrics.report_gates(())
 
     def defer_memory_wake(self, args: dict, tags: tuple[str, ...]) -> bool:
         """Whether to wait for a separate confirmation before resuming work."""
@@ -643,9 +649,11 @@ class EngineCore:
         Output still owed to a held request is landed first (a held request
         is not preemptable; landed, it finishes): a request that lands its
         last token can hand off and start a KV send, which the wait below then
-        covers like any other.
+        covers like any other. No admission gate is charged for the wait or
+        the change.
         """
         scheduler = self.scheduler
+        scheduler.metrics.report_gates(())
         if scheduler.can_recompute_prompts:
             flush_owed_output(self)
         if self.has_pending_kv_work():

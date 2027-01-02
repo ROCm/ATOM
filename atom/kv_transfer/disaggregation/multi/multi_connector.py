@@ -960,6 +960,9 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             for c in self._connectors
         )
 
+    def holds_for_send(self, seq: Any) -> bool:
+        return any(c.holds_for_send(seq) for c in self._connectors)
+
     def protected_block_ids(self, seq: Any):
         """Union exact protections only when every deferring sub can narrow."""
 

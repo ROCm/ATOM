@@ -1627,7 +1627,9 @@ class EngineUtilityHandler:
             self.output_queue.put_nowait(("METRICS", self.collect_metrics()))
 
     def collect_metrics(self) -> dict:
-        """One rank's scheduler, KV, MTP, and cache metrics."""
+        """One rank's scheduler, KV, MTP, and cache metrics. Charges the
+        deferred-free seconds up to now, and ends the admission gates' once no
+        request waits; those of a blocked one are charged by its rank's passes."""
         if self.scheduler is None:
             result = {"enabled": False}
         else:
@@ -1714,6 +1716,8 @@ class EngineUtilityHandler:
 
             metrics = getattr(self.scheduler, "metrics", None)
             if metrics is not None:
+                if kv_pool is not None:
+                    self.scheduler.settle_time_counters()
                 parked = sum(
                     seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
                     for seq in self.scheduler.waiting

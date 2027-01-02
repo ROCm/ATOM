@@ -102,6 +102,8 @@ Observed in each scheduler; exported per DP rank. All carry
 | `atom:pd_admission_pending_requests` | Gauge, requests | Decode-side PD requests holding admission credits, by `state` (`receiving`, `ready`, `cancel_draining`). |
 | `atom:pd_admission_pending_kv_bytes` | Gauge, bytes | Physical receive-target bytes those requests hold, per D rank. |
 | `atom:pd_admission_deferred` | Counter, requests | Requests deferred by an admission limit, once per admission wait and `reason` (`bytes`, `free_kv`). |
+| `atom:prefill_admission_stops` | Counter, passes | Scheduling passes that left a request waiting for admission, one per pass, by the `reason` admission stopped (see below), and PP head passes skipped at the in-flight cap while a request waited (`pp_inflight`). |
+| `atom:prefill_admission_gate_seconds` | Counter, s | Wall seconds each admission `gate` (the same names as `reason`) held a waiting request, charged from one scheduling pass to the next: the gate the pass stopped at, those it set requests aside for, and `state_slots` and `max_num_seqs` whenever they are closed. Several gates each count the whole interval. |
 | `atom:decode_batch_size` | Histogram, requests | Real decode request rows per forward (`ScheduledBatch.total_seqs_num_decode`). Excludes dummy work and graph padding. |
 | `atom:prefill_request_tokens` | Histogram, tokens | `num_prompt_tokens - batch.num_cached_tokens` at first local prefill dispatch, floored at 0. Once per request. |
 | `atom:prefill_batch_tokens` | Histogram, tokens | `total_tokens_num_prefill` per real forward. One sample per chunk; excludes cached prefix, decode tokens and padding. |
@@ -111,6 +113,7 @@ Observed in each scheduler; exported per DP rank. All carry
 | `atom:decode_request_context_tokens` | Gauge, tokens | Exact logical context length at the first real decode dispatch. One sample per request sequence, preserved across preemption. Additional labels: `request_id`, `sequence_id`, `started_at` (Unix seconds). |
 | `atom:scheduler_requests` | Gauge, requests | Requests by scheduler state. Label `state`: `running`, `waiting` (excludes KV waits), `waiting_kv` (external KV load or shared-cache prefill wait). |
 | `atom:scheduler_kv_cache_blocks` | Gauge, blocks | KV block pool by state. Label `state`: `used`, `evictable`, `vacant`, `total`, where `used + evictable + vacant = total`. |
+| `atom:requests_deferred_free_seconds` | Counter, request-seconds | Time finished or aborted requests sit in deferred free (`atom:requests_deferred_free`), by the `leg` holding each: `send` (a P/D send, whatever else holds it too), `save` (an offload save alone), `load` (an aborted load still writing into its blocks). Sampled at each metrics push (`ATOM_METRICS_UPDATE_INTERVAL_S`): the time since the last push is charged to the requests held then. Its `rate()` is the mean number held. |
 
 Batch context histograms use fixed buckets through 8,589,934,592 tokens
 (1024 rows of 8,388,608 tokens). Uncached prompt token buckets end at 8,388,608.
@@ -147,6 +150,52 @@ cleaned; there is no automatic per-request expiry. Keep this option disabled
 for sustained serving and throughput benchmarks. Disabling it does not remove
 old samples from an existing metrics directory: restart the service with a fresh
 metrics directory, without deleting storage used by live workers.
+
+#### Prefill admission stops and gates
+
+Phase 2 of `Scheduler._schedule` admits waiting requests until something
+stops it. A pass that leaves a request still waiting counts one stop: where the
+loop stopped if a request waits behind it, else why the first waiter was set
+aside. A parked KV load (`WAITING_FOR_REMOTE_KVS`) was admitted already and
+does not count as waiting, nor does a request a drain holds back
+(`pause_generation(mode="drain")`). A P/D prefill server can walk past a head
+that does not fit yet; that head was set aside for `state_slots`, `kv_blocks`,
+`token_budget` or `cost_limit`.
+
+| Reason | Admission stopped because |
+| --- | --- |
+| `state_slots` | The request needs per-request state slots and the pool has none free (`can_allocate` refuses them first). |
+| `kv_blocks` | The KV pages do not fit, including the pages held for the decode reserve (`reserved_decode_blocks`) and the private pages a receive into a cached prefix needs; or `allocate` refused. |
+| `max_num_seqs` | Running requests, or the prefill rows of this pass, reached `max_num_seqs`. |
+| `load_parked_cap` | A request needing an external KV load would take a seat: running plus parked loads reached `max_num_seqs`. |
+| `token_budget` | The pass's prefill token budget is spent or kept for the long prompts in progress, or the next chunk does not fit it (an atomic prefill, a replay below its resume point, or the dynamic chunk limit). |
+| `cost_limit` | The DP prefill cost balance left no room, where the token budget alone would have had it. |
+| `decode_reserve` | The decode reserve left no prefill budget, or P/D admission (`pd_admission`) deferred a receive for its `bytes` or `free_kv` limit (also counted in `atom:pd_admission_deferred`). |
+| `tier_lookup` | Set aside: its offload tier lookup is unanswered, or the state offload holds it for a verdict. |
+| `inflight_prefix_wait` | Set aside: a running prefill is still computing its prefix, or the prefix is still being copied in from another rank's pool or the store. |
+| `decode_not_ready` | Set aside: the P/D connector's `admission_ready` said no. |
+| `prefill_delay` | The prefill delayer, `scheduler_delay_factor` or the shortest-first admission interval held prefill this pass. |
+| `pp_inflight` | No pass ran: the PP head's pipeline held `pp_max_inflight` batches while a request waited. One stop per skipped head iteration, so the count scales with the head's poll rate. |
+| `other` | Any other take-back (a declined lookup detach, a failed disown or state-leg drop), a bypass bound spent on parked loads, or a request the short-first order (`ATOM_PREFILL_SHORT_FIRST_ROWS`) keeps behind the long prompts in progress. |
+
+Gate seconds are reported once per pass: with a waiting request, `state_slots`
+and `max_num_seqs` are each judged on their own condition, plus the counted
+stop and every set-aside reason. A gate closed behind the stop is not seen: a
+full KV pool on a pass the prefill delayer held is charged to `prefill_delay`,
+so the seconds of `kv_blocks` are a lower bound. The time to the next report goes to every gate
+closed now, so shares can sum past 1 and are pass-granular (an interval
+includes the work between two passes, such as a forward). No gate is charged
+while the engine is held or once no request waits, which an engine that runs no
+pass notices at its next metrics push; an idle DP rank whose blocked request
+still waits keeps its gates. Stops and seconds are summed in the scheduler and
+written at most once a second, and at once when no gate is charged: a scrape can
+miss the last second of them, and an idle DP rank's blocked request adds nothing
+until that rank's next pass.
+
+Every scheduler exports every reason from zero, and only the base `Scheduler`
+counts them: a RapidServe server (`--enable-rapidserve`), whose prefill and
+decode schedulers run their own loops, and a PP stage past the head, which
+admits nothing, stay at zero.
 
 ### GPU forward timing
 
@@ -319,7 +368,8 @@ it on the event loop before rendering in a worker thread.
 | `metrics/request.py` | TTFT and token-weighted ITL instrument definitions and recording interfaces. |
 | `entrypoints/openai/request_timing.py` | Request lifecycle timing and generated-output detection. |
 | `entrypoints/openai/streaming_dispatch.py` | Streaming delivery, observation timing and live stream silence. |
-| `metrics/scheduler.py` | Scheduler observations using standard Histograms. |
+| `metrics/scheduler.py` | Scheduler observations using standard Histograms, plus the deferred-free and admission Counters. |
 | `metrics/gpu.py` | Bounded device-event lifecycle and standard Histograms. |
+| `metrics/summed_counters.py` | Counter increments summed in process and written at most once a second, or when forced. |
 | `metrics/histogram.py` | Shared latency bounds and the weighted ITL extension. |
 | `.github/scripts/atomesh/observability/` | Prometheus collection and HTML reporting. |
