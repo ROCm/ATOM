@@ -124,7 +124,8 @@ class ShortFirstOrder(ArrivalOrder):
     serves it now, a partial prefill has its own progress.
 
     A step overtakes a request when it gives prefill to a later arrival and
-    none to the request, which had prefill left and could have been admitted.
+    none to the request, which had prefill left and waited for neither KV nor a
+    load.
     A step that gives it prefill, or gives none to anybody after it, does not
     count: a queue of short requests alone never reaches the bound.
 
@@ -305,7 +306,7 @@ class ShortFirstOrder(ArrivalOrder):
 
     def _order_waiting(self, sched: Scheduler) -> int:
         """Put the head of `waiting` in this step's order: front tier, short,
-        long. Up to the first request that cannot be admitted now, which
+        long. Up to the first request that waits for KV or for a load, which
         nothing overtakes, as in arrival order.
 
         Returns how many of them are of the front tier or short, now the
@@ -456,14 +457,17 @@ class ShortestFirstAdmission(ArrivalOrder):
         (P/D, whose admission gate Phase 2 also walks past, is refused at
         startup). The count stops where
         admission's probe stops (an allocation refusal, the remote-KV slots,
-        an in-flight prefix wait). 0 when off, when no slot is free, or when
-        the partials would be left less than one aligned chunk unit. Probes
-        without recording."""
+        an in-flight prefix wait) and at a head past the step limit, beside
+        prompts in progress that each count up to their longest next chunk. 0
+        when off, when no slot is free, or when the partials would be left less
+        than one aligned chunk unit. Probes without recording."""
         cap = self.reserve_tokens
         slots = sched.max_num_seqs - len(sched.running)
         if cap <= 0 or slots <= 0 or not sched.waiting:
             return 0
         need = 0
+        limit = sched.step_limit if sched.step_limit.tokens else None
+        contexts: list[int] = []
         bm = sched.block_manager
         bypass = sched._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
         for seq in sched._waiting_prefills():
@@ -486,7 +490,13 @@ class ShortestFirstAdmission(ArrivalOrder):
                     break
                 resume = cached_blocks * bm.hash_block_size
                 if seq.offload_joint.kv_prefix_tokens > resume:
-                    continue  # Phase 2 loads it from the tier first
+                    # Phase 2 loads it from the tier first, or the step limit ends
+                    # Phase 2 there, for the chunk it would compute without the load.
+                    if limit is not None:
+                        end = _next_chunk_end(sched, seq, resume, budget)
+                        if not limit.admits(sched, {}, [], *contexts, end):
+                            break
+                    continue
                 if (
                     sched._local_prefill_coalescing
                     and sched._waits_for_inflight_prefix(seq, resume)
@@ -499,6 +509,10 @@ class ShortestFirstAdmission(ArrivalOrder):
             # The whole prefill, not one long-prefill-capped chunk.
             if need + tokens > cap:
                 break
+            if limit is not None:
+                contexts.append(seq.num_tokens)
+                if not limit.admits(sched, {}, [], *contexts):
+                    break
             need += tokens
             slots -= 1
         reserve = need
@@ -506,6 +520,98 @@ class ShortestFirstAdmission(ArrivalOrder):
         if budget - reserve < sched._chunk_alignment():
             return 0
         return reserve
+
+
+def _next_chunk_end(sched: Scheduler, seq: Sequence, start: int, budget: int) -> int:
+    """The furthest that a chunk of `seq` from `start` can end, in a step of `budget`."""
+    asks = sched._new_prefill_tokens(seq, start, max(start, seq.replay_until))
+    return start + min(asks, budget)
+
+
+class ContextCap:
+    """ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS (0: none): the most context a prefill
+    step's requests may have together, each padded to whole hash blocks. A step's
+    first request is always taken. It goes with any order above."""
+
+    def __init__(self, tokens: int = 0) -> None:
+        self.tokens = tokens
+        # The id of the waiting request that admission last stopped at. No early load
+        # starts behind it: once done it can go first, and take its room again. It does
+        # where this one is short of a seat or of KV or still loads itself, and under
+        # ATOM_SCHED_SHORTEST_FIRST_AGE_S.
+        self.held: int | None = None
+
+    def fits(
+        self,
+        sched: Scheduler,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        *ends: int,
+    ) -> bool:
+        """Whether chunks that end at these tokens can join the step's."""
+        if not self.tokens:
+            return True
+        contexts = [
+            seq.num_cached_tokens + chunk
+            for seq, chunk in zip(scheduled_seqs.values(), num_scheduled_tokens)
+        ]
+        contexts += ends
+        block = sched.block_manager.hash_block_size
+        padded = sum(-(-tokens // block) * block for tokens in contexts)
+        return len(contexts) == 1 or padded <= self.tokens
+
+    def admits(
+        self,
+        sched: Scheduler,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        *ends: int,
+    ) -> bool:
+        """The same for waiting requests, beside the prompts in progress that are not in
+        the step: those that wait for room in it, which goes to them first, and those
+        the prefill order resumes after admission. Admission stops at one that does not
+        fit, so that one is a step's first in the end."""
+        if not self.tokens:
+            return True
+        budget = sched.max_num_batched_tokens
+        resumed = [
+            _next_chunk_end(sched, seq, seq.num_cached_tokens, budget)
+            for seq in sched.running
+            if seq.is_partial_prefill
+            and seq.id not in scheduled_seqs
+            and seq.id not in sched._checkpoint_holds
+        ]
+        return self.fits(sched, scheduled_seqs, num_scheduled_tokens, *resumed, *ends)
+
+    def count_fitting(
+        self,
+        sched: Scheduler,
+        resumed: list[tuple[int, int]],
+        admitted: list[tuple[Sequence, int, int]],
+    ) -> int:
+        """How many `admitted` requests a step has room for beside the prompts it has
+        `resumed`, each given by its chunk's start and size."""
+        fresh = len(admitted)
+        if self.tokens:
+            ends = [start + chunk for start, chunk in resumed]
+            ends += [start + chunk for _, start, chunk in admitted]
+            while fresh and not self.fits(sched, {}, [], *ends):
+                ends.pop()
+                fresh -= 1
+        return fresh
+
+
+def choose_step_limit(config: Config) -> ContextCap:
+    """What bounds the requests a prefill step takes together, beside its tokens;
+    refused where nothing would ask it."""
+    tokens = envs.ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS
+    if tokens and config.enable_rapidserve:
+        # Its prefill scheduler batches ready prompts without this admission.
+        raise ValueError(
+            "ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS does not apply with "
+            "--enable-rapidserve"
+        )
+    return ContextCap(tokens)
 
 
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:

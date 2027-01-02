@@ -69,6 +69,7 @@ from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
     ArrivalOrder,
     choose_prefill_order,
+    choose_step_limit,
 )
 from atom.model_engine.queue_retention import WaitingRetention
 from atom.model_engine.request import RequestOutput
@@ -1549,6 +1550,7 @@ class Scheduler:
         # requests added since the previous schedule, the delayer's to weigh
         self._arrived_requests = 0
         self._local_prefill_coalescing = False
+        self.step_limit = choose_step_limit(config)
         self._inflight_prefix_wait: dict[int, int] = {}
         # Tier loads started early, and the skip reasons of those not started.
         self._early_load = EarlyLoadState()
@@ -1781,7 +1783,8 @@ class Scheduler:
 
     def _probe_local_prefill_work(self, limits: PrefillLimits) -> ProbedWork:
         budget = limits.tokens
-        pending = sum(chunk for _, chunk in self._partial_prefill_chunks(budget))
+        resumed = self._partial_prefill_chunks(budget)
+        pending = sum(chunk for _, chunk in resumed)
         prefillable = pending > 0
         if pending >= budget or len(self.running) >= self.max_num_seqs:
             return prefillable, min(pending, budget), 0, False
@@ -1789,14 +1792,19 @@ class Scheduler:
         walk = self._admission_walk(budget, pending)
         pending += sum(chunk for _, _, chunk in walk.admitted)
         prefillable = prefillable or walk.is_prefillable
+        # Not those that the step limit leaves out beside the prompts in progress: the
+        # initial ramp goes on while there are fresh ones. Their tokens count: a longer
+        # wait fills no step more.
+        fresh = self.step_limit.count_fitting(self, resumed, walk.admitted)
         if pending >= budget:
-            return True, budget, len(walk.admitted), False
-        return prefillable, pending, len(walk.admitted), walk.is_budget_stopped
+            return True, budget, fresh, False
+        return prefillable, pending, fresh, walk.is_budget_stopped
 
     def _partial_prefill_chunks(self, budget: int) -> list[tuple[int, int]]:
         """`(start, chunk)` of each partial prefill Phase 1 would resume this
         tick within `budget`, as it sizes them (`_partial_prefill_chunk`); a
-        held seq runs nothing."""
+        held seq runs nothing. The step limit, at which Phase 1 stops too, is
+        not applied."""
         chunks: list[tuple[int, int]] = []
         if not self._partial_prefill_count:
             return chunks
@@ -1849,7 +1857,8 @@ class Scheduler:
         arrival, or by the walk's gate check) can notice an expired
         admission. It does not foresee what Phase 2 learns only by admitting:
         a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
-        `pd_admission`'s check, an allocation that fails, a tier load (only
+        `pd_admission`'s check, the step limit (`choose_step_limit`), an
+        allocation that fails, a tier load (only
         the connector's match can tell; such a request counts as a local
         prefill), an eviction (an earlier admission's blocks can evict a
         later request's cached prefix or checkpoint, which then starts lower
@@ -2509,7 +2518,8 @@ class Scheduler:
     ) -> tuple[int, int]:
         """Phase 1 of `_schedule`: the next chunk of every partial prefill in
         `seqs` (`running`, or the part of it the prefill order names), until
-        one gets no room within `budget` (`_prefill_limits().tokens`)."""
+        one gets no room within `budget` (`_prefill_limits().tokens`) or the
+        step limit."""
         for seq in seqs:
             if num_seqs_prefill >= self.max_num_seqs:
                 break
@@ -2532,6 +2542,10 @@ class Scheduler:
                 cap_from=max(resume, seq.replay_until),
                 budget=budget,
             )
+            if not self.step_limit.fits(
+                self, scheduled_seqs, num_scheduled_tokens, start + chunk
+            ):
+                break  # waits for those in front of it
             if chunk:
                 self._resume_prefill(seq, start, hit=False)
                 chunk = self._finalize_prefill_chunk(seq, start, chunk)
@@ -3788,7 +3802,8 @@ class Scheduler:
         # ---- Phase 2: new requests from waiting ----
         # As many of its heads as the prefill order leaves to this pass: all,
         # in arrival order. Each head's answer is `_admission_decision`'s, the
-        # one the prefill probes' walk reads; this loop applies it.
+        # one the prefill probes' walk reads; this loop applies it, up to the step
+        # limit.
         heads_left = self.prefill_order.phase2_heads
         # Requests that keep their place, back at the head after the pass.
         prefix_waiters: deque[Sequence] = deque()
@@ -3863,6 +3878,15 @@ class Scheduler:
             hbm_probe = decision.hbm_probe
             num_cached_blocks = decision.num_cached_blocks
             lookup_detachable = decision.is_lookup_detachable
+
+            # Asked of one with a tier load too, whose chunk runs here if the tier
+            # refuses the load once its blocks are allocated.
+            if not self.step_limit.admits(
+                self, scheduled_seqs, num_scheduled_tokens, start + chunk
+            ) and not self._runs_no_prefill(seq):
+                self.step_limit.held = seq.id
+                self.waiting.appendleft(seq)
+                break
 
             if decision.is_offload_resume:
                 # Blocks already held from the pre-park allocate; no re-match,
@@ -5825,9 +5849,10 @@ class Scheduler:
         the load takes milliseconds.
 
         Here the blocks are allocated and the load submitted on any tick (HOLD
-        or FIRE), wherever the request waits; its load leaves with this tick's
-        batch (`build_connector_meta`) or the idle-dispatch path. Nothing else
-        moves earlier:
+        or FIRE), wherever the request waits, but not behind the one the step
+        limit last stopped at; its load leaves with this tick's batch
+        (`build_connector_meta`) or the idle-dispatch path. Nothing else moves
+        earlier:
           - the request stays where it is in `waiting`, and Phase 2 reaches
             it in that order (`_prioritize_ready_remote_kv_requests` moves a
             finished load up only when the head is blocked, a load in flight
@@ -5869,7 +5894,12 @@ class Scheduler:
         chunk = int(self.kv_connector.chunk_size or 0)
         hbs = bm.hash_block_size
         parked = 0
-        for seq in list(itertools.islice(self.waiting, 0, self._EARLY_LOAD_SCAN)):
+        head = list(itertools.islice(self.waiting, 0, self._EARLY_LOAD_SCAN))
+        if (held := self.step_limit.held) is not None:
+            ids = [seq.id for seq in head]
+            if held in ids:
+                head = head[: ids.index(held) + 1]
+        for seq in head:
             if parked >= self._EARLY_LOAD_PER_TICK:
                 break
             if not self._early_load_candidate(seq, state):

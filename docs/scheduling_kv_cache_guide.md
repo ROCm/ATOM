@@ -72,7 +72,9 @@ delayer's probes read the same per-request admission decision Phase 2 acts on
 
 1. Resume partial prefills from `running`, subject to the token budget,
    `long_prefill_token_threshold` and state-checkpoint chunk boundaries.
-2. Admit fresh or offload-resumed prefills from `waiting`. A fresh request calls
+2. Admit fresh or offload-resumed prefills from `waiting`, with
+   `ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS` up to the first that would take the
+   step's contexts past it. A fresh request calls
    `can_allocate(seq, record=False, block_hashes=hashes)` to obtain its HBM hit
    and check capacity (`-1` means refusal; `0` is a valid cold admission).
    After dependency-wait and token-budget checks, `record_allocation` commits
@@ -153,7 +155,7 @@ DP > 1, mixed prefill-decode and P/D with it.) `ShortFirstOrder`'s order is:
    step's token budget and cost target, never on top.
 
 Arrival order holds inside each group and nothing overtakes a request that
-cannot be admitted now. A step overtakes a request when it gives prefill to a
+waits for KV or for a load. A step overtakes a request when it gives prefill to a
 later arrival and none to the request, so a queue of short requests alone
 never reaches the bound, and a long prompt that reaches it goes ahead of the
 short ones until its prefill is done. A server with a KV connector, with

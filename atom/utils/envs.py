@@ -1912,6 +1912,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_SHORTEST_FIRST_AGE_S": lambda: max(
         0.0, float(os.getenv("ATOM_SCHED_SHORTEST_FIRST_AGE_S", "0") or "0")
     ),
+    # Most context a prefill step's requests may have together, unless it has only
+    # one: past ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS a DSA model's step leaves the
+    # row-parallel path (ATOM_DSA_ROW_PARALLEL_PREFILL=1). 0 (default) sets no limit.
+    "ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS": lambda: max(
+        0, int(os.getenv("ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS", "0") or "0")
+    ),
     # While a chunked prefill is in progress, leave up to this many tokens of
     # the step's prefill budget to waiting requests whose whole prefill fits
     # in it, so short requests are admitted beside the long prefill instead of
