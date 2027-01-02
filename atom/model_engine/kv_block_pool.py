@@ -40,7 +40,8 @@ class KVBlockPool(ABC):
     A block is free or held. A held block has `ref_count` holders. A free block
     may still carry content reachable by its hash until the pool hands it out
     again, so `allocate` — not `free` — is the eviction event, and `on_evict`
-    fires there.
+    fires there. `take_fresh` evicts too, but returns the hashes to its caller
+    instead of calling `on_evict`.
 
     Implementations expose these attributes:
 
@@ -148,6 +149,14 @@ class KVBlockPool(ABC):
     def allocate(self, block_id: int) -> Block:
         """Take `block_id` (from `pop`) for fresh content, evicting what it held."""
 
+    def take_fresh(self, count: int) -> tuple[list[int], list[int]] | None:
+        """Up to `count` blocks for fresh content in one call: those `prepare`,
+        then `pop` and `allocate` of each would hand out, in that order, and
+        the hashes whose content went for them, in the order it went, for the
+        caller to report (`on_evict` is not called). None, with nothing taken:
+        this pool hands blocks out one by one only."""
+        return None
+
     @abstractmethod
     def claim(self, block_id: int) -> Block:
         """Take a share of `block_id` for the content it already holds."""
@@ -219,8 +228,8 @@ class KVBlockPool(ABC):
     def take_removals(self) -> list[tuple[str, list[int]]]:
         """Blocks the backend found gone from a tier it does not evict itself,
         since the last call: `(medium, hashes)` pairs for the event stream.
-        What the pool itself evicts is told through `on_evict`. Empty for a
-        backend with no such tier."""
+        What the pool itself evicts is told through `on_evict`, or returned by
+        `take_fresh`. Empty for a backend with no such tier."""
         return []
 
     def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:

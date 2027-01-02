@@ -835,8 +835,10 @@ class BlockManager:
         self._index_changes += 1
         self._recent_index_changes.append(h)
 
-    def _record_evicted(self, h: int) -> None:
-        """A hash the block pool just dropped: report it, and settle the state.
+    def _record_evicted(self, *hashes: int) -> None:
+        """Hashes the block pool just dropped, in the order it dropped them:
+        report them, and settle the state. The pool calls it with one hash, a
+        run of blocks (`_take_fresh_run`) with all of its own.
 
         The crossing belongs here rather than in either pool — the two are
         addressed by one chained content hash and a prefix hit claims both, so
@@ -844,8 +846,9 @@ class BlockManager:
         Without this the state pool keeps handing slots to checkpoints nothing
         can reach and spends live ones to make room for them.
         """
-        self.total_evicted_blocks += 1
-        self._note_index_change(h)
+        self.total_evicted_blocks += len(hashes)
+        self._index_changes += len(hashes)
+        self._recent_index_changes.extend(hashes)
         if self._event_log is not None:
             # Evictions in a row report as one event: a load evicts a block for
             # each it brings in, a thousand at a time.
@@ -855,12 +858,31 @@ class BlockManager:
                 and last.medium == MEDIUM_GPU
                 and last.group_idx is None
             ):
-                last.block_hashes.append(h)
+                last.block_hashes.extend(hashes)
             else:
-                self._event_log.append(_make_block_removed([h]))
-        self._state_checkpoint_cache.unindex(h)
+                self._event_log.append(_make_block_removed(list(hashes)))
+        self._state_checkpoint_cache.unindex_many(hashes)
         if self.swa_checkpoints is not None:
-            self.swa_checkpoints.unindex(h)
+            for h in hashes:
+                self.swa_checkpoints.unindex(h)
+
+    def _take_fresh_run(self, block_table, count: int) -> bool:
+        """Append to `block_table`, in one call to the pool, the `count` blocks
+        `_fresh_block` would take one by one, or as many as the pool has. False,
+        with nothing done, where they have to go one by one: a checkpoint image
+        may be spent before a block is (`_ensure_page_units`), a block's window
+        page is dropped with its old content, or the pool hands no runs out."""
+        paged = self.paged_state_checkpoints
+        if self.swa is not None or (paged is not None and paged.has_image):
+            return False
+        run = self.kv.take_fresh(count)
+        if run is None:
+            return False
+        blocks, evicted = run
+        block_table.extend(blocks)
+        if evicted:
+            self._record_evicted(*evicted)
+        return True
 
     def _fresh_block(self) -> int:
         """Take a block for content this step is about to compute.
@@ -2592,7 +2614,9 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
-        self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
+        fresh = self.num_pool_blocks(len(seq)) - len(seq.block_table)
+        if not self._take_fresh_run(seq.block_table, fresh):
+            self.kv.prepare(fresh)
         for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
             seq.block_table.append(self._fresh_block())
         seq.num_cached_tokens = num_cached_blocks * hbs
