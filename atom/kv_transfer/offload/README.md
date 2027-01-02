@@ -868,6 +868,9 @@ this worker config.
 - **Leases and timeouts.** A read lease lasts 10 s (`--default_kv_lease_ttl`);
   a get that completes later returns `LEASE_EXPIRED` and fails its load. Every
   transfer batch waits at most 60 s, hard-coded in Mooncake.
+  Leave the master's `--put_start_release_timeout_sec` at its default of 600 s or
+  above: it gives the memory of an unfinished put away after that time, and a put
+  that ends sooner than 600 s is taken to have written its own memory.
 - **HBM.** The pool (1.25 GiB per worker by default, plus 2 MiB to align it)
   is allocated after the KV cache, and so are the staging buffers scattered
   windows go through: one per save and load thread, each at most

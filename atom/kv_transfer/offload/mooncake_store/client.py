@@ -111,6 +111,10 @@ _ERROR_NAMES = {
 # it: the Store takes a slice past that for one still under way.
 BATCH_WAIT_S = 60.0
 
+# Seconds after its start that the master takes the memory of a put that has not
+# ended and gives it to another key (its flag put_start_release_timeout_sec).
+PUT_RELEASE_S = 600.0
+
 # Seconds after which Mooncake closes the socket of a TCP transfer that makes no
 # progress (MC_TCP_PROGRESS_TIMEOUT_SEC), or of a put the owner has not
 # acknowledged once all of it is sent (MC_TCP_STATUS_TIMEOUT_SEC).
@@ -126,18 +130,6 @@ _LOOKUP_BATCH_KEYS = 8192
 # Why a batch must not name a key twice.
 _DUPLICATE_KEYS = "a duplicate collapses onto one buffer while both report success"
 
-# The master refused the put's start, so it has no memory of an owner.
-_PUT_REFUSED = frozenset(
-    {
-        NO_AVAILABLE_HANDLE,
-        OBJECT_ALREADY_EXISTS,
-        REPLICA_IS_NOT_READY,
-        TASK_PENDING_LIMIT_EXCEEDED,
-        TENANT_QUOTA_EXCEEDED,
-        TENANT_NOT_REGISTERED,
-    }
-)
-
 # Failures after which Mooncake has no transfer outstanding on the key's
 # buffer: every place a put of one memory replica, or a get of it or of an
 # object on an owner's disk, returns the code is before the transfer is
@@ -145,9 +137,15 @@ _PUT_REFUSED = frozenset(
 # when the transfer succeeded: a failed one keeps its own code. Left out:
 # TRANSFER_FAIL; INTERNAL_ERROR, the catch-all; and the file and DFS errors,
 # which a direct DFS read returns too (`_FAILED_BEFORE_POSTING`).
-_SETTLED_FAILURES = _PUT_REFUSED | frozenset(
+_SETTLED_FAILURES = frozenset(
     {
-        # The master refused the put's start or the get's query: those above.
+        # The master refused the put's start or the get's query.
+        NO_AVAILABLE_HANDLE,
+        OBJECT_ALREADY_EXISTS,
+        REPLICA_IS_NOT_READY,
+        TASK_PENDING_LIMIT_EXCEEDED,
+        TENANT_QUOTA_EXCEEDED,
+        TENANT_NOT_REGISTERED,
         # The client refused the call, or found no complete replica to read.
         INVALID_PARAMS,
         INVALID_REPLICA,
@@ -432,13 +430,11 @@ class MooncakeStoreClient:
         writes that to memory the Store has since given to another key. A put
         that fails sooner got no connection, or the owner refused or reset it.
         One whose bytes arrived may have written another key's memory if the
-        master refused its end: it takes the memory of a put that has not ended
-        after a time of its own (its flag put_start_release_timeout_sec), which
-        the client cannot read. So a refusal counts as that from ``put_wait_s`` on,
-        unless the put was refused at its start (``_PUT_REFUSED``).
+        master refused its end after ``PUT_RELEASE_S``.
         """
         return self.buffer_settled(rc, call_seconds, nbytes) and (
-            int(rc) >= 0 or int(rc) in _PUT_REFUSED or call_seconds < self.put_wait_s
+            int(rc) >= 0
+            or call_seconds < (PUT_RELEASE_S if _ended(rc) else self.put_wait_s)
         )
 
     def submission_bytes(self, keys: list[str], codes: list[int], nbytes: int) -> int:

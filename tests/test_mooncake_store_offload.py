@@ -1256,18 +1256,13 @@ def test_result_codes(cluster):
     client = _client()
     settled = client.buffer_settled
     wait, one_round = store_client.BATCH_WAIT_S, client.one_round_bytes
-    # A put refused at its start has no memory of an owner to write.
-    refused = (-200, -703, -705, -1401, -1700, -1701)
     # Returned only before the transfer is submitted or after it completed.
-    over = (-10, -400, -600, -601, -700, -702, -704, -706, -707, -801)
-    over += (-900, -901, -1010, -1200)
-    for code in (0, 4096, *refused, *over):
+    over = (-10, -200, -400, -600, -601, -700, -702, -703, -704, -705, -706, -707)
+    over += (-801, -900, -901, -1010, -1200, -1401, -1700, -1701)
+    for code in (0, 4096, *over):
         for seconds in (wait - 0.01, 3 * wait):
             assert settled(code, seconds, one_round + 1), code
-            # A late refusal of any other put's end may follow its write.
-            assert client.put_settled(code, seconds, one_round + 1) is (
-                seconds < wait or code >= 0 or code in refused
-            ), code
+            assert client.put_settled(code, seconds, one_round + 1), code
     # An owner that cannot read its disk posts nothing, whatever the size.
     for code in (store_client.FILE_OPEN_FAIL, store_client.FILE_READ_FAIL):
         assert settled(code, wait - 0.01, one_round + 1)
@@ -4333,16 +4328,18 @@ def test_a_late_transfer_never_reaches_a_reused_slot(
 
 
 @pytest.mark.parametrize(
-    ("seconds", "code"),
+    ("seconds", "code", "tainted"),
     [
         # TCP stalled: the owner still writes what the kernel had buffered.
-        (30.0, store_client.TRANSFER_FAIL),
-        # Another client took the key over; the master may have reused its memory.
-        (60.0, store_client.ILLEGAL_CLIENT),
+        (30.0, store_client.TRANSFER_FAIL, True),
+        # Another client took the key over. The put's bytes arrived in memory that
+        # was still its own, unless the master had given it away by then.
+        (599.0, store_client.ILLEGAL_CLIENT, False),
+        (600.0, store_client.ILLEGAL_CLIENT, True),
     ],
 )
 def test_a_put_that_may_write_late_frees_its_slot_and_taints_the_store(
-    cluster, make_worker, monkeypatch, seconds, code
+    cluster, make_worker, monkeypatch, seconds, code, tainted
 ):
     monkeypatch.setattr(CallClock, "seconds", lambda _self: seconds)
     worker, _ = make_worker(save_slots=8)
@@ -4350,7 +4347,7 @@ def test_a_put_that_may_write_late_frees_its_slot_and_taints_the_store(
     worker._client._store.put_codes[_key(request.chunk_hashes, 1)] = code
     worker._do_save_req(request)
     assert worker._pool.quarantined("save") == 0
-    assert keys.STORE_TAINT_KEY in cluster.objects[MASTER]
+    assert (keys.STORE_TAINT_KEY in cluster.objects[MASTER]) is tainted
 
 
 def test_a_failed_get_of_chunks_on_disk_quarantines_all_of_them(
