@@ -18,6 +18,7 @@ _M3 = SimpleNamespace(
     architectures=["MiniMaxM3SparseForConditionalGeneration"],
     text_config=SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"]),
 )
+_K3 = SimpleNamespace(model_type="kimi_linear", attn_res_block_size=12)
 _OTHER = SimpleNamespace(architectures=["DeepseekV3ForCausalLM"], model_type="x")
 _PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 
@@ -37,7 +38,7 @@ def _config(hf=_M3, kv=_PRODUCER, pp=4, tp=1, pcp=1, dcp=1, sp=1, dp=1):
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
-    for name in ("ATOM_PP_IPC", "ATOM_PP_MAX_INFLIGHT"):
+    for name in ("ATOM_PP_IPC", "ATOM_PP_IPC_K3", "ATOM_PP_MAX_INFLIGHT"):
         monkeypatch.delenv(name, raising=False)
     _arch(monkeypatch, "gfx950")
 
@@ -66,6 +67,14 @@ def _arch(monkeypatch, arch):
 )
 def test_only_an_m3_pp4_producer_with_one_rank_a_stage_takes_ipc(config, on):
     assert pp_ipc.pp_ipc_enabled(config) is on
+
+
+def test_the_k3_switch_adds_only_a_k3_producer_at_pp4_and_pp8(monkeypatch):
+    assert not pp_ipc.pp_ipc_enabled(_config(hf=_K3, pp=8))
+    monkeypatch.setenv("ATOM_PP_IPC_K3", "1")
+    assert all(pp_ipc.pp_ipc_enabled(_config(hf=_K3, pp=pp)) for pp in (4, 8))
+    others = [_config(hf=_K3, pp=2), _config(hf=_K3, kv={}), _config(pp=8)]
+    assert not any(map(pp_ipc.pp_ipc_enabled, [*others, _config(hf=_OTHER)]))
 
 
 def test_a_decoding_m3_server_keeps_nccl_and_the_stage_count_in_flight():

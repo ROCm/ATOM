@@ -111,7 +111,8 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
     busy = torch.randn(2048, 2048, device="cuda")
     dist.barrier()
     if rank == 1:
-        end = pp_ipc.PPIpcReceiver(MAX_ROWS, H, torch.bfloat16, AUX)
+        row_shapes = {"hidden_states": (H,), "residual": (H,)}
+        end = pp_ipc.PPIpcReceiver(MAX_ROWS, row_shapes, torch.bfloat16, AUX)
     else:
         end = pp_ipc.PPIpcSender()
     bad = torch.zeros((), dtype=torch.long, device="cuda")
