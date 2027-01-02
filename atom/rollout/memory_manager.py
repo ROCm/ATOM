@@ -5,9 +5,8 @@ import logging
 import os
 
 import torch
-import torch.distributed as dist
 
-from atom.distributed.group_agreement import group_max_each
+from atom.distributed.group_agreement import group_max_each, world_cpu_group
 from atom.process_env import expandable_segments
 from atom.rollout.weight_sync_record import is_calibrated
 from atom.utils.forward_context import reset_forward_context, set_kv_cache_data
@@ -61,16 +60,6 @@ def kv_release_refusal(runner) -> str | None:
     if runner.config.kv_transfer_config:
         return "a KV connector holds registrations for the pool"
     return runner.attn_metadata_builder.kv_release_refusal
-
-
-def _world_cpu_group():
-    """The CPU group of every rank `allocate_kv_cache`'s barrier spans; None
-    for a single rank."""
-    if not (dist.is_initialized() and dist.get_world_size() > 1):
-        return None
-    from aiter.dist.parallel_state import get_world_group
-
-    return get_world_group().cpu_group
 
 
 def release_cudagraphs(runner) -> None:
@@ -299,7 +288,7 @@ class MemoryManagerMixin:
             pending = self._weights_discarded or (
                 "kv_cache" not in tags and self._kv_cache_num_blocks is not None
             )
-            group = _world_cpu_group()
+            group = world_cpu_group()
             try:
                 failed, pending, recapture = group_max_each(
                     (not resumed, pending, graphs_released), group
@@ -511,7 +500,7 @@ class MemoryManagerMixin:
                 del self._graphs_backup_keys
             logger.info(f"{self.label}: CUDA graph recapture completed")
         except BaseException as exc:
-            if _world_cpu_group() is not None:
+            if world_cpu_group() is not None:
                 # Peers can already be blocked in a capture collective. GPU
                 # cleanup can wait on that group too. Exit so the worker
                 # monitor marks the engine unhealthy and stops its workers.

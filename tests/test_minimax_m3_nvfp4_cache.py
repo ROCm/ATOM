@@ -245,8 +245,10 @@ def test_a_tp4_rank_cuts_its_head_of_each_run_of_a_tp1_page(rank):
 
 
 MORIIO = {"kv_connector": "moriio", "kv_role": "kv_both"}
+FABRIC = {**MORIIO, "moriio_backend": "fabric", "moriio_mode": "write"}
 PD = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 STORE = {"kv_connector": "mooncake_store", "kv_role": "offload"}
+LMCACHE_MP = {"kv_connector": "lmcache_mp", "kv_role": "offload"}
 LMCACHE_BY_ANY_NAME = [
     OFFLOAD,
     {"kv_connector": "LMCacheConnectorV1", "kv_role": "offload"},
@@ -266,27 +268,33 @@ def test_lmcache_offload_takes_nvfp4_by_any_name(kvt):
         {**PD, "kv_role": "kv_consumer"},
         STORE,
         {"kv_connector": "multi", "connectors": [PD, STORE]},
+        MORIIO,
+        {
+            "kv_connector": "multi",
+            "connectors": [{**MORIIO, "kv_role": "kv_producer"}, OFFLOAD],
+        },
     ],
 )
-def test_nvfp4_pages_run_under_mooncake_pd_and_store(kvt):
+def test_nvfp4_pages_run_under_pd_and_the_store(kvt):
     check(kv_transfer_config=kvt, **NV)
 
 
 @pytest.mark.parametrize(
-    "kvt",
+    "kvt, named",
     [
-        MORIIO,
-        {"kv_connector": "multi", "connectors": [MORIIO, OFFLOAD]},
         # every leaf, not any: P/D beside an offload tier that moves no NVFP4 page
-        {
-            "kv_connector": "multi",
-            "connectors": [PD, {"kv_connector": "lmcache_mp", "kv_role": "offload"}],
-        },
+        ({"kv_connector": "multi", "connectors": [PD, LMCACHE_MP]}, "lmcache_mp"),
+        (
+            {"kv_connector": "multi", "connectors": [FABRIC, LMCACHE_MP]},
+            "lmcache_mp, moriio_fabric",
+        ),
     ],
 )
-def test_one_transport_that_moves_no_nvfp4_pages_refuses_nvfp4(kvt):
+def test_one_transport_that_moves_no_nvfp4_pages_refuses_nvfp4(kvt, named):
     with pytest.raises(
-        ValueError, match="only under lmcache_offload, mooncake, mooncake_store$"
+        ValueError,
+        match="only under lmcache_offload, mooncake, mooncake_store, moriio, "
+        f"not under {named}$",
     ):
         check(kv_transfer_config=kvt, **NV)
 
@@ -400,13 +408,12 @@ def test_the_store_namespace_hashes_the_draft_kv_dtype(monkeypatch):
     assert build_page_namespace(fp8, chunk, 1) != build_page_namespace(bf16, chunk, 1)
 
 
-LMCACHE_MP = {"kv_connector": "lmcache_mp", "kv_role": "offload"}
-
-
 @pytest.mark.parametrize(
     "kvt",
     [
+        # MORIIO moves NVFP4 pages, but no draft beside them; FABRIC moves none
         MORIIO,
+        FABRIC,
         # every leaf, not any: declaring transports beside one that does not declare
         {"kv_connector": "multi", "connectors": [PD, LMCACHE_MP]},
         {
