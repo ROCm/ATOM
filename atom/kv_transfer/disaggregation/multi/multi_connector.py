@@ -527,6 +527,13 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             if callable(bind):
                 bind(block_manager)
 
+    def ask_tier_again(self, seq: Any) -> bool:
+        """Have the offload tier look `seq`'s prefix up anew."""
+        if not self._prefetch_tier().ask_tier_again(seq):
+            return False
+        self._load_winner.pop(seq.id, None)
+        return True
+
     def lookup_pending(self, seq: Any) -> bool:
         """True while any sub's external-tier lookup for `seq` is in flight."""
         return any(c.lookup_pending(seq) for c in self._connectors)
@@ -581,7 +588,8 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
                 prefetch(seqs)
 
     def offer_lookups(self, seqs: Any) -> None:
-        """Let each sub start lookups for arrived requests (input IO thread)."""
+        """Let each sub start lookups for arrived requests (input IO thread), or for
+        waiting ones without one (`ShortestFirstOrder`, scheduler thread)."""
         seqs = list(seqs)
         for connector in self._connectors:
             offer = getattr(connector, "offer_lookups", None)

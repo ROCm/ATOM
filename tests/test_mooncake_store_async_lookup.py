@@ -92,6 +92,165 @@ def test_arrival_offer_cannot_overtake_terminal_cleanup():
         lookup.close()
 
 
+def _store_scheduler(lookup):
+    from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
+    from atom.kv_transfer.offload.mooncake_store.scheduler import (
+        MooncakeStoreOffloadScheduler,
+    )
+
+    client = AsyncStoreLookup(SimpleNamespace(lookup=lookup, close=lambda: None))
+    sched = MooncakeStoreOffloadScheduler.__new__(MooncakeStoreOffloadScheduler)
+    sched._looked_up_at = {}
+    sched._replaced_hits = {}
+    ChunkedOffloadSchedulerBase.__init__(
+        sched, MockConfig(kv_cache_block_size=16), chunk_size=256, lookup_client=client
+    )
+    return sched, client
+
+
+def test_a_failed_repeat_keeps_an_answer_only_the_memo_holds(monkeypatch):
+    """A repeat that was not taken dropped the load spec, and the held answer went
+    with it at the next dispatch."""
+    from atom.model_engine.sequence import Sequence
+
+    answers = [512, None]
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    sched, client = _store_scheduler(lambda _seq, lookup_id=None: answers.pop(0))
+    seq = Sequence(list(range(4096)), 16)
+    sid = str(seq.id)
+    try:
+        sched.offer_lookups([seq])
+        wait_until(lambda: client.answered(sid), "first answer")
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+        with monkeypatch.context() as m:
+            m.setattr(client, "submit", lambda *a, **k: False)
+            assert not sched.ask_tier_again(seq)
+        sched.build_connector_meta()
+        assert sid not in sched._lookup_results
+        assert sched.ask_tier_again(seq)
+        wait_until(lambda: client.answered(sid), "second answer")
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+    finally:
+        client.close()
+
+
+def test_a_waiting_request_is_looked_up_anew(monkeypatch):
+    """Its first answer is kept however long it waits, until it is asked for again:
+    by then the turn before it is stored."""
+    from atom.model_engine.sequence import Sequence
+
+    held, gate = [512], Event()
+    gate.set()
+
+    def lookup(_seq, lookup_id=None):
+        assert gate.wait(WAIT_S)
+        return held[0]
+
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    sched, client = _store_scheduler(lookup)
+    seq = Sequence(list(range(4096)), 16)
+    sid = str(seq.id)
+    try:
+        sched.offer_lookups([seq])
+        wait_until(lambda: client.answered(sid), "first answer")
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+        held[0] = 3072
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+        # A lookup that is not taken leaves the answer there was, as old as it was.
+        asked_at = sched._looked_up_at[sid]
+        with monkeypatch.context() as m:
+            m.setattr(client, "submit", lambda *a, **k: False)
+            assert not sched.ask_tier_again(seq)
+        assert sched._looked_up_at[sid] == asked_at
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+        gate.clear()
+        sched._lookup_defer_since[sid] = 0.0  # the first answer came after its window
+        assert sched.ask_tier_again(seq)
+        assert not sched._load_specs and sid not in sched._lookup_results
+        # Out: admission waits for it, from now on, and it is not sent twice.
+        assert sched.lookup_would_defer(seq) and sched.lookup_pending(seq)
+        assert not sched.ask_tier_again(seq)
+        gate.set()
+        wait_until(lambda: client.answered(sid), "second answer")
+        assert not sched.lookup_pending(seq)
+        assert sched.get_num_new_matched_tokens(seq) == (3072, True)
+        # Its load is on the way: nothing to ask.
+        sched._active_load_operations[sid] = (seq, 1)
+        assert not sched.ask_tier_again(seq)
+        assert sched._lookup_results[sid] == (seq, 3072)
+        sched._active_load_operations.clear()
+        # Nor where the server only saves, while an earlier request with the same id
+        # holds an answer, or after a load of its own failed.
+        other = Sequence([1], 16)
+        for name, value in (
+            ("_do_load", False),
+            ("_lookup_results", {sid: (other, 9)}),
+            ("_load_failed_seqs", {sid: seq}),
+        ):
+            with monkeypatch.context() as m:
+                m.setattr(sched, name, value)
+                assert not sched.ask_tier_again(seq)
+        assert sched.ask_tier_again(seq)
+    finally:
+        gate.set()
+        client.close()
+
+
+@pytest.mark.parametrize("min_load, asked", [("0", True), ("8192", False)])
+def test_a_repeated_lookup_that_fails_keeps_the_old_answer(
+    monkeypatch, min_load, asked
+):
+    """And one that could never lead to a load is not sent."""
+    from atom.model_engine.sequence import Sequence
+
+    held, gate = [512], Event()
+    gate.set()
+
+    def lookup(_seq, lookup_id=None):
+        assert gate.wait(WAIT_S)
+        return held[0]
+
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", min_load)
+    sched, client = _store_scheduler(lookup)
+    seq = Sequence(list(range(4096)), 16)
+    sid = str(seq.id)
+    try:
+        if not asked:
+            sched.get_num_new_matched_tokens(seq)
+            assert not sched.ask_tier_again(seq)
+            return
+        sched.offer_lookups([seq])
+        wait_until(lambda: client.answered(sid), "first answer")
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+        held[0], asked_at = None, sched._looked_up_at[sid]
+        assert sched.ask_tier_again(seq)
+        wait_until(lambda: client.answered(sid), "second answer")
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+        assert sched._looked_up_at[sid] == asked_at
+        # Still out when admission asks: the old answer, and it can be asked again.
+        gate.clear()
+        assert sched.ask_tier_again(seq)
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+        gate.set()
+        wait_until(lambda: sid not in client.pending_ids(), "the dropped query")
+        assert sched.ask_tier_again(seq)
+    finally:
+        client.close()
+
+
+def test_the_multi_connector_asks_its_tier_again():
+    multi = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
+    asked = []
+    producer = SimpleNamespace(is_offload=False)
+    tier = SimpleNamespace(
+        is_offload=True, ask_tier_again=lambda seq: asked.append(seq) or seq.id == 1
+    )
+    multi._connectors, multi._load_winner = [producer, tier], {1: 0, 2: 0}
+    first, second = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    assert multi.ask_tier_again(first) and not multi.ask_tier_again(second)
+    assert asked == [first, second] and multi._load_winner == {2: 0}
+
+
 def test_failed_lookup_warning_is_rate_limited_and_preserves_nonanswer(caplog):
     client = AsyncStoreLookup(
         SimpleNamespace(lookup=lambda *args, **kwargs: None, close=lambda: None)

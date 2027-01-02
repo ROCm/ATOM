@@ -7,7 +7,8 @@ A `Scheduler` chooses one order object when it is built (`choose_prefill_order`)
 and calls it three times in `Scheduler._schedule`: to arrange `waiting` before
 the remote-KV pass (`arrange_waiting`); for Phase 1 (`resume`), the partial
 prefills in progress, before Phase 2 admits from `waiting`; and once Phase 2 is
-done (`after_admission`). Those calls, and what the order sets for the Phase 2
+done (`after_admission`). It also reports every answer of a KV tier to it
+(`on_tier_answer`). Those calls, and what the order sets for the Phase 2
 between them (`held`, `phase2_heads`), are all the scheduler knows of it.
 
 `ArrivalOrder`, the default, leaves `waiting` as it stands, resumes the partial
@@ -23,6 +24,13 @@ order below it runs with a KV connector.
 prefill left ahead of the long prompts, inside a step the DP group has already
 agreed on: the delayer's decision, the step's cost target and the long-prefill
 cap are not its to change.
+
+`ShortestFirstOrder` (ATOM_PREFILL_SHORTEST_FIRST_CREDIT) orders the waiting
+requests and the prompts in progress together, by the prefill each has left less
+a credit for its wait, and gives out seats, state slots, blocks and tier loads by
+the same key. It is for a server with a Mooncake Store tier, a P/D producer among
+them, which `ShortestFirstAdmission` refuses. A server runs one of these orders:
+startup refuses the switches of two.
 """
 
 from __future__ import annotations
@@ -30,8 +38,10 @@ from __future__ import annotations
 import itertools
 import math
 import time
+import weakref
 from typing import TYPE_CHECKING
 
+from atom.kv_transfer.offload.load_math import chunk_floor, tier_load_tokens
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.utils import envs
 
@@ -90,6 +100,10 @@ class ArrivalOrder:
         `resume` left for after it, within the step's whole `budget`. Nothing,
         in arrival order."""
         return num_seqs_prefill, num_batched_tokens
+
+    def on_tier_answer(self, sched: Scheduler, seq: Sequence) -> None:
+        """The connector was asked about `seq`: in vain, if its lookup is still out.
+        What it said is in `seq.offload_joint.kv_prefix_tokens`."""
 
 
 ARRIVAL_ORDER = ArrivalOrder()
@@ -508,21 +522,413 @@ class ShortestFirstAdmission(ArrivalOrder):
         return reserve
 
 
+class _Room:
+    """The seats, state slots and blocks a step can still admit requests into.
+
+    A hybrid model keeps the state at a prompt's end as an image in the pool the KV
+    lives in. A pool filled with live KV has no room for it: the image is dropped, and
+    the next turn computes again what this one did. So with others in the pool the
+    room of `IMAGES` of them is not given out: as many as end while one is on its way
+    through the pipeline and to the tier."""
+
+    IMAGES = 24
+
+    def __init__(self, sched: Scheduler) -> None:
+        self._blocks = sched.block_manager
+        # A request without a load needs only a place among the running ones.
+        self._seats = sched.max_num_seqs - len(sched.running)
+        self._loading = sched._num_parked_remote_kv
+        self._slots = self._blocks.free_state_groups()
+        # Kept back once another request is in the pool or has its place here.
+        self._images = self._blocks.state_image_units(self.IMAGES)
+        self._others = bool(
+            sched.running
+            or sched._num_parked_remote_kv
+            # Finished, with KV a pending send or save still holds.
+            or sched.deferred_free_blocks
+        )
+        # Promised in this step.
+        self._pages = 0
+
+    def has_seat(self, *, load: bool) -> bool:
+        return self._seats > (self._loading if load else 0)
+
+    def fits(self, seq: Sequence, *, load: bool) -> bool:
+        """Whether there is room for `seq` beside those that took theirs before."""
+        if not self.has_seat(load=load):
+            return False
+        if seq.has_per_req_cache and self._slots <= 0:
+            return False
+        need = self._blocks.admission_need(seq)
+        images = self._images if self._others else 0
+        return (
+            need >= 0
+            and self._blocks.admission_fits(images + self._pages + need)
+            # Admission would put it off: the next one gets its place.
+            and not (load and self._blocks.awaits_state_verdict(seq))
+        )
+
+    def take(self, seq: Sequence, *, load: bool) -> None:
+        self._others = True
+        self._pages += self._blocks.admission_need(seq)
+        self._slots -= seq.has_per_req_cache
+        if load:
+            self._loading += 1
+        else:
+            self._seats -= 1
+
+
+class ShortestFirstOrder(ArrivalOrder):
+    """The request with the least prefill left first, waiting or in progress, on a
+    server with a Mooncake Store tier (a P/D producer with KV offload, which
+    `ShortFirstOrder` refuses).
+
+    The key is the tokens left less `credit` tokens for every second since
+    arrival, so a long prompt goes before later short ones in the end; until then
+    it runs in what they leave of a step. "Left" is what follows the prefix the
+    request resumes from: a finished load's, the tier's hit, or HBM's. The tier's
+    answers are read here, before anybody takes tokens. A request whose answer is
+    out waits for it, as long as the connector would have admission wait, and is a
+    cold one after that until an answer comes (`_waits_for_tier`).
+
+    Waiting requests that go before every prompt in progress are admitted first
+    (`phase2_heads`), then the prompts in progress take the rest of the step in the
+    same order (`after_admission`). When all of them fit into the step, or nobody
+    goes before, `resume` gives the prompts in progress their tokens first. A
+    waiting request is compared with the best prompt in progress only: one whose
+    key lies between two of those goes after both. A step orders the first `SCAN`
+    requests of `waiting`.
+
+    Seats, state slots and blocks go out by the same key, to loads and to cold
+    requests alike (`_Room`). Phase 2 sees those that got a place and nobody else. No
+    blocks are kept back for a request that finds too few: smaller ones pass it for as
+    long as they keep the pool full, however long it has waited.
+
+    With `ahead` a load starts only once less than that many tokens of prefill go
+    before its request. A load takes a fraction of a second and a loaded request
+    keeps a seat, a state slot and its blocks for as long as it waits. What it
+    loaded also ages: a turn that follows the one before it within seconds is
+    answered while that one is still being stored, and would compute again what the
+    tier holds long before its turn. So a request that near its turn whose answer
+    is older than `stale` seconds is asked about once more first, loads and cold
+    prompts alike. Without `ahead` a load starts as soon as its lookup has answered
+    and there is room for it."""
+
+    SCAN = 256
+    # Tier answers read in one step, and lookups sent anew in one.
+    ASKS = 32
+    AGAIN = 8
+    # Tokens a new answer has to be able to save.
+    WORTH = 1024
+
+    def __init__(self, credit: float, ahead: int = 0, stale: float = 2.0) -> None:
+        self.credit = credit
+        self.ahead = ahead
+        self.stale = stale
+        # Requests the connector has been asked about since they came or ran last: when
+        # first for the answer it gives, and the tokens that lets each skip.
+        self._answers: weakref.WeakKeyDictionary[Sequence, tuple[float, int]] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._deferred: list[Sequence] = []
+        # Of the step under way.
+        self._now = 0.0
+        self._asks = self._again = self._windows = 0
+
+    def on_tier_answer(self, sched: Scheduler, seq: Sequence) -> None:
+        # A later read of the same answer makes it no younger.
+        asked = self._answers[seq][0] if seq in self._answers else time.time()
+        self._answers[seq] = asked, sched.block_manager.tier_reach(seq)
+
+    def _key(self, seq: Sequence, left: int) -> float:
+        return left - self.credit * max(0.0, self._now - seq.arrive_time)
+
+    def resume(
+        self,
+        sched: Scheduler,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        num_seqs_prefill: int,
+        num_batched_tokens: int,
+        budget: int,
+    ) -> tuple[int, int]:
+        self._now = time.time()
+        self._deferred = []
+        partials: list[tuple[float, int, int, int, Sequence]] = []
+        if sched._partial_prefill_count > 0:
+            holds = sched._checkpoint_holds
+            for i, seq in enumerate(sched.running):
+                if seq.is_partial_prefill and seq.id not in holds:
+                    # As its next chunk is sized, with the rows it replays.
+                    has = seq.num_cached_tokens
+                    start = sched.block_manager.replay_start(seq, has, hit=False)
+                    left = seq.num_tokens - start
+                    asks = sched._new_prefill_tokens(
+                        seq, start, max(has, seq.replay_until)
+                    )
+                    partials.append((self._key(seq, left), i, left, asks, seq))
+            partials.sort()
+        ahead, self.phase2_heads, first = self._order_waiting(sched, partials)
+        counts = num_seqs_prefill, num_batched_tokens
+        if not partials:
+            return counts
+        ordered = [entry[-1] for entry in partials]
+        tokens = sum(entry[3] for entry in (*partials, *first))
+        if ahead and num_batched_tokens + tokens >= budget:
+            self._deferred = ordered
+            self.phase2_heads = ahead
+            return counts
+        return sched._resume_partial_prefills(
+            ordered, scheduled_seqs, num_scheduled_tokens, *counts, budget
+        )
+
+    def after_admission(
+        self,
+        sched: Scheduler,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        num_seqs_prefill: int,
+        num_batched_tokens: int,
+        budget: int,
+    ) -> tuple[int, int]:
+        # A victim of preemption asks the tier again: what it computed may be there.
+        for seq in scheduled_seqs.values():
+            self._answers.pop(seq, None)
+        counts = num_seqs_prefill, num_batched_tokens
+        deferred, self._deferred = self._deferred, []
+        if deferred and num_batched_tokens < budget:
+            counts = sched._resume_partial_prefills(
+                deferred, scheduled_seqs, num_scheduled_tokens, *counts, budget
+            )
+        return counts
+
+    def _waits_for_tier(self, sched: Scheduler, seq: Sequence) -> bool:
+        """Whether the tier's answer for `seq` is still to come or to be read; reads
+        it when it is there, `ASKS` of them a step. The wait for a lookup that is out
+        ends with the connector's defer window. The Store answers one lookup after
+        the other, so no more windows run at a time than Phase 2 would start: those
+        of a whole burst would end in the queue."""
+        conn = sched.kv_connector
+        # A hit that was read stays ready until its load starts.
+        if sched._is_offload_prefill_resume(seq) or conn.held_tier_hit(seq):
+            return False
+        if seq not in self._answers:
+            conn.offer_lookups([seq])  # a burst leaves some unsent when it arrives
+        # Also of one that admission asked about in vain, past its window.
+        if conn.lookup_ready(seq):
+            if self._asks <= 0:
+                return True
+            self._asks -= 1
+            self._answers.pop(seq, None)  # dated by a question in vain
+            sched._query_connector_prefill_match(seq, skip=False)
+            return False
+        if not sched._head_waits_on_tier_lookup(seq):
+            return False
+        if self._windows <= 0:
+            return True
+        self._windows -= 1
+        return conn.lookup_pending(seq)
+
+    def _ask_again(self, sched: Scheduler, seq: Sequence, tokens: int) -> bool:
+        """Send the lookup of `seq`, near its turn, anew if its answer is old and a
+        longer one would save something; it then waits for that one."""
+        if (
+            seq not in self._answers
+            or self._again <= 0
+            or tokens < self.WORTH
+            or self._now - self._answers[seq][0] <= self.stale
+            or not sched.kv_connector.ask_tier_again(seq)
+        ):
+            return False
+        self._again -= 1
+        del self._answers[seq]
+        return True
+
+    def _reach_fell(self, sched: Scheduler, seq: Sequence) -> bool:
+        """Whether the tier no longer has the state image its answer counted on: `seq` is
+        then sized anew, from the next step on."""
+        reach = sched.block_manager.tier_reach(seq)
+        read, counted = self._answers.get(seq, (0.0, 0))
+        fell = reach < counted
+        if fell:
+            self._answers[seq] = read, reach
+        return fell
+
+    def _left(self, sched: Scheduler, seq: Sequence) -> tuple[int, int, bool] | None:
+        """Tokens `seq` has to compute, those it asks of its first step, and whether it
+        loads from the tier first. None while it waits for a prefix that a prompt in
+        progress is computing."""
+        waiter = sched._tier_waiter_resume(seq)
+        if waiter is not None:
+            # From where the forward starts, below the load's end on a replay. The
+            # long-prefill cap does not cut what a load left.
+            left = seq.num_tokens - waiter[1]
+            return left, left, False
+        if seq.offload_load_failed and seq in self._answers:
+            # The load this answer led to failed and took the blocks with it: the
+            # connector answers differently now.
+            sched._query_connector_prefill_match(seq, skip=False)
+        bm = sched.block_manager
+        # No room for it now: `_Room` finds that out as well.
+        hit = max(0, bm.can_allocate_memoized(seq)) * bm.hash_block_size
+        _, held = self._answers.get(seq, (0.0, 0))
+        if sched._local_prefill_coalescing and sched._wait_for_inflight_prefix(
+            seq, max(hit, held)
+        ):
+            return None
+        chunk = sched.kv_connector.chunk_size
+        if seq.has_per_req_cache and bm.state_offload is not None:
+            # State and KV come together, however little KV that is (`tier_reach`), or
+            # the state alone.
+            loads = held > hit or bm.state_off_hbm(seq, hit // bm.hash_block_size)
+        else:
+            # Admission lowers what HBM holds to a whole chunk and loads from there,
+            # but for a state that only a checkpoint restores (`lower_hit_to_chunk`).
+            lowers = not seq.has_per_req_cache or bm.state.transfer.replays
+            # A hit that HBM covers, or too small for the connector, is computed.
+            loads = tier_load_tokens(
+                chunk_floor(hit, chunk) if lowers else hit,
+                held,
+                chunk,
+                sched.config.offload_min_load_tokens or 0,
+            )
+        start = (
+            sched._resume_start_after_tier_load(seq, max(hit, held))
+            if loads
+            else bm.replay_start(seq, hit, hit=True)
+        )
+        asks = sched._new_prefill_tokens(seq, start, hit)
+        # A replay that loads its KV first parks like any load.
+        return max(1, seq.num_tokens - start), asks, bool(loads or seq.replay_kv_load)
+
+    def _work_ahead(
+        self, sched: Scheduler, entries: list[tuple[float, int, int]]
+    ) -> list[tuple[float, int, int]]:
+        """What computes in key order before a load not yet started: `entries`, and
+        the loads on their way, anywhere in `waiting`."""
+        work = [entry[:3] for entry in entries]
+        for seq in sched.waiting:
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                left = sched.pending_prefill_tokens(seq)
+                work.append((self._key(seq, left), -1, left))
+        return sorted(work)
+
+    def _order_waiting(
+        self, sched: Scheduler, partials: list[tuple[float, int, int, int, Sequence]]
+    ) -> tuple[int, int, list[tuple[float, int, int, int, bool, Sequence]]]:
+        """Put the head of `waiting` in this step's order; `partials` are the prompts
+        in progress, the best key first. Returns how many requests Phase 2 has to see
+        before they run, how many it may see at all, and those among the first that
+        compute.
+
+        Phase 2 ends at the first request that finds no seat, no state slot or no
+        blocks, and a request whose load is done holds all three until it runs. A
+        request without them in front of it therefore costs the step the tokens of
+        every finished load behind it, and with all of them held by finished loads
+        nothing would run again. So what is free is given out here, the best key
+        first, and those left without go last, out of Phase 2's reach. So do the
+        loads whose turn is far (`ahead`): of a better key, the prompts in progress,
+        the loads on their way and everybody with a place count as going before.
+        Those that a P/D decode has made no room for yet go behind all of `waiting`:
+        any number of them may stand in front of one it has."""
+        ended: list[Sequence] = []
+        # Each with its key, its place in `waiting` and what `_left` says of it.
+        runs: list[tuple[float, int, int, int, bool, Sequence]] = []
+        takers: list[tuple[float, int, int, int, bool, Sequence]] = []
+        # Out of Phase 2's reach: nobody waits for what cannot run.
+        rest: list[Sequence] = []
+        gated: list[Sequence] = []
+        head = list(itertools.islice(sched.waiting, self.SCAN))
+        self._asks, self._again = self.ASKS, self.AGAIN
+        self._windows = sched._prefix_bypass_limit()
+        for i, seq in enumerate(head):
+            if (
+                seq.status == SequenceStatus.ABORTED
+                or sched._unschedulable_reason(seq) is not None
+            ):
+                ended.append(seq)  # Phase 2 finishes it, at no cost
+            elif (
+                seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+                or sched._held_back(seq)
+                or sched.block_manager.shared_prefix_pending(seq)
+                or self._waits_for_tier(sched, seq)
+                or (left := self._left(sched, seq)) is None
+            ):
+                rest.append(seq)
+            else:
+                entry = self._key(seq, left[0]), i, *left, seq
+                # One whose load is done holds what it needs.
+                holds = sched._is_offload_prefill_resume(seq)
+                (runs if holds else takers).append(entry)
+        takers.sort(key=lambda entry: entry[:2])
+        places = _Room(sched)
+        starts: list[Sequence] = []
+        work = self._work_ahead(sched, [*partials, *runs]) if self.ahead else []
+        done = before = 0
+        for entry in takers:
+            key, _, left, _, loads, seq = entry
+            while done < len(work) and work[done][0] <= key:
+                before += work[done][2]
+                done += 1
+            if (
+                # Its turn is far.
+                (loads and 0 < self.ahead <= before)
+                # With any tier hit admission may still ask for a load's seat, and
+                # stops there, even when HBM turns out to hold it all.
+                or not places.has_seat(
+                    load=loads or seq.offload_joint.kv_prefix_tokens > 0
+                )
+            ):
+                rest.append(seq)
+            elif sched._held_at_admission_gate(seq):
+                gated.append(seq)
+            elif (
+                not places.fits(seq, load=loads)
+                or (loads and self._reach_fell(sched, seq))
+                or (before < self.ahead and self._ask_again(sched, seq, left))
+            ):
+                rest.append(seq)
+            else:  # those without a place do not run before anybody
+                places.take(seq, load=loads)
+                before += left
+                if loads:
+                    starts.append(seq)  # takes no tokens: before those that do
+                else:
+                    runs.append(entry)
+        runs.sort(key=lambda entry: entry[:2])
+        first = [entry for entry in runs if not partials or entry[0] < partials[0][0]]
+        order = ended + starts + [entry[-1] for entry in first]
+        ahead = len(order)
+        order += [entry[-1] for entry in runs[len(first) :]]
+        reach = len(order)
+        order += rest
+        if gated or any(a is not b for a, b in zip(head, order)):
+            for _ in head:
+                sched.waiting.popleft()
+            sched.waiting.extendleft(reversed(order))
+            sched.waiting.extend(gated)
+        return ahead, reach, first
+
+
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     """The order `sched` gives prefill out in: `ShortFirstOrder` with
     ATOM_PREFILL_SHORT_FIRST_ROWS set, `ShortestFirstAdmission` with
     ATOM_SCHED_SHORTEST_FIRST_AGE_S or ATOM_SCHED_PARTIAL_RESERVE_TOKENS set,
+    `ShortestFirstOrder` with ATOM_PREFILL_SHORTEST_FIRST_CREDIT set,
     `ARRIVAL_ORDER` otherwise. Refuses at startup a setting that cannot work,
-    and a server the order is not for."""
+    two orders at once, and a server the order is not for."""
     rows = envs.ATOM_PREFILL_SHORT_FIRST_ROWS
     age_s = envs.ATOM_SCHED_SHORTEST_FIRST_AGE_S
     reserve_tokens = envs.ATOM_SCHED_PARTIAL_RESERVE_TOKENS
+    credit = envs.ATOM_PREFILL_SHORTEST_FIRST_CREDIT
     switches = [
         name
         for name, value in (
             ("ATOM_PREFILL_SHORT_FIRST_ROWS", rows),
             ("ATOM_SCHED_SHORTEST_FIRST_AGE_S", age_s),
             ("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", reserve_tokens),
+            # 0 is this order too, one that never ages a request.
+            ("ATOM_PREFILL_SHORTEST_FIRST_CREDIT", credit is not None),
         )
         if value
     ]
@@ -541,6 +947,35 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         # A step's prefill then shares its forward with the decodes: no order
         # has been written or run for it.
         refusal = "--enable-mixed-prefill-decode"
+    elif credit is not None:
+        if len(switches) > 1:
+            # Each gives out seats and tokens by its own rules.
+            raise ValueError(
+                f"{' and '.join(switches)} are different prefill orders; set one"
+            )
+        from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+        if not any(
+            name == "mooncake_store"
+            for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
+        ):
+            # It reads the tier's answers for the whole queue ahead of admission.
+            # A Store answer pins nothing and its lookup never blocks this
+            # thread; an LMCache one may do both.
+            raise ValueError(
+                "ATOM_PREFILL_SHORTEST_FIRST_CREDIT needs the Mooncake Store "
+                "offload connector (mooncake_store)"
+            )
+        if sched._muse_admission:
+            raise ValueError(
+                "ATOM_PREFILL_SHORTEST_FIRST_CREDIT does not apply where the admission "
+                "policy picks from the waiting queue itself (Muse Spark)"
+            )
+        return ShortestFirstOrder(
+            credit,
+            envs.ATOM_PREFILL_LOAD_AHEAD_TOKENS,
+            envs.ATOM_PREFILL_LOOKUP_STALE_S,
+        )
     elif rows == 0:
         # Refused where it has not been run: it was measured only with DP=1
         # and an offload connector (whose tier resumes and parked remote-KV

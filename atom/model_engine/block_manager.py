@@ -2100,6 +2100,60 @@ class BlockManager:
                 block_id for block_id in ids if not self.kv.is_used(block_id)
             )
 
+    def admission_need(self, seq: Sequence) -> int:
+        """Pool units `can_allocate_memoized(seq)` found room for, or -1 when it does
+        not fit now. Several requests fit together when `admission_fits` takes the
+        sum."""
+        probe = AdmissionProbe()
+        if self.can_allocate_memoized(seq, probe) < 0:
+            return -1
+        return probe.num_new_blocks
+
+    def admission_fits(self, units: int) -> bool:
+        """Whether the pool can give `units` beside the decode reserve."""
+        return self._has_page_units(units + self.reserved_decode_blocks)
+
+    def state_image_units(self, count: int) -> int:
+        """Pool units `count` state images take beside live KV, at most a sixteenth
+        of the pool; 0 for a model without images in it."""
+        paged = self.paged_state_checkpoints
+        if paged is None or not paged.enabled:
+            return 0
+        return min(
+            count * paged.store.units_per_checkpoint, self.kv.num_usable_blocks // 16
+        )
+
+    def tier_reach(self, seq: Sequence) -> int:
+        """Tokens of `seq` that the tier's KV hit (`offload_joint.kv_prefix_tokens`)
+        lets it skip: all of them, or, where a resume needs the state too, those up to
+        the last image among them (`_joint_kv_boundary`). Commits nothing."""
+        if self.state_offload is None or not seq.has_per_req_cache:
+            return seq.offload_joint.kv_prefix_tokens
+        return self._joint_kv_boundary(seq, 0, []).boundary_tokens
+
+    def state_off_hbm(self, seq: Sequence, num_cached_blocks: int) -> bool:
+        """Whether a resume at `seq`'s HBM hit has to fetch its state from the tier: the
+        KV is here and the image is not."""
+        hashes = self._memoised_walk_of()(seq).hashes
+        none = self._no_joint("")
+        return self._resume_hash_off_hbm(seq, num_cached_blocks, hashes, none) != -1
+
+    def awaits_state_verdict(self, seq: Sequence) -> bool:
+        """Whether admission would put `seq` off until the tier confirms the state image
+        it would load (`record_allocation` with `defer_unverified`). Commits nothing, but
+        asks the tier as admission does."""
+        if self.state_offload is None:
+            return False
+        probe = AdmissionProbe(block_hashes=self._memoised_walk_of()(seq).hashes)
+        probe.num_cached_blocks = self.can_allocate_memoized(seq, probe)
+        at = seq, probe.num_cached_blocks, probe.block_hashes
+        joint = self._fit_joint(self._joint_kv_boundary(*at), probe)
+        return self.state_offload.hold_admission(self._resume_hash_off_hbm(*at, joint))
+
+    def free_state_groups(self) -> int:
+        """Requests whose per-request state the pool still has slots for."""
+        return self.state.num_free() // self.state_slots_per_req
+
     def _memoised_walk_of(self) -> Callable[[Sequence], _PrefixWalk]:
         return self._memoised_walk if self.walk_memo else self._walk_prefix
 

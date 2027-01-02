@@ -265,6 +265,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS": lambda: _nonnegative_int_env(
         "ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS", 32
     ),
+    # Prefill order on a server with a Mooncake Store tier: the request with the
+    # fewest tokens left first, less this many for every second it has waited.
+    # Unset: off.
+    "ATOM_PREFILL_SHORTEST_FIRST_CREDIT": lambda: (
+        _finite_float_env("ATOM_PREFILL_SHORTEST_FIRST_CREDIT", 0.0, allow_zero=True)
+        if os.getenv("ATOM_PREFILL_SHORTEST_FIRST_CREDIT")
+        else None
+    ),
+    # With it: a waiting request's tier load starts once less than this many tokens of
+    # prefill go before it; an answer older than the seconds below is first asked for
+    # again where that could help. 0: as soon as its lookup answers.
+    "ATOM_PREFILL_LOAD_AHEAD_TOKENS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_LOAD_AHEAD_TOKENS", 0
+    ),
+    "ATOM_PREFILL_LOOKUP_STALE_S": lambda: _finite_float_env(
+        "ATOM_PREFILL_LOOKUP_STALE_S", 2.0, allow_zero=True
+    ),
     # Optional standalone OpenTelemetry tracing (read once per process).
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()
     in {"1", "true"},
@@ -1936,8 +1953,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate, the short-first prefill order, the
-    # shortest-first sort and the partial-reserve count;
-    # `BlockManager.can_allocate_memoized`).
+    # shortest-first sort, the ATOM_PREFILL_SHORTEST_FIRST_CREDIT order and the
+    # partial-reserve count; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
     "ATOM_PREFIX_WALK_MEMO": lambda: os.getenv("ATOM_PREFIX_WALK_MEMO", "1") == "1",
     # Hash the prompt block chain in the frontend and ship it to the engine.

@@ -2628,8 +2628,9 @@ class Scheduler:
     def _head_waits_on_tier_lookup(self, seq: Sequence) -> bool:
         """Whether Phase 2 would skip `seq` for its in-flight tier lookup
         (`prefix_waiters`): same conditions, same order of the cheap checks. A
-        probe: it never starts the lookup's defer window, which Phase 2 starts
-        (or `has_forward_work`, at the first vote that sees `seq` blocked)."""
+        probe: it never starts the lookup's defer window, which Phase 2 or
+        `ShortestFirstOrder` starts (or `has_forward_work`, at the first vote that
+        sees `seq` blocked)."""
         if (
             self.kv_connector is None
             or self._is_offload_prefill_resume(seq)
@@ -4990,6 +4991,7 @@ class Scheduler:
         seq.offload_joint.kv_prefix_tokens = int(ext_tokens) + int(
             seq.num_cached_tokens
         )
+        self.prefill_order.on_tier_answer(self, seq)
         return needs_remote_load
 
     def _refuse_prefill_without_media(self, seq: Sequence) -> bool:
@@ -5805,8 +5807,8 @@ class Scheduler:
             return False
         # Never block the scheduler thread -- and every DP rank with it -- on a
         # synchronous lookup: only an answered async lookup qualifies. A scan
-        # advances the lookup but starts no defer window (that is Phase 2's,
-        # `lookup_pending`).
+        # advances the lookup but starts no defer window (that is Phase 2's, or
+        # `ShortestFirstOrder`'s, `lookup_pending`).
         if self.kv_connector.lookup_would_defer(
             seq
         ) or not self.kv_connector.lookup_ready(seq):
@@ -5834,7 +5836,9 @@ class Scheduler:
             does not push it to the tail) -- unless
             `ATOM_SCHED_SHORTEST_FIRST_AGE_S` re-sorts the queue each tick,
             which puts a load in flight behind the rest of the first 64 and a
-            settled one in front;
+            settled one in front, or `ATOM_PREFILL_SHORTEST_FIRST_CREDIT` does on
+            the ticks that may prefill, over the first 256, placing a settled one
+            by its key;
           - it is not prefillable while its load is in flight (`_still_loading`),
             and once loaded it prefills only when a FIRE admits it;
           - no collective runs and no step type changes, so DP lockstep holds.
@@ -7414,9 +7418,10 @@ class Scheduler:
         With neither trigger the method returns without copying `waiting`: a
         settled early load behind a head that can run keeps its arrival
         position, and nothing is re-sorted on those ticks (save by
-        `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs before this pass:
-        it keeps a load in flight behind and moves a settled one, which owns
-        its blocks, to the front). The other ways a
+        `ATOM_PREFILL_SHORTEST_FIRST_CREDIT`, whose order is made anew in every
+        step that may prefill, and by `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose
+        sort runs before this pass: it keeps a load in flight behind and moves a
+        settled one, which owns its blocks, to the front). The other ways a
         blocker gets ahead of a resume are `preempt` and parking
         (`_park_ready_offload_partial_prefills`), which both queue behind them.
         A P/D-only receive is only reordered here; admission resolves it before

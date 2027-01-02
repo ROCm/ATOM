@@ -774,6 +774,8 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         namespace = store_namespace(config, cfg.chunk_tokens)
         # time.monotonic() of each request's last lookup; see `_ensure_lookup_pin`.
         self._looked_up_at: dict[str, float] = {}
+        # (hit, when asked) that a repeated lookup replaced, until it answers.
+        self._replaced_hits: dict[str, tuple[int, float | None]] = {}
         self._async_renew = envs.ATOM_STORE_ASYNC_RENEW and self.supports_async_renew
         if envs.ATOM_STORE_ASYNC_RENEW and not self._async_renew:
             logger.warning(
@@ -809,7 +811,9 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         )
 
     def offer_lookups(self, seqs):
-        # Called on arrival after tokenization, before admission/prefill.
+        # Called on arrival after tokenization, before admission/prefill, and by
+        # `ShortestFirstOrder`, on the scheduler thread, for a waiting request whose
+        # lookup was not sent then.
         if not self._do_load:
             return
         offered = 0
@@ -824,6 +828,45 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             ):
                 offered += 1
 
+    def ask_tier_again(self, seq: Any) -> bool:
+        """Drop any answer held for `seq`, which still waits unadmitted, and send its
+        lookup anew. False, the answer kept, when its lookup or its load is out, or the
+        lookup is not wanted or not taken.
+
+        A prompt that arrives while the turn before it is being stored is told of the
+        prefix before that one, and the memo keeps the answer for as long as the
+        request waits. A Store answer pins nothing, so there is nothing to give back.
+        """
+        sid = str(seq.id)
+        client = self._lookup_client
+        held = self._lookup_results.get(sid)
+        if (
+            not self._do_load
+            or sid in self._active_load_operations
+            or (held is not None and held[0] is not seq)
+            or sid in client.pending_ids()
+            or self._load_failed_seqs.get(sid) is seq  # no second load for it
+            or not self._lookup_wanted(seq)
+        ):
+            return False
+        looked_up_at = self._looked_up_at.get(sid)
+        self.cancel_pending_load(seq)
+        if not client.submit(
+            self._lookup_token_ids(seq), sid, **self._tier_lookup_kwargs(seq)
+        ):
+            # Not taken (a full queue, or closed): the memo keeps the old answer.
+            if looked_up_at is not None:
+                self._looked_up_at[sid] = looked_up_at
+            return False
+        old = self._last_tier_hit(seq, sid)
+        if old is not None:
+            self._replaced_hits[sid] = (old, looked_up_at)
+        self._lookup_results.pop(sid, None)
+        self._forget_tier_hit(sid)
+        self._lookup_defer_since.pop(sid, None)
+        self._perf_bump("lookup_asked_again")
+        return True
+
     def _lookup_starting(self, sid: str) -> None:
         # Stamped before asking: the lease runs from the master's answer.
         self._looked_up_at[sid] = time.monotonic()
@@ -834,6 +877,19 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         started = self._lookup_client.query_started(sid)
         if started is not None and started < self._looked_up_at.get(sid, started):
             self._looked_up_at[sid] = started
+        old = self._replaced_hits.pop(sid, None)
+        if hit is None and old is not None:
+            # The repeat failed or is still out: what was known still holds.
+            hit, looked_up_at = old
+            # A later answer would be hidden by the kept one: drop the query.
+            self._lookup_client.discard(sid)
+            # As old as it was, so a load renews its leases.
+            if looked_up_at is None:
+                self._looked_up_at.pop(sid, None)
+            else:
+                self._looked_up_at[sid] = looked_up_at
+            self._lookup_results[sid] = (seq, hit)
+            self._remember_tier_hit(seq, sid, hit)
         return hit
 
     def _ensure_lookup_pin(
@@ -892,6 +948,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
     def _clear_pending_load(self, sid: str) -> None:
         super()._clear_pending_load(sid)
         self._looked_up_at.pop(sid, None)
+        self._replaced_hits.pop(sid, None)
 
     def _renew_before_load_async(
         self, seq: Any, sid: str, start: int, end: int

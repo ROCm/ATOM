@@ -1849,6 +1849,26 @@ class TestPagedCopyCheckpoint:
         # The KV leg has real work: the walk stopped well below the boundary.
         assert hbm_hit * BLOCK < second.offload_joint.kv_tokens
 
+    def test_a_tier_hit_reaches_as_far_as_its_last_image(self):
+        """What a prefill order sizes a waiting request by: the KV past the last state
+        image does not let it skip anything."""
+        bm = self._joint_bm()
+        first, h = self._prompt_with_a_rung_at(bm, 8)
+        bm.deallocate(first)
+        second = stateful_seq(PROMPT)
+        second.offload_joint.kv_prefix_tokens = len(PROMPT)
+        self._with_tier(bm, h)
+        assert bm.can_allocate_memoized(second) == 8 and not bm.state_off_hbm(second, 8)
+        bm.paged_state_checkpoints.unindex(h)
+        assert bm.can_allocate_memoized(second) == 8 and bm.state_off_hbm(second, 8)
+        self._with_tier(bm)
+        assert bm.tier_reach(second) == 0
+        self._with_tier(bm, h)
+        assert bm.tier_reach(second) == 8 * BLOCK < len(PROMPT)
+        assert second.offload_joint.boundary_tokens == 0  # nothing committed
+        bm.state_offload = None  # no image tier: the KV alone counts
+        assert bm.tier_reach(second) == len(PROMPT)
+
     def test_a_pd_receive_takes_no_joint_boundary(self):
         """Its producer writes the state whole: under `multi` (P/D beside an
         offload tier) no tier image is fetched for it, and the KV hit below
@@ -5641,8 +5661,10 @@ class TestResumeHash:
         probe = AdmissionProbe()
         probe.num_cached_blocks = bm.can_allocate(second, record=False, probe=probe)
         assert probe.num_cached_blocks > 0
+        assert bm.awaits_state_verdict(second)  # a prefill order asks beforehand
         assert not bm.record_allocation(second, probe, defer_unverified=True)
         offload.apply_touch_verdict(h, True)
+        assert not bm.awaits_state_verdict(second)
         assert bm.record_allocation(second, probe, defer_unverified=True)
         assert bm.allocate(second, probe.num_cached_blocks)
         assert set(asked) == {h} and attached == [h]
