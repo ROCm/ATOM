@@ -66,6 +66,7 @@ skipped after a failed prefill adds none.
 | `mesh_route_branch_total` | Counter, decisions | `pool`, `policy`, `branch` (see [Branches](#branches)) | Every selection, including one in a pool without candidates. |
 | `mesh_route_prefix_match_ratio` | Histogram, ratio 0 to 1 | `pool`, `policy` | `cache_aware` branches `affinity` and `relocate`; every `agentic` branch except `unmatched`. |
 | `mesh_route_selected_worker_active_requests` | Histogram, active requests | `pool`, `policy`, `branch` | Every selection that picks a worker, before the router adds the request (see [below](#selected-workers-active-requests)). |
+| `mesh_session_affinity_total` | Counter, decisions | `result`: `hit`, `new`, `inherit`, `rebind`, `expired`, `rebalance`; `scope`: `regular`, `prefill`, `decode`, `encode` | Every selection of a request with a session key that picks a worker, in every pool with a session table (see [session affinity](#session-affinity)). |
 | `mesh_session_affinity_entries` | Gauge, bindings | `scope`: `regular`, `prefill`, `decode`, `encode` | A session table is swept; the sum over the scope's tables (see [session affinity](#session-affinity)). |
 | `mesh_session_affinity_evicted_total` | Counter, bindings | `scope` | A sweep finds its table over `--session-affinity-max-entries`. |
 | `mesh_worker_decode_kv_tokens` | Gauge, tokens | `worker` (`url@rank`) | PD routers, whatever the decode policy: a decode worker's charge rises by the prompt tokens when the request is placed and falls when its decode response ends. Only requests the router tokenized add to it. gRPC PD tokenizes every request; HTTP PD tokenizes only when the prefill or the decode policy uses tokens (`least_load` does), so on HTTP with `round_robin` on both pools it stays 0. `least_load` ranks decode workers by it, first under `--least-load-order tokens` and among equal in-flight counts under `requests`, unless a request without a token count is in play (see [Branches](#branches)). |
@@ -161,7 +162,9 @@ session key is the first non-empty header of `--session-id-headers`
 (`x-dynamo-session-id`, `x-session-id`, `x-smg-routing-key`,
 `x-session-affinity`); an empty list, or `grpc://` workers, key on
 `x-session-id` only, without parent groups. A request without a key goes to
-the least-loaded worker (`no_session`). Its branches:
+the least-loaded worker (`no_session`). Its branches, which
+`mesh_session_affinity_total` also counts by `result` for every request with a
+key:
 
 - `hit`: the pinned worker is healthy and its circuit breaker admits requests,
   and no request of the session has failed since it was last placed;
@@ -391,8 +394,14 @@ sum by (pool, policy, branch) (rate(mesh_route_branch_total[5m]))
     sum by (pool, policy) (rate(mesh_route_branch_total[5m]))
 ```
 
-Session affinity hit rate, over the `dp_sticky` decisions of requests with a
-session key:
+Session affinity hit rate per table, over the requests with a session key:
+
+```promql
+sum by (scope) (rate(mesh_session_affinity_total{result="hit"}[5m]))
+  / sum by (scope) (rate(mesh_session_affinity_total[5m]))
+```
+
+The same for `dp_sticky` from its branches:
 
 ```promql
 sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch="hit"}[5m]))

@@ -755,6 +755,7 @@ impl SessionAffinityPolicy {
     /// A hit on `workers[index]`; in a prefill pool the decision carries
     /// `charge`, the prompt's growth.
     fn hit(&self, index: usize, charge: Option<usize>) -> (Option<usize>, RouteDecision) {
+        MeshMetrics::record_session_affinity(AFFINITY_HIT, self.table.scope.as_str());
         let mut decision = RouteDecision::branch(AFFINITY_HIT);
         decision.prefill_tokens = self.charged(charge);
         (Some(index), decision)
@@ -842,6 +843,7 @@ impl SessionAffinityPolicy {
             false,
             prompt,
         );
+        MeshMetrics::record_session_affinity(result, self.table.scope.as_str());
         let decision = if self.profile.result_as_branch {
             RouteDecision {
                 prefill_tokens: decision.prefill_tokens,
@@ -970,6 +972,10 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                             AFFINITY_NEW,
                             true,
                             prompt,
+                        );
+                        MeshMetrics::record_session_affinity(
+                            AFFINITY_INHERIT,
+                            self.table.scope.as_str(),
                         );
                         let mut decision = RouteDecision::branch(AFFINITY_INHERIT);
                         decision.prefill_tokens = self.charged(prompt);
@@ -1411,6 +1417,31 @@ mod tests {
             "{}",
             handle.render()
         );
+    }
+
+    /// Keyed decisions are counted by result and scope; a keyless one is not.
+    #[tokio::test]
+    async fn every_keyed_decision_is_counted() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = dp_sticky(SessionAffinityConfig::default());
+        let workers = workers();
+        let parent = header_map(&[("x-session-id", "parent")]);
+        let parent_header = crate::routers::comm::header_utils::PARENT_SESSION_HEADER;
+        let child = header_map(&[("x-session-id", "child"), (parent_header, "parent")]);
+        for headers in [&parent, &parent, &child, &header_map(&[])] {
+            route(&policy, &workers, headers).await;
+        }
+        let rendered = handle.render();
+        let mut samples: Vec<_> = (rendered.lines())
+            .filter(|line| line.starts_with("mesh_session_affinity_total{"))
+            .collect();
+        samples.sort_unstable();
+        let sample = |result: &str| {
+            format!(r#"mesh_session_affinity_total{{result="{result}",scope="regular"}} 1"#)
+        };
+        assert_eq!(samples, ["hit", "inherit", "new"].map(sample));
     }
 
     /// Records each trait call the session layer forwards to it.
