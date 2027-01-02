@@ -1517,10 +1517,13 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         launch_hook: LaunchHook = NULL_LAUNCH_HOOK,
         draft_cotraining_enabled: bool = False,
         initial_weight_version: int = 0,
+        rdma_trainer=None,
     ) -> None:
         self.actor_wg = actor_wg
         self.model_name = model_name
         self.engine_kwargs = dict(engine_kwargs)
+        # The workers whose rank 0 broadcasts the weights over RDMA, if they do.
+        self.rdma_trainer = rdma_trainer
         self.max_concurrency = int(max_concurrency)
         self.base_seed = base_seed
         self.draft_cotraining_enabled = bool(draft_cotraining_enabled)
@@ -1552,6 +1555,11 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         self.replica_node_ids.clear()
         infos = self.actor_wg.execute_all_sync("get_colocation_info")
         logger.info("ATOMReplicaManager: colocation infos = %s", infos)
+        nodes = {info["node_id"] for info in infos}
+        if self.rdma_trainer is not None:
+            source = self.rdma_trainer.execute_rank_zero_sync("get_colocation_info")
+            nodes.add(source["node_id"])
+        rdma_between_hosts = self.rdma_trainer is not None and len(nodes) > 1
 
         atom_tp = int(self.engine_kwargs.get("tensor_parallel_size", 1) or 1)
         num_workers = len(infos)
@@ -1603,6 +1611,13 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             }
             if dynamo_required:
                 env_vars["TORCHDYNAMO_DISABLE"] = "0"
+            if rdma_between_hosts:
+                # ATOM starts its GPU workers with this at 0 unless it is set. RCCL
+                # then cannot register their buffers with the NIC (ibv_reg_mr_iova2:
+                # Invalid argument), and the first weight sync fails. A sync within
+                # one host works at 0.
+                key = "HSA_USERPTR_FOR_PAGED_MEM"
+                env_vars[key] = os.environ.get(key, "1")
             # The startup hooks install at interpreter start, in the Ray actor and
             # in each EngineCore it spawns, before ATOM imports the modules they
             # patch: FP8 MoE weight sync always, alignment for ATOMRL_CONSISTENT=1.

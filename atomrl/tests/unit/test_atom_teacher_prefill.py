@@ -252,6 +252,22 @@ def test_same_node_teacher_keeps_its_fixed_mooncake_settings(worker_env, mooncak
     assert env["MOONCAKE_ENABLE_HARD_PIN"] == "0"
 
 
+@pytest.mark.parametrize(
+    "protocol, in_env, expected",
+    [("rdma", None, "1"), ("rdma", "0", "0"), ("tcp", None, None)],
+)
+def test_a_teacher_that_sends_over_rdma_keeps_userptr_memory(
+    worker_env, monkeypatch, protocol, in_env, expected
+):
+    """At 0, ATOM's default, its pinned send buffers cannot be registered with the NIC."""
+    name = "HSA_USERPTR_FOR_PAGED_MEM"
+    monkeypatch.delenv(name, raising=False)
+    if in_env is not None:
+        monkeypatch.setenv(name, in_env)
+    env = worker_env(MooncakeTransferConfig(protocol=protocol))
+    assert env.get(name) == expected
+
+
 def test_same_node_teacher_ignores_a_key_prefix_left_in_the_environment(
     worker_env, monkeypatch
 ):

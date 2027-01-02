@@ -721,6 +721,13 @@ the whole group. Conflating the two is the classic multi-node bug — global ran
 drive process groups and expert sharding, local ranks drive GPU index, NUMA
 binding, and MoRI's `gpu_per_node`.
 
+Collectives between nodes go through RCCL even when the experts use MoRI: the
+barrier at start-up does, and so does the LM head's default exchange under DP
+attention. Where RCCL runs over an RDMA NIC, set `HSA_USERPTR_FOR_PAGED_MEM=1` on
+every node: at ATOM's default of `0` the NIC cannot register the workers' host
+memory
+([Worker placement](environment_variables.md#worker-placement-numa)).
+
 ### DP state sync interval
 
 `ATOM_DP_SYNC_INTERVAL=N` reduces CPU Gloo state synchronization to once per
@@ -864,4 +871,11 @@ the whole group.
 - Mono decode is refused (its peer memory is HIP IPC, which cannot reach another
   node), and so are barrier RPCs (the TP barrier is a local multiprocessing one).
 - The custom all-reduce is node-local, so collectives between nodes go through
-  RCCL. On gfx950 also set `ATOM_USE_CUSTOM_ALL_GATHER=0`.
+  RCCL. Over an RDMA NIC set `HSA_USERPTR_FOR_PAGED_MEM=1` on every node: at
+  ATOM's default of `0` the NIC cannot register the workers' host memory
+  ([Worker placement](environment_variables.md#worker-placement-numa)). The
+  exception is DeepSeek-V4.1 on gfx1250 where its
+  [single-launch step](../recipes/DeepSeek-V4.1-Flash.md) serves TP8 over two
+  hosts: a GPU queue eviction can hang that kernel, so leave the default and keep
+  RCCL off the NIC (`NCCL_IB_DISABLE=1` or `NCCL_NET=Socket`). On gfx950 also set
+  `ATOM_USE_CUSTOM_ALL_GATHER=0`.

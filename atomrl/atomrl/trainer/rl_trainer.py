@@ -1526,6 +1526,8 @@ class RLTrainer:
             logger.info(
                 "ATOM replicas will be placed on rollout workers (separation mode)."
             )
+        weight_backend = str(getattr(self.config.weight_sync, "backend", "auto"))
+        rdma_weights = self.config.weight_sync.enabled and weight_backend == "rdma"
         mgr = ATOMReplicaManager(
             colocation_wg,
             model_name,
@@ -1535,6 +1537,7 @@ class RLTrainer:
             launch_hook=self._weight_sync_launch_hook(),
             draft_cotraining_enabled=bool(self.config.policy.draft.enabled),
             initial_weight_version=int(self._rollout_weight_version),
+            rdma_trainer=self._actor_wg if rdma_weights else None,
         )
         mgr.create()
         self._ray_rollout_mgr = mgr
@@ -1543,8 +1546,7 @@ class RLTrainer:
             sleep_level=int(vcfg.sleep_level),
             enable_sleep=bool(vcfg.enable_sleep_mode),
         )
-        weight_backend = str(getattr(self.config.weight_sync, "backend", "auto"))
-        if self.config.weight_sync.enabled and weight_backend == "rdma":
+        if rdma_weights:
             # Built once at startup and held for the run: the RCCL group is
             # persistent, so per-step sync is a broadcast rather than a
             # rendezvous. Mirrors _setup_ray_vllm_rollout.

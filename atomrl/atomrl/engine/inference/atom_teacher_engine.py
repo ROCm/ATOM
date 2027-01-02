@@ -890,6 +890,10 @@ class AtomTeacherEngine:
             env["MOONCAKE_MASTER_SERVER"] = master_addr
             env["MOONCAKE_METADATA_SERVER"] = metadata_server
             env["MOONCAKE_PROTOCOL"] = protocol
+            if protocol == "rdma":
+                # At ATOM's default of 0 Mooncake cannot register the worker's
+                # pinned send buffers with the NIC.
+                env.setdefault("HSA_USERPTR_FOR_PAGED_MEM", "1")
             env["MOONCAKE_DEVICE_NAME"] = device_name
             # AtomRL's ``mooncake:`` config section has no ``*_bytes`` attributes,
             # so these are the fixed sizes unless the caller asks for the config's.
