@@ -29,7 +29,7 @@ from pydantic import (
     model_validator,
 )
 
-from atom.model_engine.request import server_abort
+from atom.model_engine.request import AbortKind, read_abort, server_abort
 
 from .sse import data_frame
 
@@ -237,12 +237,24 @@ MODEL_STOP_REASONS = ("eos", "stop", "stop_sequence")
 STOP_TOKEN_REASON_PREFIX = "stop_"
 
 
+# On the 503 of a request that a P/D decode ended for its KV (`request.KV_LOST`).
+# atomesh places the request again and does not count it against the decode; it
+# reads the same in an OpenAI stream's error (`server_aborted_frames`).
+KV_LOST_HEADER = "x-atom-pd-kv-lost"
+
+
 class ServerAborted(HTTPException):
     """The server ended the request itself (`request.server_abort`): the
     client is answered 503 and why, not a completion cut short."""
 
     def __init__(self, why: str):
-        super().__init__(status_code=503, detail=f"Request aborted: {why}")
+        kind, message = read_abort(why)
+        self.kv_lost = kind is AbortKind.KV_LOST
+        super().__init__(
+            status_code=503,
+            detail=f"Request aborted: {message}",
+            headers={KV_LOST_HEADER: "1"} if self.kv_lost else None,
+        )
 
     def __str__(self) -> str:
         return self.detail
@@ -257,6 +269,8 @@ def raise_for_server_abort(finish_reason) -> None:
 def server_aborted_frames(exc: ServerAborted) -> str:
     """What ends an OpenAI stream whose request the server ended."""
     error = {"type": "server_error", "code": "server_abort", "message": str(exc)}
+    if exc.kv_lost:
+        error["kv_lost"] = True  # the headers are out
     return data_frame({"error": error}) + STREAM_DONE_MESSAGE
 
 

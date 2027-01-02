@@ -79,7 +79,12 @@ from atom.model_engine.engine_utility import (
     weight_sync_feature,
 )
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
-from atom.model_engine.request import RequestOutput, server_abort
+from atom.model_engine.request import (
+    AbortKind,
+    RequestOutput,
+    read_abort,
+    server_abort,
+)
 from atom.model_engine.sequence import Sequence
 from atom.observability import tracing
 from atom.structured_output import is_structured
@@ -2003,9 +2008,10 @@ class CoreManager:
                 exc_info=True,
             )
             return False
-        # A stop counts the ones it ends; those a closed stop ends later, as
-        # they come, are not logged.
-        if server_abort(reason) is None:
+        # A weight stop counts the ones it ends; those a closed stop ends later,
+        # as they come, are not logged. One without its KV is.
+        why = server_abort(reason)
+        if why is None or read_abort(why)[0] is not AbortKind.OTHER:
             logger.info(
                 "%s: seq %s returned without running: %s", self.label, seq.id, reason
             )

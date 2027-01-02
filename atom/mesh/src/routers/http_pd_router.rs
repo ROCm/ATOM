@@ -172,6 +172,9 @@ struct WorkerOutcome {
     worker: Option<Arc<dyn Worker>>,
     policy: Arc<dyn crate::policies::LoadBalancingPolicy>,
     status: Option<StatusCode>,
+    /// The decode answered that the request's KV is not there: the circuit
+    /// breaker counts nothing for it ([`ATOM_KV_LOST_HEADER`]).
+    kv_lost: bool,
 }
 
 impl WorkerOutcome {
@@ -188,10 +191,11 @@ impl WorkerOutcome {
     fn finish(&mut self, body_ok: bool) {
         if let Some(worker) = self.worker.take() {
             let success = body_ok
+                && !self.kv_lost
                 && self
                     .status
                     .is_some_and(|s| s.is_success() || s.is_redirection());
-            if !body_ok || self.status.is_some_and(|s| s.is_server_error()) {
+            if !self.kv_lost && (!body_ok || self.status.is_some_and(|s| s.is_server_error())) {
                 worker.record_outcome(false);
             } else if success {
                 worker.record_outcome(true);
@@ -213,7 +217,9 @@ impl Drop for WorkerOutcome {
         if let Some(worker) = self.worker.take() {
             // Cancellation alone is not evidence of an unhealthy worker.
             if self.status.is_some_and(|s| s.is_server_error()) {
-                worker.record_outcome(false);
+                if !self.kv_lost {
+                    worker.record_outcome(false);
+                }
                 self.record_error(worker.as_ref());
             }
             self.policy.on_request_complete(worker.url(), false);
@@ -302,10 +308,13 @@ impl WorkerResponse {
     ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send {
         let Self { inner, outcome } = self;
         futures_util::stream::unfold(
-            (Box::pin(inner.bytes_stream()), outcome),
-            |(mut stream, mut outcome)| async move {
+            (Box::pin(inner.bytes_stream()), outcome, Vec::new()),
+            |(mut stream, mut outcome, mut tail)| async move {
                 match stream.next().await {
                     Some(result) => {
+                        outcome.kv_lost |= result
+                            .as_ref()
+                            .is_ok_and(|b| ends_in_chunk(ATOM_KV_LOST_FIELD, &mut tail, b));
                         if result
                             .as_ref()
                             .is_ok_and(|b| memmem::find(b, b"data: [DONE]").is_some())
@@ -314,7 +323,7 @@ impl WorkerResponse {
                         } else if result.is_err() {
                             outcome.finish(false);
                         }
-                        Some((result, (stream, outcome)))
+                        Some((result, (stream, outcome, tail)))
                     }
                     None => {
                         outcome.finish(true);
@@ -326,10 +335,34 @@ impl WorkerResponse {
     }
 }
 
+/// Whether `needle` ends in `chunk`, the next part of a body that is cut
+/// anywhere. `tail`, empty at first, keeps the bytes before it that can begin
+/// one.
+fn ends_in_chunk(needle: &[u8], tail: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    let keep = needle.len() - 1;
+    tail.extend_from_slice(&chunk[..chunk.len().min(keep)]);
+    let found = memmem::find(tail, needle).is_some() || memmem::find(chunk, needle).is_some();
+    if chunk.len() > keep {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - keep..]);
+    } else {
+        tail.drain(..tail.len().saturating_sub(keep));
+    }
+    found
+}
+
 /// Set by an ATOM prefill that answered before its prefill ended (early
 /// handoff): its body is NDJSON, the handoff on line 1 and
 /// `{"atom_pd_prefill_done": {"ok": bool, "finish_reason": ...}}` on line 2.
 const ATOM_EARLY_HANDOFF_HEADER: &str = "x-atom-pd-early-handoff";
+
+/// Set by an ATOM decode on the 503 of a request whose KV did not arrive from
+/// the prefill, or is gone again. Either end of the transfer can be the cause,
+/// so neither worker is charged; the request is placed again as after any 503.
+const ATOM_KV_LOST_HEADER: &str = "x-atom-pd-kv-lost";
+/// The same in the error object of a stream, whose headers are out by then. A
+/// completion's text cannot contain it: JSON escapes the quotes there.
+const ATOM_KV_LOST_FIELD: &[u8] = b"\"kv_lost\":true";
 
 /// A worker response body read line by line. Lines have no size limit: an
 /// early handoff's first line can carry a long prompt's token ids.
@@ -2736,9 +2769,13 @@ impl PDRouter {
             worker: Some(worker),
             policy,
             status: None,
+            kv_lost: false,
         };
         let response = request.send().await;
-        outcome.status = response.as_ref().ok().map(reqwest::Response::status);
+        if let Ok(response) = &response {
+            outcome.status = Some(response.status());
+            outcome.kv_lost = response.headers().contains_key(ATOM_KV_LOST_HEADER);
+        }
         if dispatch_failed(outcome.status) {
             if let Some(worker) = &outcome.worker {
                 outcome.policy.on_dispatch_failed(headers, worker);
@@ -3101,6 +3138,7 @@ mod tests {
                 worker: Some(worker.clone()),
                 policy: policy.clone(),
                 status,
+                kv_lost: false,
             };
             if let Some(ok) = body {
                 outcome.finish(ok);
@@ -3110,6 +3148,74 @@ mod tests {
             assert_eq!(*policy.0.lock().unwrap(), vec![completed]);
             assert_eq!(worker.circuit_breaker().total_successes(), successes);
             assert_eq!(worker.circuit_breaker().total_failures(), failures);
+        }
+    }
+
+    #[test]
+    fn a_mark_is_found_wherever_the_body_is_cut() {
+        let body = format!("data: {{\"error\":{{{}}}}}\n\n", r#""kv_lost":true"#).into_bytes();
+        for size in 1..=body.len() {
+            let mut tail = Vec::new();
+            let hits = body
+                .chunks(size)
+                .filter(|chunk| ends_in_chunk(ATOM_KV_LOST_FIELD, &mut tail, chunk));
+            assert_eq!(hits.count(), 1, "chunks of {size}");
+        }
+        let mut tail = Vec::new();
+        for chunk in [&b"\"kv_lost\":"[..], b"false,\"kv_lost\"", b":tru", b""] {
+            assert!(!ends_in_chunk(ATOM_KV_LOST_FIELD, &mut tail, chunk));
+        }
+        assert!(ends_in_chunk(ATOM_KV_LOST_FIELD, &mut tail, b"e}"));
+    }
+
+    /// What an ATOM decode answers for a request whose KV did not arrive.
+    async fn kv_lost_answer() -> Response {
+        let header = [(ATOM_KV_LOST_HEADER, "1")];
+        (StatusCode::SERVICE_UNAVAILABLE, header, "Request aborted").into_response()
+    }
+
+    /// A stream's error event in two chunks, cut inside the mark.
+    async fn cut_kv_lost_stream() -> Body {
+        let parts = ["data: {\"kv_lost\":", "true}\n\ndata: [DONE]\n\n"];
+        Body::from_stream(futures_util::stream::iter(parts).then(|part| async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok::<_, std::convert::Infallible>(part)
+        }))
+    }
+
+    /// The same words in a completion's text are no mark.
+    async fn text_stream() -> String {
+        let text = json!({"text": r#"{"kv_lost":true}"#});
+        format!("data: {text}\n\ndata: [DONE]\n\n")
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_the_kv_is_lost_counts_neither_way_for_the_decode() {
+        use axum::routing::get;
+        let app = axum::Router::new()
+            .route("/503", get(kv_lost_answer))
+            .route("/cut", get(cut_kv_lost_stream))
+            .route("/text", get(text_stream));
+        let url = serve(app).await;
+        let router = create_test_pd_router();
+        for (path, read, successes) in [
+            ("503", true, 0),
+            ("503", false, 0),
+            ("cut", true, 0),
+            ("text", true, 1),
+        ] {
+            let decode: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url.clone()).build());
+            let request = router.client.get(format!("{url}/{path}"));
+            let sent = router.send_worker(request, decode.clone(), None).await;
+            let body = sent.unwrap().bytes_stream();
+            if read {
+                body.for_each(|_| async {}).await;
+            } else {
+                drop(body);
+            }
+            let breaker = decode.circuit_breaker();
+            assert_eq!(breaker.total_failures(), 0, "{path} read={read}");
+            assert_eq!(breaker.total_successes(), successes, "{path} read={read}");
         }
     }
 

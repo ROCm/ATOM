@@ -24,7 +24,9 @@ from atom.entrypoints.openai.protocol import (
     ChatMessage,
     CompletionRequest,
 )
+from atom.kv_transfer.disaggregation.pd_admission import set_pd_admission_hooks
 from atom.model_engine.multimodal_runtime import multimodal_cache_seed
+from atom.model_engine.request import KV_LOST, NO_KV_RECEIVER, server_abort
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.sampling_params import SamplingParams
 from tests.test_scheduler import _ConnectorNamespace
@@ -903,6 +905,7 @@ def _pd_connector(scheduler, **methods):
     scheduler.kv_connector = _ConnectorNamespace(
         is_producer=False, is_offload=False, **methods
     )
+    set_pd_admission_hooks(scheduler.kv_connector)
 
 
 def _received_image_decode(scheduler, seq_factory, **connector):
@@ -950,6 +953,13 @@ def _image_decode_on_way_in(way_in, scheduler, seq_factory):
         # Taken back after its receive was queued, which ends the connector's
         # remote-prefill answer: its next query finds nothing to load.
         _pd_connector(scheduler, get_num_new_matched_tokens=lambda _seq: (0, False))
+    elif way_in in ("producer", "pool_alone"):
+        # `umbp_pool` alone is neither a producer nor an offload tier.
+        scheduler.kv_connector = _ConnectorNamespace(
+            is_producer=way_in == "producer",
+            is_offload=False,
+            get_num_new_matched_tokens=lambda _seq: (0, False),
+        )
     # The rest reach an instance whose connector is an offload tier alone
     # (a P/D consumer beside a tier does not start, `validate_multi_config`);
     # nothing stops a client from sending it a decode leg.
@@ -987,6 +997,8 @@ def _image_decode_on_way_in(way_in, scheduler, seq_factory):
     "way_in",
     [
         "no_connector",
+        "producer",
+        "pool_alone",
         "failed_receive",
         "requeued",
         "preempted",
@@ -1003,7 +1015,8 @@ def test_media_dropped_leg_is_never_prefilled_locally(scheduler, seq_factory, wa
 
     assert scheduled is None or seq.id not in scheduled[1]
     assert seq.status == SequenceStatus.FINISHED
-    assert seq.leave_reason.startswith("unschedulable:")
+    lost = way_in in ("failed_receive", "requeued", "preempted")
+    assert server_abort(seq.leave_reason).startswith((NO_KV_RECEIVER, KV_LOST)[lost])
     assert scheduler.take_rejected() == [seq]
     assert seq not in scheduler.waiting and seq not in scheduler.running
 

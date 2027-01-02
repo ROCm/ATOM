@@ -18,7 +18,7 @@ from atom.entrypoints.openai.protocol import (
     DEFAULT_TOP_K,
     DEFAULT_TOP_P,
 )
-from atom.model_engine.request import SERVER_ABORT_REASON, RequestOutput
+from atom.model_engine.request import KV_LOST, SERVER_ABORT_REASON, RequestOutput
 
 
 class _Seq:
@@ -296,14 +296,14 @@ def test_a_step_rust_could_not_take_ends_its_requests_with_an_error():
 
 
 def test_a_request_the_server_ended_fails_instead_of_finishing():
-    # A weight cache daemon's `stop` or `load`: no reply cut short as whole.
     bridge = _bridge()
     bridge.submit(7, [1, 2], {"n": 3, "temperature": 0.5})
     a, b, c = bridge.engine.added[0]
     # One sibling finished before, so the key's list no longer starts with the
     # first one: it is the sequence the engine ended that needs no abort.
     a.callback(_output(a, [11], finished=True, reason="eos"))
-    b.callback(_output(b, [], finished=True, reason=SERVER_ABORT_REASON + "why"))
+    reason = SERVER_ABORT_REASON + KV_LOST + "why"  # told without the mark
+    b.callback(_output(b, [], finished=True, reason=reason))
     bridge._flush()
     # Only what finished before is passed on, nothing of the ended one.
     passed = [[(7, 0, [11], True, "eos", 0)]]

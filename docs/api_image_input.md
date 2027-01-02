@@ -95,10 +95,10 @@ only together with `do_remote_prefill` and `cache_seed`, and then also refuses
 a delta outside `[1 - len(prompt_token_ids), 0]`. Such a D request
 cannot fall back to a local prefill, as it has no image to prefill: when it
 would (D has no KV connector, its receive failed, or the KV it received is
-gone after a preemption or a KV change), it finishes with an `unschedulable`
-reason. A RapidServe server, which prefills every request itself, refuses it
-with HTTP 400, and so does DeepSeek-V4.1 running DSpark, as for any image
-request.
+gone after a preemption or a KV change), it is answered an error: HTTP 503, or
+an error event in a stream. A RapidServe server, which prefills every request
+itself, refuses it with HTTP 400, and so does DeepSeek-V4.1 running DSpark, as
+for any image request.
 
 ## Public URLs
 
