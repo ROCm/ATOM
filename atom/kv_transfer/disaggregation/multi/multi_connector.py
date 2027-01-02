@@ -621,8 +621,9 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         )
         # The sub that won `get_num_new_matched_tokens` for each in-flight
         # request, keyed by `seq.id`. The load-side decisions
-        # (`should_park_for_load_after_alloc`, the two chunk/partial-prefill
-        # siblings, `cancel_undispatched_load` and `pd_receive_block_offset`)
+        # (`should_park_for_load_after_alloc`, `adjust_prefill_chunk_after_alloc`,
+        # `cap_resumed_prefill_chunk`, `should_park_partial_prefill_for_load`,
+        # `cancel_undispatched_load` and `pd_receive_block_offset`)
         # belong to whichever sub armed the load, not to whichever sub hosts the
         # state tier -- see `_load_owner` (review round 5, finding 1).
         self._load_winner: dict = {}
@@ -633,8 +634,9 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         Recorded at `get_num_new_matched_tokens` time (first-hit-wins, losers
         cancelled). The load-side questions --
         `should_park_for_load_after_alloc`, `adjust_prefill_chunk_after_alloc`,
-        `should_park_partial_prefill_for_load` -- ask "is there a load in flight
-        for this sequence, and must the forward wait for it?", and
+        `cap_resumed_prefill_chunk`, `should_park_partial_prefill_for_load` --
+        ask "is there a load in flight for this sequence, and must the forward
+        wait for it (or stop short of it)?", and
         `cancel_undispatched_load` asks whether that load can be dropped before
         any worker owns it. Those answers are the winner's alone. Routing
         them through `_state_tier_sub()` instead (an earlier fix) named the
@@ -642,7 +644,7 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         winning ahead of `kimi_k3` under `[moriio, kimi_k3]`: the tier sub
         armed nothing, its `_load_specs.get(sid)` was None, so it
         answered "don't park" and the prefill ran over moriio's in-flight KV.
-        The tier sub still owns the state-face forwarders; these four
+        The tier sub still owns the state-face forwarders; these
         questions and `pd_receive_block_offset` (which reads `_load_winner`
         directly) follow the load's owner.
         """
@@ -839,6 +841,13 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         c = self._load_owner(seq)
         if c is not None and hasattr(c, "adjust_prefill_chunk_after_alloc"):
             return c.adjust_prefill_chunk_after_alloc(seq, chunk)
+        return chunk
+
+    def cap_resumed_prefill_chunk(self, seq: Any, start: int, chunk: int) -> int:
+        # The hand-off boundary lives with the load's owner, as above.
+        c = self._load_owner(seq)
+        if c is not None and hasattr(c, "cap_resumed_prefill_chunk"):
+            return c.cap_resumed_prefill_chunk(seq, start, chunk)
         return chunk
 
     def enqueue_state_loads(self, loads) -> bool:

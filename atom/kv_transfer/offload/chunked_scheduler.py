@@ -767,18 +767,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         return True, "aligned_large_hit", hbm, lmc, need, chunk
 
     def adjust_prefill_chunk_after_alloc(self, seq, chunk: int) -> int:
-        sid = str(seq.id)
-        if sid not in self._handoff_loads:
-            return chunk
-        boundary = getattr(seq, "offload_handoff_boundary_tokens", None)
-        if boundary is None:
-            return chunk
-        hbm = int(getattr(seq, "num_cached_tokens", 0))
-        limit = int(boundary) - hbm
-        if limit <= 0:
-            return chunk
-        adjusted = min(int(chunk), limit)
-        return max(1, adjusted)
+        limit = self._handoff_chunk_limit(seq, seq.num_cached_tokens)
+        return chunk if limit is None else max(1, min(int(chunk), limit))
 
     def _may_emit_save(self) -> bool:
         """Return whether another save may be emitted this scheduler step."""

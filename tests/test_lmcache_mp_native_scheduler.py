@@ -903,6 +903,7 @@ def test_unaligned_hbm_handoffs_do_not_reserve_past_the_restore_slots(monkeypatc
         seq.num_cached_tokens = 4
         scheduler.update_state_after_alloc(seq)
         assert scheduler.should_park_for_load_after_alloc(seq) is False
+        assert scheduler.cap_resumed_prefill_chunk(seq, 4, 8) == 4
     assert scheduler._handoff_loads == {"1", "2", "3"}
 
     for seq in seqs:
@@ -916,6 +917,7 @@ def test_unaligned_hbm_handoffs_do_not_reserve_past_the_restore_slots(monkeypatc
     assert (first.req_id, second.req_id) == (1, 2)
     assert scheduler._handoff_loads == {"3"}
     assert scheduler.should_park_partial_prefill_for_load(seqs[2]) is False
+    assert scheduler.cap_resumed_prefill_chunk(seqs[2], 4, 8) == 8
 
     assert scheduler.load_finished(first.load_operation)
     assert scheduler.should_park_partial_prefill_for_load(seqs[2]) is True

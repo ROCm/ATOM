@@ -2269,16 +2269,11 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         return True, "aligned_large_hit", hbm, lmc, need, chunk
 
     def adjust_prefill_chunk_after_alloc(self, seq, chunk: int) -> int:
-        sid = str(seq.id)
         start = int(getattr(seq, "num_cached_tokens", 0))
         adjusted = int(chunk)
-
-        if sid in self._handoff_loads:
-            handoff = getattr(seq, "offload_handoff_boundary_tokens", None)
-            if handoff is not None:
-                handoff_limit = int(handoff) - start
-                if handoff_limit > 0:
-                    adjusted = min(adjusted, handoff_limit)
+        handoff_limit = self._handoff_chunk_limit(seq, start)
+        if handoff_limit is not None:
+            adjusted = min(adjusted, handoff_limit)
 
         sidecar = self._next_pending_sidecar_boundary(
             seq,

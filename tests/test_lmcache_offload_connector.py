@@ -4648,6 +4648,61 @@ def test_unaligned_hbm_handoff_prefills_boundary_then_emits_load():
     assert lookup.cleared == []
 
 
+def _armed_handoff(decide=None):
+    """A request at an HBM prefix of 6 (tier hit 24, chunk 4) after alloc."""
+    sched = _scheduler()
+    sched.chunk_size = 4
+    sched._min_load_tokens = 4
+    sched._lookup_client = _LookupClient(hit=24)
+    seq = SimpleNamespace(
+        id=659,
+        num_prompt_tokens=28,
+        token_ids=list(range(28)),
+        num_cached_tokens=0,
+        block_table=list(range(1, 8)),
+    )
+    sched.get_num_new_matched_tokens(seq)
+    seq.num_cached_tokens = 6
+    sched.update_state_after_alloc(seq)
+    if decide is not None:
+        sched._decide_load_after_alloc = decide
+    return sched, seq, sched.should_park_for_load_after_alloc(seq)
+
+
+def test_a_prefill_past_its_handoff_boundary_hands_off_again():
+    """Past its boundary 8 (at an unaligned 10) it hands off at 12, then loads."""
+    sched, seq, parked = _armed_handoff()
+    assert parked is False and seq.offload_handoff_boundary_tokens == 8
+    sched.build_connector_meta()
+    seq.num_cached_tokens = 7
+    assert sched.should_park_partial_prefill_for_load(seq) is False
+    assert sched.cap_resumed_prefill_chunk(seq, 7, 8) == 1
+    # A replay start below the cached prefix still runs up to the boundary.
+    assert sched.cap_resumed_prefill_chunk(seq, 5, 8) == 3
+    seq.num_cached_tokens = 10
+    assert sched.should_park_partial_prefill_for_load(seq) is False
+    assert sched._perf_counters["handoff_restarted"] == 1
+    assert seq.offload_handoff_boundary_tokens == 12
+    assert sched.cap_resumed_prefill_chunk(seq, 10, 8) == 2
+    sched.build_connector_meta()
+
+    seq.num_cached_tokens = 12
+    assert sched.should_park_partial_prefill_for_load(seq) is True
+    (load,) = [req for req in sched.build_connector_meta().requests if req.load_spec]
+    assert (load.load_spec.hbm_cached_tokens, seq.offload_loaded_tokens) == (12, 24)
+    # Once the load is armed, resumed chunks are no longer cut.
+    assert sched.cap_resumed_prefill_chunk(seq, 12, 8) == 8
+
+
+def test_a_refusal_for_another_reason_arms_no_handoff_at_an_unaligned_prefix():
+    """Only an `unaligned_hbm_prefill` refusal hands off; another drops the hit."""
+    refusal = (False, "replay_unaligned_hbm", 6, 24, 18, 4)
+    sched, seq, parked = _armed_handoff(lambda seq, load_spec: refusal)
+    assert parked is False and str(seq.id) not in sched._handoff_loads
+    assert str(seq.id) not in sched._load_specs
+    assert not hasattr(seq, "offload_handoff_boundary_tokens")
+
+
 def test_unaligned_handoff_skips_if_boundary_remainder_is_too_small():
     sched = _scheduler()
     sched._min_load_tokens = 8
