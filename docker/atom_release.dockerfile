@@ -19,8 +19,6 @@ ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm10.3.0.git24d5394c"
 # Stage 0: ROCm base (pip SDK assembly on plain Ubuntu).
 #
 # ROCm comes as pip wheels in site-packages (ported from sglang's rocm1000-base).
-# Pinned to 10.3.0rc0: no GA yet has HIP's device-memory queue signals, the TP8
-# queue fix (rocm-systems #15732) and the H2D wait fix (#16927).
 # --------------------------------------------------------------------
 FROM ubuntu:24.04 AS rocm-base
 
@@ -28,11 +26,11 @@ FROM ubuntu:24.04 AS rocm-base
 # stage too; every device payload below is derived from it.
 ARG GPU_ARCH
 
-ARG ROCM_SDK_VERSION="10.3.0rc0"
+ARG ROCM_SDK_VERSION="10.3.0"
 ARG ROCM_TORCH_VERSION="2.14.0"
 ARG ROCM_TORCHVISION_VERSION="0.29.0"
 ARG ROCM_TORCHAUDIO_VERSION="2.11.0.3"
-ARG ROCM_INDEX_URL="https://rc.repo.amd.com/rocm/whl-next/"
+ARG ROCM_INDEX_URL="https://stable.repo.amd.com/rocm/whl-next/"
 # ENV (not just ARG) so downstream stages (base, atom_image, ...) can pass it
 # as --extra-index-url when resolving packages whose only home is the AMD
 # channel (e.g. torch's Requires-Dist: triton==<local rocm version>).
