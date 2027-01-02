@@ -113,7 +113,7 @@ class GPUForwardMetrics:
         registry=None,
     ):
         self.event_factory = event_factory
-        self.timed = event_factory is not None
+        self.is_timed = event_factory is not None
         self.max_pending = max_pending
         self.pending = deque()
         self.free = []
@@ -127,7 +127,7 @@ class GPUForwardMetrics:
         self.launch_log = None
         self.max_requests = max_requests
         self.requests = OrderedDict()
-        if not self.timed:
+        if not self.is_timed:
             return
         self.steps = Histogram(
             "atom:gpu_forward_seconds",
@@ -282,7 +282,7 @@ class GPUForwardMetrics:
 
     @contextmanager
     def measure(self, batch):
-        if not self.timed:
+        if not self.is_timed:
             yield
             return
         self._poll_events()
@@ -320,11 +320,29 @@ class GPUForwardMetrics:
         self.pending.append((start, end, requests))
 
 
+def build_forward_metrics(config, rank, is_timed, event_factory):
+    """The runner's metrics object: route counts on TP rank 0 always, device
+    timing opt-in on every rank; None on a rank that does neither."""
+    if not (is_timed or rank == 0):
+        return None
+    return GPUForwardMetrics(
+        event_factory if is_timed else None,
+        dp_rank=config.parallel_config.data_parallel_rank,
+        pp_rank=config.parallel_config.pipeline_parallel_rank,
+        tp_rank=rank,
+        engine_role=(
+            ("decode" if config.disagg_is_decode else "prefill")
+            if config.enable_rapidserve
+            else "default"
+        ),
+    )
+
+
 def record_gpu_forward(func):
     @wraps(func)
     def wrapped(self, input_ids, batch=None):
         metrics = getattr(self, "gpu_forward_metrics", None)
-        if metrics is None or not metrics.timed:
+        if metrics is None or not metrics.is_timed:
             return func(self, input_ids, batch)
         with metrics.measure(batch):
             return func(self, input_ids, batch)

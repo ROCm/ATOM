@@ -105,7 +105,7 @@ class DraftGraph:
         name = self.forward.__qualname__
         return f"{name}[{self.variant}]" if self.variant else name
 
-    def bind(self, config: "Config", device, runner=None) -> "DraftGraph":
+    def bind(self, config: "Config", device, runner) -> "DraftGraph":
         """Give the declared pass its storage. Once, at drafter init.
 
         Buffers are allocated now rather than on first use: a capture bakes
@@ -295,7 +295,7 @@ class DraftGraph:
         the eager pass hands it. Only ``capture_epilogue`` can put a survivor
         in there; the eager path allocates normally and needs no copy.
         """
-        metrics = getattr(self._runner, "gpu_forward_metrics", None)
+        metrics = self._runner.gpu_forward_metrics
         if running_bs not in self._graph:
             if metrics is not None:
                 metrics.count_draft(False)

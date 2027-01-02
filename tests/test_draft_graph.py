@@ -10,6 +10,7 @@ suite only.
 """
 
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -24,7 +25,9 @@ def _graph(**kw):
         forward=kw.pop("forward", lambda running_bs, **rows: running_bs), **kw
     )
     config = dataclasses.make_dataclass("C", [("max_num_seqs", int)])(256)
-    return g.bind(config, torch.device("cpu"))
+    return g.bind(
+        config, torch.device("cpu"), SimpleNamespace(gpu_forward_metrics=None)
+    )
 
 
 def test_an_unwidened_empty_batch_stages_nothing():

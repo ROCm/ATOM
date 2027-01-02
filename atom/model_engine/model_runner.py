@@ -67,7 +67,11 @@ from atom.kv_transfer.disaggregation import (
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
-from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
+from atom.metrics.gpu import (
+    GPUForwardMetrics,
+    build_forward_metrics,
+    record_gpu_forward,
+)
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
@@ -1371,21 +1375,12 @@ class ModelRunner:
         # Install after initialization warmup, which is not request traffic.
         # Graph capture runs later via RPC and bypasses run_model, so its
         # timing decorator does not run during capture.
-        # Route counts on TP rank 0 always; device timing opt-in on every rank.
-        self.gpu_forward_metrics = None
-        timed = envs.ATOM_ENABLE_METRICS_DEVICE_TIMER
-        if timed or self.rank == 0:
-            self.gpu_forward_metrics = GPUForwardMetrics(
-                (lambda: torch.cuda.Event(enable_timing=True)) if timed else None,
-                dp_rank=config.parallel_config.data_parallel_rank,
-                pp_rank=config.parallel_config.pipeline_parallel_rank,
-                tp_rank=self.rank,
-                engine_role=(
-                    ("decode" if config.disagg_is_decode else "prefill")
-                    if config.enable_rapidserve
-                    else "default"
-                ),
-            )
+        self.gpu_forward_metrics = build_forward_metrics(
+            config,
+            self.rank,
+            envs.ATOM_ENABLE_METRICS_DEVICE_TIMER,
+            lambda: torch.cuda.Event(enable_timing=True),
+        )
 
     def _init_dp_argmax_head(self):
         """Under `ATOM_DP_LM_HEAD_MODE=argmax`, check for the model's one
@@ -3988,7 +3983,7 @@ class ModelRunner:
         # Single canonical shape check; contract owned by ForwardMode, which
         # short-circuits only on prefill. The padded step is the one it is for.
         forward_mode.assert_shape_contract(input_ids, forward_context.attn_metadata)
-        metrics = getattr(self, "gpu_forward_metrics", None)
+        metrics = self.gpu_forward_metrics
         if metrics is not None:
             metrics.begin(batch, is_prefill)
 
