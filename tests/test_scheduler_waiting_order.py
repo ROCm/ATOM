@@ -158,11 +158,12 @@ class TestShortestFirst:
         sched = _sched(4096, age_s=60.0, tier_hit=on)
         long_seq, mid, short = _three(seq_factory)
         _add(sched, (long_seq, mid, short))
-        sched.kv_connector = _tier({long_seq.id: range(580)})  # 20 of 600 to compute
+        # 16 to compute before the load and 20 after it.
+        sched.kv_connector = _tier({long_seq.id: range(16, 580)})
         # HBM holds 172 of the 200, the tier nothing: 28.
         sched.block_manager.can_allocate_memoized = lambda seq: 43 * (seq is mid)
         _arrange(sched)
-        order = [long_seq, mid, short] if on else [mid, short, long_seq]
+        order = [mid, long_seq, short] if on else [mid, short, long_seq]
         assert list(sched.waiting) == order
 
     def test_requests_parked_for_a_load_stay_behind(self, seq_factory):

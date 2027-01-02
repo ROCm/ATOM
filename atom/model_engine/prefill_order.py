@@ -449,7 +449,7 @@ class ShortestFirstAdmission(ArrivalOrder):
         at least the age cap or carry no arrival stamp (so no request
         starves), the rest by the prefill tokens they would compute -- the
         prompt from where Phase 2 starts past the memoised HBM prefix probe,
-        as the reserve counts it (with `tier_hits`, past what a tier load would
+        as the reserve counts it (with `tier_hits`, without what a tier load would
         bring), or the whole prompt when the probe refuses
         --, then requests parked for a remote/tier load, behind as Phase 2
         left them. Only the first `depth` entries are ordered. Admission
@@ -480,10 +480,11 @@ class ShortestFirstAdmission(ArrivalOrder):
             cached_blocks = bm.can_allocate_memoized(seq)
             if cached_blocks < 0:
                 return seq.num_tokens
-            resume = cached_blocks * bm.hash_block_size
+            resume, before = cached_blocks * bm.hash_block_size, 0
             if self.tier_hits and (load := self._tier_load(sched, seq, resume)):
+                _, before = self._asks(sched, seq, resume, load)
                 resume = load.stop
-            return _hit_prefill_tokens(bm, seq, resume)
+            return before + _hit_prefill_tokens(bm, seq, resume)
 
         ordered = (
             owned
