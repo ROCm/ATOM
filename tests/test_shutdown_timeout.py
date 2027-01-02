@@ -8,6 +8,7 @@ instead of every child getting its own full timeout.
 """
 
 import queue
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -75,6 +76,7 @@ def _core_manager(children):
     mgr = object.__new__(CoreManager)
     mgr._closed = False
     mgr._reaper = None
+    mgr._reaper_lock = threading.Lock()
     mgr.label = "test"
     mgr.input_sockets = []
     mgr.control_sockets = []
@@ -150,3 +152,19 @@ def test_children_share_one_deadline(monkeypatch, clock, make_shutdown):
     assert stuck.terminated and late.terminated
     # 30s of grace in total, plus whatever the post-terminate joins blocked.
     assert clock.now - start == 30
+
+
+class _SigtermIgnoringChild(_Child):
+    def terminate(self):
+        self.terminated = True
+
+
+def test_survivors_of_sigterm_share_one_second_before_the_kill(monkeypatch, clock):
+    """Not one second each: with N survivors the last kill would land N s late."""
+    monkeypatch.setenv("ATOM_SHUTDOWN_TIMEOUT_S", "5")
+    children = [_SigtermIgnoringChild(clock, pid=i) for i in range(8)]
+    start = clock.now
+    _core_manager(children)()
+    assert all(not c.alive for c in children)
+    # 5 s grace + 1 s for all SIGTERM survivors (the final joins see dead ones).
+    assert clock.now - start == 6

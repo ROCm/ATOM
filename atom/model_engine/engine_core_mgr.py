@@ -792,9 +792,7 @@ class CoreManager:
                     self.async_output_queue = None
                     self._output_handler_task = None
                     self._asyncio_mode = False
-                    # These engines get SHUTDOWN from the coordinator but no
-                    # death watch or terminate-after-grace: those run only on
-                    # the coordinator's node.
+                    self._stop_worker_node_engines_after_first_exit()
                     for proc in self.engine_core_processes:
                         proc.join()
                     return
@@ -1183,9 +1181,13 @@ class CoreManager:
         return seqs
 
     def close(self):
-        if self._closed:
-            return
-        self._closed = True
+        # Under the lock: a death report either sees `_closed` and starts no
+        # reaper, or publishes its reaper before this reads it.
+        with self._reaper_lock:
+            if self._closed:
+                return
+            self._closed = True
+            reaper = self._reaper
 
         logger.info(
             f"{self.label}: Shutting down {len(self.input_sockets)} EngineCores"
@@ -1216,10 +1218,10 @@ class CoreManager:
                 thread.join(timeout=0.5)
 
         deadline = time.monotonic() + envs.ATOM_SHUTDOWN_TIMEOUT_S
-        if self._reaper is not None:
+        if reaper is not None:
             # It stops at its next step now that `_closed` is set; one thread at
             # a time joins the processes, and none after close() releases them.
-            self._reaper.join()
+            reaper.join()
         self._stop_engine_processes(deadline)
 
         # Final join + close to release sentinel semaphores
@@ -2915,8 +2917,8 @@ class CoreManager:
             self._shutdown_engine_core_rank(dp_rank)
             return
         with self._reaper_lock:
-            if self._reaper is not None:
-                return  # an earlier report already stops every engine
+            if self._closed or self._reaper is not None:
+                return  # close() or an earlier report already stops every engine
             # An engine reads SHUTDOWN only between steps, and one blocked on
             # its dead peer never gets there: terminate what still runs after
             # the grace. Started before it is published, as close() joins it.
@@ -2962,8 +2964,9 @@ class CoreManager:
             proc.terminate()
         # An EngineCore's SIGTERM handler runs exit() and returns, so one blocked
         # on a peer keeps waiting: kill what still runs a second later.
+        kill_deadline = time.monotonic() + 1  # one second for all, not each
         for proc in alive:
-            proc.join(timeout=1)
+            proc.join(timeout=max(kill_deadline - time.monotonic(), 0))
         for proc in alive:
             if proc.is_alive():
                 logger.warning(
@@ -2971,6 +2974,16 @@ class CoreManager:
                 )
                 proc.kill()
                 proc.join(timeout=1)
+
+    def _stop_worker_node_engines_after_first_exit(self) -> None:
+        """A worker node's engines step in lockstep with every other DP rank,
+        and one blocked on a dead peer never reads the coordinator's SHUTDOWN:
+        once any of them exits (its death, or that SHUTDOWN), terminate those
+        still running after the grace, as close() does on the coordinator."""
+        multiprocessing.connection.wait(
+            [proc.sentinel for proc in self.engine_core_processes]
+        )
+        self._stop_engine_processes(time.monotonic() + envs.ATOM_SHUTDOWN_TIMEOUT_S)
 
     def _start_rank_death_watch(self) -> None:
         """Where one death stops every engine, also catch an EngineCore that

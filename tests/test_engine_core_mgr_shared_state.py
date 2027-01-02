@@ -321,6 +321,38 @@ class RankDeathTest(unittest.TestCase):
         mgr._on_engine_rank_dead(2)
         self.assertEqual(stopped, [])
 
+    def test_a_death_reported_as_close_begins_starts_no_reaper(self):
+        # close() takes the lock between the report's first check and its own.
+        mgr, stopped = self._manager(enable_dwdp=False, pp=4)
+        lock = mgr._reaper_lock
+
+        class ClosingLock:
+            def __enter__(self):
+                mgr._closed = True
+                return lock.__enter__()
+
+            def __exit__(self, *exc):
+                return lock.__exit__(*exc)
+
+        mgr._reaper_lock = ClosingLock()
+        with mock.patch("atom.model_engine.engine_core_mgr.Thread") as thread:
+            mgr._on_engine_rank_dead(2)
+        thread.assert_not_called()
+        self.assertEqual(stopped, [])
+
+    def test_a_worker_node_terminates_its_engines_after_the_first_exits(self):
+        # Lockstep DP: survivors blocked on the dead one never read SHUTDOWN.
+        procs = self._sleepers(3)
+        mgr, _ = self._manager(enable_dwdp=False, dp=4, engines=3)
+        mgr.engine_core_processes = procs
+        procs[1].kill()
+        with mock.patch.dict(os.environ, {"ATOM_SHUTDOWN_TIMEOUT_S": "0.2"}):
+            mgr._stop_worker_node_engines_after_first_exit()
+        self.assertEqual(
+            [p.exitcode for p in procs],
+            [-signal.SIGTERM, -signal.SIGKILL, -signal.SIGTERM],
+        )
+
     def test_repeated_death_reports_start_one_reaper(self):
         # Each survivor's SHUTDOWN frame and the process watch report again.
         mgr, stopped = self._manager(enable_dwdp=False, pp=4)
