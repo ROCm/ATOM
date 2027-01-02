@@ -6524,7 +6524,7 @@ class Scheduler:
         self,
         seqs: list[Sequence],
         fwd_output: ScheduledBatchOutput,
-        stream_output_queue=None,
+        stream_sink=None,
         batch: ScheduledBatch = None,
     ) -> list[Sequence]:
         """Process model outputs: update tokens, check stop conditions, free blocks.
@@ -6640,6 +6640,8 @@ class Scheduler:
 
         finished_seqs = []
         stream_outputs = []
+        # Whether a stream output is a finished one (`StreamHandoff.put_step`).
+        has_finished_output = False
         num_new_generation_tokens = 0
         # Deferred: decoded seqs whose in-flight tokens reach their output
         # budget (`_inflight_token_block`), held once this step's landed
@@ -6670,7 +6672,8 @@ class Scheduler:
                     seq.num_tokens - seq.num_placeholder_tokens,
                 )
                 finished_seqs.append(seq)
-                if stream_output_queue is not None:
+                if stream_sink is not None:
+                    has_finished_output = True
                     stream_outputs.append(
                         (
                             seq.id,
@@ -6787,7 +6790,8 @@ class Scheduler:
                     seq, "logprob_error", seq.num_tokens - seq.num_placeholder_tokens
                 )
                 finished_seqs.append(seq)
-                if stream_output_queue is not None:
+                if stream_sink is not None:
+                    has_finished_output = True
                     stream_outputs.append(
                         (
                             seq.id,
@@ -7039,9 +7043,7 @@ class Scheduler:
             # A terminal event is required even when truncation leaves no
             # tokens (for example max_tokens <= 0). Async consumers wait for
             # this finished RequestOutput and would otherwise block forever.
-            if stream_output_queue is not None and (
-                new_tokens or leave_reason is not None
-            ):
+            if stream_sink is not None and (new_tokens or leave_reason is not None):
                 output_tokens_list = (
                     list(new_tokens)
                     if isinstance(new_tokens, tuple)
@@ -7063,6 +7065,8 @@ class Scheduler:
                     logger.debug("KV transfer output present in stream output.")
 
                 stream_outputs.append((seq.id, request_output))
+                if leave_reason is not None:
+                    has_finished_output = True
                 if debug:
                     logger.debug(
                         f"Scheduler: Created stream output for seq_id={seq.id}, "
@@ -7075,8 +7079,8 @@ class Scheduler:
                 # )
                 finished_seqs.append(seq)
 
-        if stream_output_queue is not None and stream_outputs:
-            stream_output_queue.put_nowait(stream_outputs)
+        if stream_sink is not None and stream_outputs:
+            stream_sink.put_step(stream_outputs, has_finished_output)
 
         if need_placeholder:
             # placeholder for the each decode step
@@ -7990,7 +7994,7 @@ class PrefillScheduler:
         if self.engine_stats.window_expired(now):
             self._record_throughput()
 
-    def postprocess(self, seqs, fwd_output, stream_output_queue=None) -> list:
+    def postprocess(self, seqs, fwd_output, stream_sink=None) -> list:
         """No-op: prefill produces no sampled tokens."""
         return []
 

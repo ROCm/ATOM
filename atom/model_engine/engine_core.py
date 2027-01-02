@@ -114,6 +114,52 @@ def yield_gil() -> None:
     time.sleep(0)
 
 
+# How long `StreamHandoff` keeps yielding for the sender to take a finished
+# step's outputs; past it the free goes ahead. A handoff takes about 0.1 ms
+# (P/D probe: 0.07-0.15 ms mean per rank), so 2 ms only bounds a sender backlog.
+# Not a cap on the stall: a yield in progress returns only once the GIL is free,
+# which another thread can hold for a switch interval or one long C call.
+STREAM_HANDOFF_TIMEOUT_S = 0.002
+
+
+class StreamHandoff:
+    """Where `postprocess` puts a step's stream outputs: straight on
+    `output_queue`, and lets the sender run.
+
+    `postprocess` queues a step's outputs and only then frees the blocks of the
+    requests that step finished, one `BlockPool.free_many` call a request whose
+    time grows with its block count. So a finished request's last chunk is
+    enqueued before its own free, and the engine yields until the sender has
+    taken it, and stops yielding after `STREAM_HANDOFF_TIMEOUT_S` (not a cap on
+    the stall); a sender still busy then sends it after the free. The socket
+    send itself is not waited for. Only the stream outputs move: the finished
+    `Sequence`s are still queued after `postprocess`, which mutates them, so
+    scheduler state at the next `schedule()` is unchanged.
+    """
+
+    __slots__ = ("output_queue",)
+
+    def __init__(self, output_queue):
+        self.output_queue = output_queue
+
+    def put_step(self, stream_outputs, has_finished_output: bool) -> None:
+        """`has_finished_output`: `postprocess` built a finished output, so the
+        batch is not scanned again on every step."""
+        self.output_queue.put_nowait(("STREAM", stream_outputs))
+        # Wait only on a step that produced a finished output: a handoff on
+        # every decode step would cost tens of microseconds for nothing. An
+        # abort-only step has no stream output, so its free is not waited on.
+        if has_finished_output:
+            # One yield is a race: a sender not yet waiting for the GIL misses
+            # it and then sits a switch interval behind the free.
+            # FIFO, and the engine thread (blocked here) is the queue's producer:
+            # it is empty exactly when this message and those ahead of it are
+            # taken; taken, not yet pickled or sent.
+            deadline = time.monotonic() + STREAM_HANDOFF_TIMEOUT_S
+            while self.output_queue.qsize() and time.monotonic() < deadline:
+                yield_gil()
+
+
 # Upper bound on the drain that runs after the loop exits. A peer that died
 # mid-transfer leaves a completion that never arrives; exiting late beats
 # never exiting.
@@ -200,9 +246,8 @@ class EngineCore:
         self._wake_event = threading.Event()
         self.input_queue = queue.Queue[Sequence]()
         self.output_queue = queue.Queue[list[Sequence]]()
-        self.stream_output_queue = (
-            queue.Queue()
-        )  # Queue for streaming intermediate outputs
+        # Streaming intermediate outputs (`StreamHandoff`).
+        self.stream_sink = StreamHandoff(self.output_queue)
         # Queue for utility commands (processed in busy_loop to avoid thread contention)
         self.utility_queue = queue.Queue()
         self._has_pending_utility = (
@@ -925,22 +970,13 @@ class EngineCore:
         if self._report_backlog:
             # Ahead of this step's outputs, which complete or release placements.
             flush_dp_reuse(self.scheduler, self.output_queue)
-        # Pass stream_output_queue to postprocess for streaming callbacks
+        # postprocess puts the step's stream outputs on output_queue itself.
         finished_seqs = self.scheduler.postprocess(
             seqs,
             fwd_out,
-            stream_output_queue=self.stream_output_queue,
+            stream_sink=self.stream_sink,
             batch=batch,
         )
-
-        # Send stream outputs to main process via output_queue
-        try:
-            while not self.stream_output_queue.empty():
-                stream_outputs = self.stream_output_queue.get_nowait()
-                # Send stream outputs as intermediate results
-                self.output_queue.put_nowait(("STREAM", stream_outputs))
-        except queue.Empty:
-            pass
 
         if finished_seqs:
             self._release_request_resources(finished_seqs)
@@ -2196,14 +2232,8 @@ class DecodeEngineCore(EngineCore):
                 f"decode={scheduled_batch.total_tokens_num_decode})"
             )
         finished_seqs = self.scheduler.postprocess(
-            seqs.values(), fwd_out, stream_output_queue=self.stream_output_queue
+            seqs.values(), fwd_out, stream_sink=self.stream_sink
         )
-        try:
-            while not self.stream_output_queue.empty():
-                stream_outputs = self.stream_output_queue.get_nowait()
-                self.output_queue.put_nowait(("STREAM", stream_outputs))
-        except queue.Empty:
-            pass
         if finished_seqs:
             self.output_queue.put_nowait(finished_seqs)
         # A chance for the sender before a switch interval (`yield_gil`).

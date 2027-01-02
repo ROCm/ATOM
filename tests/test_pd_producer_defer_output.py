@@ -1351,8 +1351,8 @@ def test_a_step_with_only_held_requests_lands_their_output(
     core._poll_kv_transfer_progress = lambda: polled.append(True) or False
     core._wait_for_kv_progress = mock.Mock()
     core._release_request_resources = mock.Mock()
-    core.stream_output_queue = queue.Queue()
     core.output_queue = queue.Queue()
+    core.stream_sink = engine_mod.StreamHandoff(core.output_queue)
 
     assert core._process_engine_step_inner() is False
     # The empty-batch site (after the forward/poll), not the no-batch ones.
@@ -1361,6 +1361,7 @@ def test_a_step_with_only_held_requests_lands_their_output(
     outputs = []
     while not core.output_queue.empty():
         outputs.append(core.output_queue.get_nowait())
+    assert outputs[-2][0] == "STREAM"
     assert outputs[-1] == [seq]  # finished, after its stream output
     assert list(seq.output_tokens) == [42] and not sched.owes_output()
     core._release_request_resources.assert_called_once_with([seq])

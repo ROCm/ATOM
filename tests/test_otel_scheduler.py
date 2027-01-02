@@ -282,7 +282,7 @@ def test_real_engine_dispatch_keeps_tracing_when_metrics_returns_early(
     from aiter_stub import stubbed_aiter
 
     with stubbed_aiter():
-        from atom.model_engine.engine_core import EngineCore
+        from atom.model_engine.engine_core import EngineCore, StreamHandoff
         from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
     async def app(scope, receive, send):
@@ -292,7 +292,7 @@ def test_real_engine_dispatch_keeps_tracing_when_metrics_returns_early(
             MockConfig(max_num_batched_tokens=4, pipeline_parallel_size=pp_size)
         )
         core.output_queue = queue.Queue()
-        core.stream_output_queue = queue.Queue()
+        core.stream_sink = StreamHandoff(core.output_queue)
         core.kv_transfer_enabled = False
         core._release_attention_requests = False
         core._poll_kv_transfer_progress = lambda: None

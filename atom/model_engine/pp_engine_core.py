@@ -7,7 +7,6 @@
 # metadata and sampled tokens cross stages via ZMQ (pp_transport.py).
 
 import logging
-import queue
 import time
 from collections import deque
 
@@ -312,15 +311,9 @@ class PPEngineCoreProc(EngineCore):
             finished_seqs = self.scheduler.postprocess(
                 seqs.values(),
                 fwd_out,
-                stream_output_queue=self.stream_output_queue,
+                stream_sink=self.stream_sink,
                 batch=scheduled_batch,
             )
-            try:
-                while not self.stream_output_queue.empty():
-                    stream_outputs = self.stream_output_queue.get_nowait()
-                    self.output_queue.put_nowait(("STREAM", stream_outputs))
-            except queue.Empty:
-                pass
             if finished_seqs:
                 self.output_queue.put_nowait(finished_seqs)
 
