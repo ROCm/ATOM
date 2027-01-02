@@ -54,6 +54,7 @@ from atom.distributed.pp_comm import (
     recv_intermediate_tensors,
 )
 from atom.distributed.pp_ipc import pp_ipc_enabled
+from atom.distributed.pp_transport import PPStageMemoryPusher
 from atom.distributed.ulysses_sp import (
     get_sp_world_size,
     local_num_kv_heads,
@@ -72,6 +73,16 @@ from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
+from atom.model_engine.memory_plan import (
+    CONNECTOR_RESERVE,
+    MemoryPlan,
+    StageMemoryReport,
+    StagePlan,
+    graph_pool_free,
+    measured_margin,
+    read_device_memory,
+    settled_planned_peak,
+)
 from atom.model_engine.mixed_budget import (
     captured_decode_sizes,
     max_schedulable_decode,
@@ -1084,6 +1095,14 @@ class ModelRunner:
     _final_chunk_released: "list[int] | tuple[()]" = ()
     _relocate_stream: "torch.cuda.Stream | None" = None
     _enforce_eager: bool = False
+    # `ATOM_KV_MEMORY_PLAN`: this stage's plan (`get_num_blocks`), whether startup
+    # settled it (`_settle_memory_plan`), and its PP head's report channel.
+    memory_plan: StagePlan | None = None
+    _memory_plan_settled = False
+    # Free blocks of the graph pools, read after every capture under a plan
+    # (`graph_pool_free`); 0 once the graphs are released (`release_cudagraphs`).
+    graph_pool_free_bytes = 0
+    _stage_memory_out: PPStageMemoryPusher | None = None
     graphs_off: bool = False
 
     @property
@@ -1430,6 +1449,7 @@ class ModelRunner:
     def poll_forward_metrics(self):
         if self.gpu_forward_metrics is not None:
             self.gpu_forward_metrics.poll()
+        self._push_stage_memory()
 
     def _build_and_load_model(
         self, config: Config, model_class: type, device: torch.device
@@ -1687,6 +1707,7 @@ class ModelRunner:
         for end in (
             getattr(self, "_pp_ipc_rx", None),
             getattr(self, "_pp_ipc_tx", None),
+            self._stage_memory_out,
         ):
             if end is not None:
                 end.close()
@@ -2714,6 +2735,10 @@ class ModelRunner:
         if not hasattr(hf_config, "head_dim") or hf_config.head_dim is None:
             hf_config.head_dim = hf_config.hidden_size // hf_config.num_attention_heads
 
+        measured_plan = envs.ATOM_KV_MEMORY_PLAN
+        if measured_plan:
+            # Cached blocks are not free to the KV pool's one large allocation.
+            torch.cuda.empty_cache()
         free, total = torch.cuda.mem_get_info()
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
@@ -2722,6 +2747,10 @@ class ModelRunner:
         # RCCL/NCCL buffers etc. held outside the allocator: device-used minus
         # torch-reserved. Ignoring it over-allocates KV and OOMs at runtime.
         non_torch = max((total - free) - torch.cuda.memory_reserved(), 0)
+        # What a step allocates over the steady state, and outside torch on first
+        # use: the memory plan's workspace and margin.
+        workspace = max(peak - current, 0)
+        lazy_non_torch = 0
         # Preserve the ordinary warmup estimate before the eager mixed sweep
         # resets allocator peaks. Mixed workspace does not belong to graph pools.
         cudagraph_overhead = self._estimate_cudagraph_overhead()
@@ -2739,6 +2768,8 @@ class ModelRunner:
                 self.pool_plan = old_plan
                 self.state_runtime = old_state
             peak_torch = max(peak_torch, mixed_peak)
+            workspace = max(workspace, mixed_peak - current)
+            lazy_non_torch = max(mixed_non_torch - non_torch, 0)
             free, total = torch.cuda.mem_get_info()
             non_torch = max(
                 non_torch,
@@ -2768,13 +2799,57 @@ class ModelRunner:
                 "Reserving %.2fGB for KV connector buffers", connector_bytes / (1 << 30)
             )
             available_for_kv_budget -= connector_bytes
-        # Every worker builds its pool at rank 0's count, so take the group
-        # minimum before any rank raises alone and leaves the others waiting.
+        fixed_overhead = non_kv_overhead + extra_reserve + connector_bytes
         groups = (
             (get_tp_group(), get_pcp_group())
             if torch.distributed.is_initialized()
             else ()
         )
+        memory = None
+        if measured_plan:
+            # Agreed, so every rank refuses a bad reading together.
+            readable = 0 <= free <= total
+            for group in groups:
+                if group.world_size > 1:
+                    readable = group_agree(readable, group.cpu_group)
+            if not readable:
+                raise RuntimeError(
+                    f"the driver reports {free} B free of {total} B here or on a "
+                    "peer rank; the KV pool cannot be sized from that "
+                    "(ATOM_KV_MEMORY_PLAN)"
+                )
+            memory = self._measured_memory_plan(
+                total,
+                free,
+                peak_torch,
+                workspace,
+                non_torch,
+                lazy_non_torch,
+                (
+                    # Holds the prefill token graphs' reserve
+                    # (`_prefill_token_graph_overhead`), so it is counted once.
+                    ("cudagraph", cudagraph_overhead),
+                    # The request-bucket graphs are in no estimate; without the
+                    # plan they come out of the 2% share, so the plan keeps it.
+                    (
+                        "prefill_req_graphs",
+                        (
+                            safety_margin
+                            if not self.config.enforce_eager
+                            and self._records_prefill_graphs()
+                            and self.attn_metadata_builder.prefill_req_graph_sizes
+                            else 0
+                        ),
+                    ),
+                    ("extra", extra_reserve),
+                    (CONNECTOR_RESERVE, connector_bytes),
+                ),
+            )
+            free = memory.free_after_runtime
+            available_for_kv_budget = memory.kv_by_budget
+            fixed_overhead = memory.non_kv_peak
+        # Every worker builds its pool at rank 0's count, so take the group
+        # minimum before any rank raises alone and leaves the others waiting.
         free, available_for_kv_budget = agree_kv_budget(
             free, available_for_kv_budget, groups
         )
@@ -2798,9 +2873,10 @@ class ModelRunner:
             # Minimum gpu_memory_utilization that makes the budget just cover the
             # per-request pools. Rounded UP to the next 0.01 so the printed value
             # is actually sufficient, not the exact threshold.
-            min_util = (
-                non_kv_overhead + extra_reserve + connector_bytes + exc.reserved_bytes
-            ) / total
+            min_util = (fixed_overhead + exc.reserved_bytes) / total
+            if memory is not None and min_util * total > total - memory.margin:
+                # The plan's budget never passes total - margin, at any utilization.
+                min_util = (fixed_overhead + exc.reserved_bytes + memory.margin) / total
             min_util_hint = math.ceil(min_util * 100) / 100
             base_msg = (
                 f"Per-request cache tensor "
@@ -2821,8 +2897,15 @@ class ModelRunner:
                     if connector_bytes
                     else ""
                 )
+                physically = (
+                    "physically free on the GPU"
+                    if memory is None
+                    else "free for KV once the memory plan's workspace, reserves and "
+                    f"margin are kept, of {memory.free / (1 << 30):.2f}GB free on "
+                    "the GPU"
+                )
                 fix_msg = (
-                    f" Only {free / (1 << 30):.2f}GB is physically free on the GPU "
+                    f" Only {free / (1 << 30):.2f}GB is {physically} "
                     f"({connector_note}other processes may be holding memory); "
                     f"raising --gpu-memory-utilization will NOT help. Free GPU memory "
                     f"or reduce --max-num-seqs (currently {config.max_num_seqs})."
@@ -2862,6 +2945,8 @@ class ModelRunner:
         # sliding-window pool and the attention builder each index it by the
         # class name they declared. Nothing here needs to know those names.
         self.pool_plan = plan
+        if memory is not None:
+            self.memory_plan = memory.stage_plan(plan.total_reserved_bytes)
         config.pool_entries = dict(plan.entries)
         config.pool_entries_per_req = dict(plan.entries_per_req)
         # Read by BlockManager (shipped below) and by a producer's connector.
@@ -2912,15 +2997,24 @@ class ModelRunner:
                 f"reserved={plan.reserved_bytes[name] / (1 << 30):.2f}GB"
             )
 
+        # Under the plan the margin and named reserves replace the 2% share, and
+        # `free` is what is left after the runtime's needs.
+        if memory is None:
+            free_label, held = "free", f"safety={safety_margin / (1 << 30):.2f}GB"
+        else:
+            free_label = "free_after_runtime"
+            held = f"margin={memory.margin / (1 << 30):.2f}GB, reserves=" + "/".join(
+                f"{name}:{nbytes / (1 << 30):.2f}GB" for name, nbytes in memory.reserves
+            )
         logger.info(
             f"Memory budget: total_gpu={total / (1 << 30):.2f}GB, "
-            f"free={free / (1 << 30):.2f}GB, "
+            f"{free_label}={free / (1 << 30):.2f}GB, "
             f"utilization={config.gpu_memory_utilization}, "
             f"budget={budget / (1 << 30):.2f}GB, "
             f"peak_torch={peak_torch / (1 << 30):.2f}GB, "
             f"non_torch={non_torch / (1 << 30):.2f}GB, "
             f"cudagraph_est={cudagraph_overhead / (1 << 30):.2f}GB, "
-            f"safety={safety_margin / (1 << 30):.2f}GB, "
+            f"{held}, "
             f"extra_reserve={extra_reserve / (1 << 30):.2f}GB, "
             f"available_for_kv={available_for_kv / (1 << 30):.2f}GB, "
             f"block_bytes={block_bytes}, "
@@ -2967,8 +3061,8 @@ class ModelRunner:
             f"peak_torch={peak_torch / (1 << 30):.2f}GB, "
             f"non_torch={non_torch / (1 << 30):.2f}GB, "
             f"cudagraph_est={cudagraph_overhead / (1 << 30):.2f}GB, "
-            f"safety={safety_margin / (1 << 30):.2f}GB, "
-            f"free={free / (1 << 30):.2f}GB)"
+            f"{held}, "
+            f"{free_label}={free / (1 << 30):.2f}GB)"
         )
         # get_num_blocks runs in the RUNNER subprocess, so nothing it writes
         # to `config` is visible to the engine process that builds
@@ -5950,23 +6044,166 @@ class ModelRunner:
         primed_cache = (
             max(self.primed_cache_bytes - _alloc_bytes, 0) if cache_primed else 0
         )
-        self._cap_torch_allocator(primed_cache)
+        self._after_capture_memory(primed_cache)
 
         # The verdict: every rank has its graphs, or (told at this vote) none keeps them.
         self.capture_vote()
         self._recapture.mark_capture_succeeded(self, _pool_bytes)
         return time.time() - start_time, self.capture_sizes, _pool_bytes
 
+    def _after_capture_memory(self, primed_cache: int) -> None:
+        """Every capture's end (startup, recapture, rollout wake): the graph
+        pools' free blocks a memory plan's reports count, the plan's startup
+        settle (once), then the torch cap."""
+        if self.memory_plan is not None:
+            self.graph_pool_free_bytes = graph_pool_free()
+        self._settle_memory_plan("CUDA graph capture")
+        self._cap_torch_allocator(primed_cache)
+
     def _cap_torch_allocator(self, primed_cache: int = 0) -> float | None:
         """`ATOM_TORCH_CAP_HEADROOM_GIB` once the graphs are captured: the cap
         must leave torch room for the activation peak `get_num_blocks`
         profiled (none profiled: 0, no cap), less the primed eager cache torch
-        already holds for it."""
+        already holds for it. Under a memory plan the headroom is at least the
+        plan's margin: one cap serves both."""
+        headroom = envs.ATOM_TORCH_CAP_HEADROOM_GIB
+        if self.memory_plan is not None:
+            headroom = max(headroom, self.memory_plan.margin / torch_reserved_cap.GIB)
         return torch_reserved_cap.apply(
-            envs.ATOM_TORCH_CAP_HEADROOM_GIB,
+            headroom,
             room=self.profiled_activation_bytes,
             cached=primed_cache,
         )
+
+    def _measured_memory_plan(
+        self,
+        total: int,
+        free: int,
+        peak_torch: int,
+        workspace: int,
+        non_torch: int,
+        lazy_non_torch: int,
+        reserves: tuple[tuple[str, int], ...],
+    ) -> MemoryPlan:
+        """`ATOM_KV_MEMORY_PLAN`: the KV budget's inputs, every byte measured or
+        named; the margin is derived from the measurement, not a fixed share."""
+        memory = MemoryPlan(
+            total=total,
+            budget=int(total * self.config.gpu_memory_utilization),
+            peak_torch=peak_torch,
+            workspace=workspace,
+            non_torch=non_torch,
+            reserves=reserves,
+            margin=measured_margin(total, lazy_non_torch),
+            free=free,
+        )
+        gib = 1 << 30
+        logger.info(
+            f"{self.label}: memory plan: peak_torch={peak_torch / gib:.2f}GB, "
+            f"workspace={workspace / gib:.2f}GB, non_torch={non_torch / gib:.2f}GB, "
+            f"reserves={memory.reserved_bytes / gib:.2f}GB, "
+            f"margin={memory.margin / gib:.2f}GB, "
+            f"kv_by_budget={memory.kv_by_budget / gib:.2f}GB, "
+            f"free_after_runtime={memory.free_after_runtime / gib:.2f}GB"
+        )
+        return memory
+
+    def _settle_memory_plan(self, after: str) -> None:
+        """At startup's end, refuse to serve when the worst step would leave less
+        than the plan's margin free, and keep the plan's peak at least
+        `ATOM_STAGE_MEMORY_SLACK_GIB` above the idle next-step peak (bytes
+        allocated after the plan stay), up to total minus margin. No-op without
+        a plan; once only."""
+        plan = self.memory_plan
+        if plan is None or self._memory_plan_settled:
+            return
+        self._memory_plan_settled = True
+        torch.cuda.synchronize()
+        # No empty_cache: the primed eager cache must survive startup, and its
+        # free blocks are credited below; the graph pools' are not, eager steps
+        # cannot allocate from them.
+        reading = read_device_memory(self.device)
+        pool_free = self.graph_pool_free_bytes
+        cached_free = max(reading.cached_free - pool_free, 0)
+        used = reading.device_used(plan.non_torch)
+        predicted = plan.predicted_peak(used, cached_free)
+        shortfall = plan.startup_shortfall(used, cached_free)
+        gib = 1 << 30
+        logger.info(
+            f"{self.label}: memory plan after {after}: "
+            f"planned_peak={plan.planned_peak / gib:.2f}GB, "
+            f"device_used={used / gib:.2f}GB, predicted_peak={predicted / gib:.2f}GB, "
+            f"margin={plan.margin / gib:.2f}GB, total={plan.total / gib:.2f}GB, "
+            f"graph_pool_free={pool_free / gib:.2f}GB"
+            + ("" if reading.free is not None else " (driver free reading invalid)")
+        )
+        if shortfall:
+            # The KV pool gives up the shortfall once the utilization cap is below
+            # the plan's peak by it, whichever of the cap or free HBM sized it.
+            util = math.floor((plan.planned_peak - shortfall) / plan.total * 100) / 100
+            remedy = (
+                f"set --gpu-memory-utilization to at most {util:.2f}"
+                if shortfall < plan.kv_bytes and util > 0
+                else "the whole KV pool is smaller than that; free GPU memory"
+            )
+            raise RuntimeError(
+                f"{self.label}: after {after} this stage's worst step would leave "
+                f"{(plan.total - predicted) / gib:.2f}GB of HBM free, "
+                f"{shortfall / gib:.2f}GB short of the margin it keeps; {remedy}"
+            )
+        idle = self._stage_memory_report(reading)
+        slack = int(envs.ATOM_STAGE_MEMORY_SLACK_GIB * gib)
+        settled = settled_planned_peak(
+            plan.planned_peak, idle.next_step_peak, plan.total, plan.margin, slack
+        )
+        if settled > plan.planned_peak:
+            logger.log(
+                logging.WARNING if idle.exceeds_plan else logging.INFO,
+                f"{self.label}: idle after {after}, the next step peak "
+                f"{idle.next_step_peak / gib:.2f}GB against the planned peak "
+                f"{plan.planned_peak / gib:.2f}GB; the plan's peak is raised to "
+                f"{settled / gib:.2f}GB (ATOM_STAGE_MEMORY_SLACK_GIB)",
+            )
+            self.memory_plan = replace(plan, planned_peak=settled)
+
+    def _stage_memory_report(self, reading=None) -> StageMemoryReport | None:
+        plan = self.memory_plan
+        if plan is None:
+            return None
+        if reading is None:
+            reading = read_device_memory(self.device)
+        return StageMemoryReport(
+            pp_rank=self.config.parallel_config.pipeline_parallel_rank,
+            tp_rank=self.rank,
+            total=plan.total,
+            planned_peak=plan.planned_peak,
+            workspace=plan.workspace,
+            margin=plan.margin,
+            kv_bytes=plan.kv_bytes,
+            reserved=reading.reserved,
+            allocated=reading.allocated,
+            non_torch=reading.non_torch(plan.non_torch),
+            alloc_retries=reading.alloc_retries,
+            ooms=reading.ooms,
+            graph_pool_free=self.graph_pool_free_bytes,
+        )
+
+    def memory_report(self) -> dict:
+        """RPC: this stage's live bytes against its plan (`StageMemoryReport`),
+        what its PP head admits by (``stage_memory``); empty without a plan."""
+        report = self._stage_memory_report()
+        return {} if report is None else report.to_wire()
+
+    def _push_stage_memory(self) -> None:
+        """Send this rank's report to its PP head's `stage_memory` gate; nothing
+        off PP or without a plan."""
+        addr = self.config.parallel_config.pp_stage_memory_addr
+        report = self._stage_memory_report() if addr else None
+        if report is None:
+            return
+        if self._stage_memory_out is None:
+            self._stage_memory_out = PPStageMemoryPusher(addr)
+        self._stage_memory_out.push(report)
 
     def warmup_kv_cache(self) -> bool:
         """Prime allocator cache after KV binding; False is a completed no-op.
@@ -5974,7 +6211,11 @@ class ModelRunner:
         Rollout recapture repeats this pass: sleep may release both serving KV
         and its free allocator cache, so the earlier priming cannot be reused.
         """
-        return warmup_mixed_cache(self)
+        primed = warmup_mixed_cache(self)
+        if self.memory_plan is not None and self.config.enforce_eager:
+            # No capture follows: the eager cache was the last startup allocation.
+            self._settle_memory_plan("the eager cache warmup")
+        return primed
 
     def _records_prefill_graphs(self) -> bool:
         """Whether this instance records what a prefill replays: not a decode

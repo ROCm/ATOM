@@ -138,7 +138,12 @@ the MLA layers:
   graph capture is the per-size warm-up forward in `capture_cudagraph` (the
   first real decode step under `--enforce-eager`). So these weights
   are not part of the KV-cache budget and come out of the memory left over
-  (`1 - gpu_memory_utilization` and the 2 % safety margin). That is read from
+  (`1 - gpu_memory_utilization` and the 2 % safety margin). Under
+  `ATOM_KV_MEMORY_PLAN=1` there is no general 2 % share: they come out of the
+  memory outside the utilization and the plan's margin; the plan's startup check
+  covers them when CUDA graphs are captured (the capture's warm-up forward builds
+  them) but not under `--enforce-eager`, where the first decode step after the
+  check does. That is read from
   the code, not observed; whether the margin holds on a tight deployment is not
   tested.
 - K2's latent MoE has a documented MXFP4 precision cost (rel_L2 vs stock median

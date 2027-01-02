@@ -80,6 +80,7 @@ from atom.model_engine.sequence import (
     new_token_ids,
     resumes_offload_prefill,
 )
+from atom.model_engine.stage_memory import stage_memory_gate
 from atom.model_engine.state_runtime import (
     DEFAULT_STATE_RUNTIME,
     StateMaintenanceOps,
@@ -165,8 +166,8 @@ _PARK_COUNTED = AdmissionDecision(AdmissionAction.PARK_COUNTED)
 class AdmissionPass:
     """One pass of admission over `waiting`: Phase 2's, or the walk the
     prefill probes read (`is_walk`, which asks each question that has an
-    effect without it, but for the admission gate and a shared prefix copy:
-    see `Scheduler._admission_decision`). What
+    effect without it, but for the admission gate, a shared prefix copy and
+    the stage memory gate: see `Scheduler._admission_decision`). What
     `Scheduler._admission_decision` reads and updates."""
 
     budget: int
@@ -1436,6 +1437,10 @@ class Scheduler:
         #   would write T0 into the state it hands off. Released when its
         #   output lands, on the next step or an idle flush (`owes_output`).
         self._inflight_token_block: set[int] = set()
+        # PP head under ATOM_KV_MEMORY_PLAN: while a stage rank's next step could
+        # pass its memory plan, admit nothing new (`stage_memory`), reopening as
+        # work drains. None elsewhere: no gate.
+        self.stage_memory = stage_memory_gate(config)
         # Seqs whose last chunk ended on a state-checkpoint rung not yet filed,
         # by that chunk's end; prefill skips them. Under PP the next chunk would
         # otherwise overwrite the state slot before it is filed under the rung's
@@ -1838,7 +1843,7 @@ class Scheduler:
         order, as `(seq, start, chunk)`, after `num_batched_tokens` of `budget`
         are taken: each request's answer is `_admission_decision`'s, Phase 2's
         own (`AdmissionPass.is_walk`: each question that has an effect is
-        asked without it, but for the two `_admission_decision` names). The
+        asked without it, but for the three `_admission_decision` names). The
         one walk the prefill probes and the DP cost estimate read. What an
         admission ahead takes is taken (`BlockManager.admission_walk`: blocks,
         a shared prefix once, state slots), and it is a running request whose
@@ -1978,11 +1983,13 @@ class Scheduler:
         (`_admission_walk`) counts it. The walk asks each question that has an
         effect without it (resolving a receive, a pending tier lookup, the
         connector's match, the HBM probe, an in-flight prefix wait, and the
-        blocked head's `walk_past`, whose window it does not start). Two keep
+        blocked head's `walk_past`, whose window it does not start). Three keep
         their effect in the walk too: the connector's admission gate
         (`admission_ready` can expire a chunked admission, which Phase 2 then
-        rejects) and `shared_prefix_pending` (it starts the copy, as main's
-        prefix walk does). Charges the lookup bypass bound
+        rejects), `shared_prefix_pending` (it starts the copy, as main's
+        prefix walk does) and `_stage_memory_stops` (it reads the stage
+        reports, can start or clear the gate's drain clock, log or raise; it
+        counts `running`, not the requests the walk has taken). Charges the lookup bypass bound
         (`_spends_bypass`) and records an uncertain answer on `admission`."""
         charged_at_head = admission.has_bypass_charge and self._spends_bypass(seq)
         if charged_at_head:
@@ -2092,6 +2099,8 @@ class Scheduler:
             num_new_tokens = seq.num_tokens - start
             kind = ChunkKind.NEXT  # admitted (as FIRST) before it parked
         else:
+            if self._stage_memory_stops():
+                return AdmissionDecision(AdmissionAction.STOP)
             if needs_remote_load is None:
                 if seats_full:
                     # A connector query can pin remote KV, so leave it to
@@ -5879,6 +5888,9 @@ class Scheduler:
                 # early loads behind it can never fill every slot first.
                 state.skip(seq.id, "seq_slots")
                 break
+            if self._stage_memory_stops():
+                state.skip(seq.id, "stage_memory")
+                break
             hbm_probe, probed_tier_kv, detachable = self._admission_probe(seq)
             if detachable:
                 state.skip(seq.id, "detach_no_load")
@@ -6437,6 +6449,19 @@ class Scheduler:
             for i, req_id in enumerate(batch.req_ids):
                 if final[i]:
                     yield req_id
+
+    def _stage_memory_stops(self) -> bool:
+        """`stage_memory`: a stage rank over its plan stops admission while work
+        in flight can drain it (`StageMemoryGate.stops`)."""
+        if self.stage_memory is None:
+            return False
+        # A request parked on a KV load is admitted work too: it resumes past
+        # this check (`offload_resume`), so one parked counts as one running.
+        return self.stage_memory.stops(
+            bool(
+                self.running or self._inflight_token_block or self._num_parked_remote_kv
+            )
+        )
 
     def mark_pp_inflight(self, batch: ScheduledBatch) -> None:
         """Head: block re-scheduling of seqs whose token is now in flight.
@@ -7406,7 +7431,8 @@ class Scheduler:
         * The head is blocked while an early load is settled and waiting
           behind it. The head is the first entry Phase 2 would try; it is
           blocked on slots (`len(running) + parked >= max_num_seqs`) or on
-          blocks (`can_allocate_memoized(head) < 0`). Then the settled early
+          blocks (`can_allocate_memoized(head) < 0`), or the `stage_memory`
+          gate stops admission. Then the settled early
           loads move ahead too, so the owner can run and release its
           blocks/slot. This can happen on a later tick than the completion,
           after the completion event was consumed.
@@ -7466,8 +7492,12 @@ class Scheduler:
             slots_full = (
                 len(self.running) + self._num_parked_remote_kv >= self.max_num_seqs
             )
+            # A closed `stage_memory` gate counts too: the parked owner keeps it
+            # closed until it runs.
             head_blocked = head is not None and (
-                slots_full or self.block_manager.can_allocate_memoized(head) < 0
+                slots_full
+                or self.block_manager.can_allocate_memoized(head) < 0
+                or self._stage_memory_stops()
             )
         # A settled early load waiting behind a head that can run stays put.
         if not recving and not head_blocked:

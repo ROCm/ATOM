@@ -362,6 +362,74 @@ def test_launch_starts_the_rank_death_watch_only_under_dwdp(monkeypatch, enable_
         mgr.ctx.term()
 
 
+@pytest.mark.parametrize("plan", ["0", "1"])
+def test_every_pp_rank_gets_the_stage_memory_address_only_under_the_plan(
+    monkeypatch, plan
+):
+    """`ATOM_KV_MEMORY_PLAN` opens one stage-memory channel; every PP rank's
+    config carries its address, and without the plan none does."""
+    import copy
+
+    import torch
+
+    from atom.model_engine import engine_core_mgr as ecm
+
+    monkeypatch.setenv("ATOM_KV_MEMORY_PLAN", plan)
+    ranks = []
+
+    def engine_config(config, dp_rank, local_dp_rank, pp_rank):
+        rank_config = copy.deepcopy(config)
+        ranks.append(rank_config)
+        return rank_config
+
+    def launch(config, dp_rank, local_dp_rank, addresses=None):
+        url = f"inproc://launch-{len(ranks)}"
+        addresses = dict.fromkeys(
+            ("input_address", "output_address", "control_address"), url
+        )
+        return _FakeEngineProcess(len(ranks)), addresses, local_dp_rank
+
+    monkeypatch.setattr(
+        torch.multiprocessing, "get_start_method", lambda allow_none=False: "spawn"
+    )
+    monkeypatch.setattr(ecm, "disaggregated_kv_role", lambda config: None)
+    monkeypatch.setattr(ecm, "layout_engines", lambda config: [(0, 0)])
+    monkeypatch.setattr(ecm, "engine_config", engine_config)
+    monkeypatch.setattr(ecm, "launch_engine_core", launch)
+    monkeypatch.setattr(ecm, "make_zmq_socket", lambda *a, **kw: _FakeSocket())
+    monkeypatch.setattr(
+        CoreManager, "_start_distributed_store", lambda self, config, **kw: None
+    )
+    monkeypatch.setattr(CoreManager, "_wait_for_all_ready_signals", lambda self: None)
+    monkeypatch.setattr(
+        CoreManager,
+        "_create_output_thread",
+        lambda self, *a: SimpleNamespace(start=lambda: None),
+    )
+    config = SimpleNamespace(
+        pipeline_parallel_size=2,
+        parallel_config=SimpleNamespace(is_multinode_dp=False, data_parallel_size=1),
+        enable_dp_attention=False,
+        is_multinode_tp=False,
+        dp_load_balance="round_robin",
+        tp_world_size=1,
+        prefill_context_parallel_size=1,
+        keep_finished_outputs=False,
+        asyncio_mode=False,
+        kv_events_config=KVEventsConfig(),
+        max_num_seqs=4,
+        enable_dwdp=False,
+    )
+    mgr = CoreManager(config)
+    try:
+        addrs = [r.parallel_config.pp_stage_memory_addr for r in ranks]
+        assert len(addrs) == 2 and addrs == [mgr.pp_stage_memory_addr] * 2
+        assert bool(mgr.pp_stage_memory_addr) == (plan == "1")
+    finally:
+        mgr._finalizer.detach()
+        mgr.ctx.term()
+
+
 class SharedInitialiserIsTheOnlyPathTest(unittest.TestCase):
     """Neither manager may go back to hand-copying the field block."""
 

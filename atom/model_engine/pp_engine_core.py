@@ -139,6 +139,8 @@ class PPEngineCoreProc(EngineCore):
                 logger.exception("KV event publish during shutdown failed")
             self.scheduler.shutdown_kv_events()
             self.scheduler.close_kv_connector()
+            if self.scheduler.stage_memory is not None:
+                self.scheduler.stage_memory.close()
 
     def pause_generation(self, deadline: float) -> None:
         """On the head, schedule nothing more and retire what is in flight.

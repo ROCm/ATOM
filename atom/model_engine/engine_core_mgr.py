@@ -679,10 +679,13 @@ class CoreManager:
         self.pp_meta_addrs = []
         self.pp_token_addr = ""
         self.pp_kv_status_addr = ""
+        self.pp_stage_memory_addr = ""
         if pp_size > 1:
             self.pp_meta_addrs = [get_open_zmq_ipc_path() for _ in range(pp_size)]
             self.pp_token_addr = get_open_zmq_ipc_path()
             self.pp_kv_status_addr = get_open_zmq_ipc_path()
+            if envs.ATOM_KV_MEMORY_PLAN:
+                self.pp_stage_memory_addr = get_open_zmq_ipc_path()
 
         self._init_shared_state(
             config,
@@ -719,6 +722,9 @@ class CoreManager:
                     rank_config.parallel_config.pp_token_addr = self.pp_token_addr
                     rank_config.parallel_config.pp_kv_status_addr = (
                         self.pp_kv_status_addr
+                    )
+                    rank_config.parallel_config.pp_stage_memory_addr = (
+                        self.pp_stage_memory_addr
                     )
 
                 if socket_plan is not None:

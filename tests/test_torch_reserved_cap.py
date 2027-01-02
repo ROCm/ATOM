@@ -137,20 +137,32 @@ def test_a_set_switch_that_is_never_applied_warns(
     assert any("no torch cap" in r.message for r in caplog.records) is warned
 
 
-@pytest.mark.parametrize("headroom, lifted", [(None, []), ("6", [1.0])])
-def test_a_capture_lifts_an_earlier_cap(monkeypatch, headroom, lifted):
-    """A recapture (rollout wake) runs without the cap the last one set."""
+@pytest.mark.parametrize("applied", [False, True])
+def test_a_capture_lifts_the_cap_that_was_applied(monkeypatch, applied):
+    """A recapture (rollout wake) runs without the cap the last one set, even
+    with the switch at 0 (a memory plan's margin asked for it), and lifts nothing
+    when none was set; the next `apply` caps again."""
     import torch
 
     seen = []
-    if headroom is None:
-        monkeypatch.delenv("ATOM_TORCH_CAP_HEADROOM_GIB", raising=False)
-    else:
-        monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", headroom)
+    monkeypatch.delenv("ATOM_TORCH_CAP_HEADROOM_GIB", raising=False)
+    monkeypatch.setattr(torch_reserved_cap, "_capped", False)
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda device=None: (34 * GIB, 288 * GIB)
+    )
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 228 * GIB)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 228 * GIB)
     monkeypatch.setattr(
         torch.cuda,
         "set_per_process_memory_fraction",
         lambda fraction, device=None: seen.append(fraction),
     )
+    if applied:
+        torch_reserved_cap.apply(3.0, room=10 * GIB)
     torch_reserved_cap.lift()
-    assert seen == lifted
+    torch_reserved_cap.lift()  # once lifted, nothing more to lift
+    capped = pytest.approx((288 - 26 - 3) / 288)
+    assert seen == ([capped, 1.0] if applied else [])
+    torch_reserved_cap.apply(3.0, room=10 * GIB)  # the recapture caps again
+    torch_reserved_cap.lift()
+    assert seen[-2:] == [capped, 1.0]

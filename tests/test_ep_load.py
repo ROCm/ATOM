@@ -605,6 +605,7 @@ def test_exit_even_before_attach_or_when_close_fails(monkeypatch, attached, capl
         model=object(),
         kv_cache=object(),
         req_graph=object(),
+        _stage_memory_out=None,
     )
     if attached:
         runner.ep_load_dump = SimpleNamespace(

@@ -974,3 +974,59 @@ def test_early_loads_in_flight_do_not_spend_the_lookup_bypass_budget(
     assert sched._can_admit_head_prefill(sched._prefill_limits())
     _, scheduled = sched.schedule()
     assert list(scheduled) == [ready.id]
+
+
+def test_a_settled_early_owner_passes_a_head_the_stage_memory_gate_stops(
+    monkeypatch, seq_factory
+):
+    """A rank over its plan, nothing running: the parked owner counts as work in
+    flight, so the gate stops the new head; the owner must run ahead of it."""
+    from test_stage_memory_feed import AT_PLAN, GIB, report_of
+
+    from atom.model_engine.stage_memory import StageMemoryGate
+
+    sched, delayer, (head, owner) = _make(monkeypatch, seq_factory, n=2)
+    sched.kv_connector.not_ready_ids = {head.id}
+    sched.schedule()
+    assert owner.id in sched._early_load.entries
+    sched.finished_recving_kv_req_ids.append(owner.id)
+    sched.schedule()  # settles the load; the delayer still holds prefill
+    sched.kv_connector.not_ready_ids = set()
+    sched.kv_connector.match = (0, False)  # the head has no tier hit
+    sched.stage_memory = StageMemoryGate()
+    sched.stage_memory.update(report_of(1, AT_PLAN + GIB))  # within its margin
+    delayer.allow = True
+
+    batch, _ = sched.schedule()
+
+    assert owner.id in batch.req_ids and head.id not in batch.req_ids
+    assert list(sched.waiting) == [head]
+
+
+def test_a_rank_over_its_plan_parks_one_early_load_a_pass(monkeypatch, seq_factory):
+    """Nothing running, a rank over its plan but inside its margin, two requests
+    with tier hits: the first parked load is work in flight, so the gate stops
+    the second, which waits instead of parking past the gate."""
+    from test_stage_memory_feed import AT_PLAN, GIB, report_of
+
+    from atom.model_engine.stage_memory import StageMemoryGate
+
+    sched, _, (first, second) = _make(monkeypatch, seq_factory, n=2)
+    sched.stage_memory = StageMemoryGate()
+    sched.stage_memory.update(report_of(1, AT_PLAN + GIB))  # within its margin
+
+    sched.schedule()
+
+    assert first.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert second.status == SequenceStatus.WAITING and not second.block_table
+    assert sched._num_parked_remote_kv == 1
+    assert sched._early_load.skips["stage_memory"] == 1
+
+
+def test_a_stage_memory_skip_is_logged_as_a_limit(caplog):
+    state = EarlyLoadState()
+    state.skip(1, "stage_memory")
+    state._last_log = float("-inf")
+    with caplog.at_level(logging.INFO, logger="atom"):
+        state.maybe_log(total_blocks=10)
+    assert "'stage_memory': 1} skipped_by_condition={}" in caplog.text

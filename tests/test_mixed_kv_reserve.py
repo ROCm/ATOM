@@ -1812,6 +1812,7 @@ def _budgeted_runner(
         checkpoint_page_unit_bytes=lambda: gib,
         sub_pool_specs=runner._sub_pool_specs,
         keeps_request_state=lambda: keeps_request_state,
+        prefill_req_graph_sizes=(),
     )
 
     def profile(runner):
@@ -1893,6 +1894,32 @@ def test_get_num_blocks_checks_the_connector_reserve_on_the_agreed_free(
         runner.get_num_blocks()
 
 
+def test_get_num_blocks_refuses_a_peers_bad_reading_with_the_plan(
+    monkeypatch, runner_module
+):
+    """With ATOM_KV_MEMORY_PLAN a rank whose own reading is fine still raises
+    when a peer's driver reports more free than total, so no rank raises alone."""
+    monkeypatch.setenv("ATOM_KV_MEMORY_PLAN", "1")
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    pair = SimpleNamespace(world_size=2, cpu_group=None)
+    monkeypatch.setattr(runner_module, "get_tp_group", lambda: pair)
+    monkeypatch.setattr(runner_module, "get_pcp_group", lambda: pair)
+    votes = []
+    monkeypatch.setattr(
+        runner_module, "group_agree", lambda ok, group: votes.append(ok) and False
+    )
+    with pytest.raises(RuntimeError, match="here or on a peer rank"):
+        runner.get_num_blocks()
+    assert votes and votes[0] is True  # this rank's own reading was fine
+
+
 _PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 _CONSUMER = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
 
@@ -1951,3 +1978,194 @@ def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_mod
     monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
     runner._cap_torch_allocator(5 << 30)
     assert seen == [(6.0, 12 << 30, 5 << 30)]
+
+
+def test_the_memory_plan_sizes_the_pool_and_reaches_the_settle_and_report(
+    monkeypatch, runner_module
+):
+    """`ATOM_KV_MEMORY_PLAN=1` through `get_num_blocks`: the plan replaces the
+    formula's budget, and the plan it saves is the one the settle checks and the
+    stage reports."""
+    import torch
+
+    from atom.model_engine.memory_plan import DeviceMemory, StageMemoryReport
+
+    gib = 1 << 30
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    runner.label, runner.rank = "stage0", 0
+    off = runner.get_num_blocks()["num_kvcache_blocks"]
+    runner.pool_plan = runner_module.PoolPlan.empty()
+    monkeypatch.setenv("ATOM_KV_MEMORY_PLAN", "1")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    on = runner.get_num_blocks()["num_kvcache_blocks"]
+    plan = runner.memory_plan
+    # The 2 GiB the mixed step allocated outside torch on first use is the margin
+    # (the floor is 2 GiB too); no 2% share comes off the 180 GiB budget.
+    assert plan.total == 200 * gib and plan.margin == 2 * gib
+    assert plan.kv_bytes == runner.pool_plan.total_reserved_bytes == on * gib
+    assert on > off
+
+    runner.config.parallel_config = SimpleNamespace(
+        pipeline_parallel_rank=0, pp_stage_memory_addr=""
+    )
+    live = plan.planned_peak - plan.workspace - plan.non_torch
+    monkeypatch.setattr(
+        runner_module,
+        "read_device_memory",
+        lambda device: DeviceMemory(
+            total=200 * gib,
+            free=200 * gib - live - plan.non_torch,
+            reserved=live,
+            allocated=live,
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setenv("ATOM_STAGE_MEMORY_SLACK_GIB", "0")
+    runner._settle_memory_plan("CUDA graph capture")
+    report = StageMemoryReport.from_wire(runner.memory_report())
+    assert report.planned_peak == plan.planned_peak and report.headroom == 0
+
+
+def test_the_memory_plan_counts_its_margin_in_the_pool_too_small_advice(
+    monkeypatch, runner_module
+):
+    """Under the plan the budget never passes total - margin, so per-request
+    pools that would fit below 1.0 without the margin get the "even 1.0 is
+    insufficient" advice, not a utilization that cannot work."""
+    import torch
+
+    from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
+        InsufficientPoolBudget,
+    )
+
+    gib = 1 << 30
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    runner.label, runner.rank = "stage0", 0
+    monkeypatch.setenv("ATOM_KV_MEMORY_PLAN", "1")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    # Free memory is not the binding limit, so the advice is about utilization.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (199 * gib, 200 * gib))
+    plan_pools = runner_module.plan_pools
+
+    def pools_too_large(specs, available, max_num_seqs):
+        if available >= 200 * gib:  # the per-request sizing at full HBM
+            return plan_pools(specs, available, max_num_seqs)
+        # Fits under 1.0 x total (about 199.6 GiB with the overhead), not
+        # under total - margin (198 GiB).
+        raise InsufficientPoolBudget(84 * gib, available, max_num_seqs)
+
+    monkeypatch.setattr(runner_module, "plan_pools", pools_too_large)
+    with pytest.raises(RuntimeError, match="Even --gpu-memory-utilization 1.0"):
+        runner.get_num_blocks()
+
+
+@pytest.mark.parametrize("req_sizes", [(), (1, 2)])
+@pytest.mark.parametrize("sizes", ["256,512", "", "8192"])
+def test_the_memory_plan_counts_the_prefill_graph_reserve_once(
+    monkeypatch, caplog, runner_module, sizes, req_sizes
+):
+    """The prefill token graphs' reserve lives in the graph estimate
+    (`_prefill_token_graph_overhead`): the plan takes it there and adds no copy
+    of it. Only the request-bucket graphs, which no estimate counts, get the 2%
+    share they otherwise come out of. So the KV pool shrinks by each once
+    (nothing when no bucket will be recorded: none set, or all over the limit)."""
+    import torch
+
+    gib = 1 << 30
+    monkeypatch.setenv("ATOM_KV_MEMORY_PLAN", "1")
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", sizes)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    def plan(records):
+        runner, _ = _budgeted_runner(
+            monkeypatch,
+            runner_module,
+            paged_state=False,
+            daemon_extra_gib=0,
+            keeps_request_state=False,
+        )
+        runner.label, runner.rank = "stage0", 0
+        runner.warmup_max_tokens = lambda: 4096
+        runner.warmup_tokens = 4096
+        runner.attn_metadata_builder.supports_token_graph = records
+        runner.attn_metadata_builder.prefill_req_graph_sizes = (
+            req_sizes if records else ()
+        )
+        token = []
+        overhead = runner._prefill_token_graph_overhead
+        runner._prefill_token_graph_overhead = (
+            lambda act: token.append(overhead(act)) or token[-1]
+        )
+        plans = []
+        measure = runner._measured_memory_plan
+        runner._measured_memory_plan = lambda *a: plans.append(measure(*a)) or plans[0]
+        runner.get_num_blocks()
+        return plans[0], sum(token)
+
+    without, none = plan(False)
+    caplog.clear()
+    with caplog.at_level("INFO", logger="atom"):
+        memory, token = plan(True)
+    assert none == 0
+    assert (token > 0) == (sizes == "256,512")
+    req = int(200 * gib * 0.02) if req_sizes else 0
+    reserves = dict(memory.reserves)
+    assert "prefill_graphs" not in reserves
+    assert reserves["prefill_req_graphs"] == req
+    assert reserves["cudagraph"] - dict(without.reserves)["cudagraph"] == token
+    # The budget line names the plan's margin and reserves, not the 2% share.
+    (line,) = [r.message for r in caplog.records if "Memory budget:" in r.message]
+    assert "safety=" not in line and "free_after_runtime=" in line
+    assert f"margin={memory.margin / gib:.2f}GB" in line
+    assert f"prefill_req_graphs:{req / gib:.2f}GB" in line
+    assert without.kv_by_budget - memory.kv_by_budget == token + req
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"enforce_eager": True},
+        {"disagg_is_decode": True},
+        {"kv_transfer_config": {"kv_connector": "mooncake", "kv_role": "kv_consumer"}},
+    ],
+)
+def test_the_memory_plan_keeps_no_request_graph_reserve_where_none_is_recorded(
+    monkeypatch, runner_module, config
+):
+    """An eager stage captures no graph, and a decode instance records no prefill
+    graph (`_records_prefill_graphs`): neither keeps the `prefill_req_graphs`
+    share, even with request buckets set."""
+    import torch
+
+    monkeypatch.setenv("ATOM_KV_MEMORY_PLAN", "1")
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    runner.label, runner.rank = "stage0", 0
+    runner.warmup_max_tokens = lambda: 4096
+    runner.attn_metadata_builder.prefill_req_graph_sizes = (1, 2)
+    for key, value in config.items():
+        setattr(runner.config, key, value)
+    plans = []
+    measure = runner._measured_memory_plan
+    runner._measured_memory_plan = lambda *a: plans.append(measure(*a)) or plans[0]
+    runner.get_num_blocks()
+    assert dict(plans[0].reserves)["prefill_req_graphs"] == 0

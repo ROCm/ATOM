@@ -69,6 +69,7 @@ class _Runner(MemoryManagerMixin, WeightUpdaterMixin):
         self.h2d_owner = PublicationOwner(self.device)
         self.label = "test"
         self.enforce_eager = enforce_eager
+        self.memory_plan = None  # ATOM_KV_MEMORY_PLAN off
         self.config = atom_config_double(
             num_kvcache_blocks=7,
             enforce_eager=enforce_eager,
@@ -1004,11 +1005,15 @@ def test_a_release_drops_the_draft_recordings_too(req_graph_recordings):
     is on by default."""
     runner = _Runner(enforce_eager=False, keep_resident=False, with_graphs=False)
     pass_ = _with_draft_graphs(runner, req_graph_recordings)
+    runner.graph_pool_free_bytes = 3 << 30
 
     runner.release_memory(tags=["kv_cache"])
 
     assert not pass_.is_captured(48)
     assert runner._graphs_released_for_sleep is True
+    assert (
+        runner.graph_pool_free_bytes == 0
+    )  # a memory plan's report stops counting them
 
 
 def test_a_resident_sleep_keeps_the_draft_recordings(req_graph_recordings):

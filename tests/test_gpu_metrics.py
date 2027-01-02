@@ -161,9 +161,15 @@ def test_failed_forwards_recycle_events_and_successful_retry_is_measured(error_t
     assert not metrics.pending and not metrics.requests
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_idle_device_poll_has_no_snapshot_or_response(monkeypatch, enabled):
-    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "1" if enabled else "0")
+@pytest.mark.parametrize(
+    "timer, plan", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_idle_device_poll_has_no_snapshot_or_response(monkeypatch, timer, plan):
+    # The memory plan alone must poll too: that poll is what pushes a PP
+    # stage's memory report to the head's gate.
+    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "1" if timer else "0")
+    monkeypatch.setenv("ATOM_KV_MEMORY_PLAN", "1" if plan else "0")
+    enabled = timer or plan
     calls = []
     manager = SimpleNamespace(
         call_func=lambda *args, **kwargs: calls.append((args, kwargs)),
