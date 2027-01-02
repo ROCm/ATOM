@@ -512,6 +512,7 @@ class LLMEngine:
                 "demands_recorded",
                 "demands_declined_no_room",
                 "demands_dropped_at_grid_hit",
+                "demands_dropped_under_min",
                 "chunks_cut_for_demand",
                 # Both cut counters or neither: their ratio is what separates a
                 # placement that converges from one that pays per request, and
@@ -639,6 +640,7 @@ class LLMEngine:
             "demands_recorded",
             "demands_declined_no_room",
             "demands_dropped_at_grid_hit",
+            "demands_dropped_under_min",
             "chunks_cut_for_demand",
             "chunks_cut_for_end",
         )

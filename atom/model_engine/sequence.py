@@ -412,13 +412,16 @@ class Sequence:
         # `BlockManager._record_checkpoint_demand` at admission; this one is
         # read by `checkpoint_cut` and `checkpointers_at`, which must agree.
         self.checkpoint_demand_pos = 0
-        # Which of the three demand counters this seq has already been put
-        # against. `can_allocate` re-runs for a sequence the queue keeps
-        # deferring, and the position above cannot serve as the marker for any
-        # of them: a declined or dropped demand writes 0 back, so it does not
-        # remember why, and a decline retracts a demand the recorded counter
-        # had already taken. All are cleared by `deallocate`, so a re-admitted
-        # request counts again, which it should.
+        # Where the prompt resumed when the position above was written.
+        self.checkpoint_demand_hit_tokens = 0
+        # Which demand counters this seq has already been put against; the last
+        # marker serves both that count a dropped one. `can_allocate` re-runs for
+        # a sequence the queue keeps deferring, and the position above cannot
+        # serve as the marker for any of them: a demand declined or dropped at
+        # admission writes 0 back, so it does not remember why, and a decline
+        # retracts a demand the recorded counter had already taken. All are
+        # cleared by `deallocate`, so a re-admitted request counts again, which
+        # it should.
         self.checkpoint_demand_counted = False
         self.checkpoint_demand_declined = False
         self.checkpoint_demand_dropped = False

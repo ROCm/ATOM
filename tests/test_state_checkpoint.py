@@ -894,11 +894,9 @@ class TestForkLifecycle:
         assert not any(bm.checkpointers_at(seq, pos) for pos in range(BLOCK, 40, BLOCK))
 
     def test_prompt_shorter_than_the_interval_publishes_nothing(self):
-        """The zero-cost case: no reuse to be had, so no forward is spent.
-
-        A prompt that cannot even reach one rung must not be cut, or every
-        request on a short-prompt workload pays an extra forward for a
-        checkpoint nothing will ever hit.
+        """The ladder is free here: a prompt that cannot reach one rung is not cut
+        for one, or every request on a short-prompt workload pays an extra forward
+        for a checkpoint nothing will ever hit. (The anchor at its end still cuts.)
         """
         bm = make_block_manager(ckpt_config(state_checkpoint_interval_tokens=8 * BLOCK))
         seq = stateful_seq(list(range(30)))  # 30 < 8 * BLOCK
@@ -1172,7 +1170,7 @@ class TestPrefillChunkAlignment:
     job is to keep that off prompts too short to have anything to publish.
     """
 
-    def test_prompt_shorter_than_the_interval_is_not_cut(self):
+    def test_prompt_shorter_than_the_interval_is_not_cut_for_a_rung(self):
         sched = make_scheduler(ckpt_config(state_checkpoint_interval_tokens=8 * BLOCK))
         seq = stateful_seq(list(range(30)))  # 30 < 8 * BLOCK
         assert sched._finalize_prefill_chunk(seq, 0, 30) == 30
@@ -3828,7 +3826,7 @@ class TestPromptEndAnchorTemplateMargin:
         assert self._dropped(bm) == 1
 
     def test_a_deferred_next_turn_is_dropped_once_however_often_it_asks(self):
-        """Counted once per seq, as the other two demand counters are, and not
+        """Counted once per seq, as the other demand counters are, and not
         at all for a replayed hit, which wants no demand whatever the floor."""
         bm = self._grid_bm()
         t1 = self._prompt([], 7 * self.BLOCK + 5)
@@ -3984,6 +3982,7 @@ class TestPromptEndAnchorTemplateMargin:
         )
         stats = engine.get_cache_statistics()
         assert stats["state_rebuilt"] == 2
+        assert {key for key in rank if key.startswith("demands_")} <= stats.keys()
         assert stats["joint_boundaries"] == (
             stats["state_hbm"] + stats["state_tier"] + stats["state_rebuilt"]
         )
@@ -4894,6 +4893,43 @@ def forward_midstep(bm: BlockManager, seq: Sequence) -> list[int]:
         bm.hash_blocks(seq, chunk, start_tokens=start)
         seq.num_cached_tokens = start + chunk
     return kept
+
+
+@pytest.mark.parametrize(
+    "prompt, grid, chunk, min_tokens, kept, dropped",
+    [
+        (CONTINUATION, 0, 0, 8, [44, 48, 52], 0),
+        (CONTINUATION, 0, 0, 9, [48, 52], 1),
+        (BRANCH, 0, 16, 17, [32], 1),
+        (CONTINUATION, 8, 0, 8, [40, 48], 0),
+        (CONTINUATION, 8, 0, 9, [48], 1),
+        (PROMPT[:16] + list(range(900, 916)), 12, 0, 13, [12, 24], 0),
+        (PROMPT[:36], 8, 0, 25, [16, 24], 0),
+    ],
+)
+def test_the_demand_minimum(
+    monkeypatch, prompt, grid, chunk, min_tokens, kept, dropped
+):
+    """Held at admission, and again where a snapshot `grid` moves the position."""
+    monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS", str(min_tokens))
+    runtime = {}
+    if grid:
+        fork = StateTransfer.fork(MIN_FORK, readable_midstep=True, midstep_grid=grid)
+        runtime = {"state_runtime": StateRuntime(transfer=fork)}
+    bm = make_block_manager(demand_config(), **runtime)
+    bm.align_anchor_to_tier_chunk(chunk)
+
+    def run(tokens):
+        seq = stateful_seq(tokens)
+        bm.can_allocate(seq)  # asked again for a request the queue defers
+        if not grid:
+            return run_prompt_on_the_ladder(bm, seq)
+        bm.allocate(seq, bm.can_allocate(seq))
+        return forward_midstep(bm, seq)
+
+    run(PROMPT)
+    assert run(prompt) == kept
+    assert bm.checkpoint_funnel()["demands_dropped_under_min"] == dropped
 
 
 class TestMidstepCheckpoints:

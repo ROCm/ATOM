@@ -477,6 +477,11 @@ class BlockManager:
         )
         if envs.is_set("ATOM_STATE_CHECKPOINT_DEMAND"):
             self.state_checkpoint_demand = envs.ATOM_STATE_CHECKPOINT_DEMAND
+        # Smallest gap from the resume point that gets a demand rung. A checkpoint the
+        # same prefill leaves in between is not counted, so the rung can save less.
+        self.state_checkpoint_demand_min_tokens = (
+            envs.ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS
+        )
         if not self.state_checkpoint_demand:
             logger.info(
                 "[State Cache] demand rung disabled: the prompt-end anchor is "
@@ -715,6 +720,8 @@ class BlockManager:
         # floored anchor leaves the next turn, and also a real fork under one
         # chunk above a grid rung (`_record_checkpoint_demand`).
         self.demands_dropped_at_grid_hit: int = 0
+        # Dropped by ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS.
+        self.demands_dropped_under_min: int = 0
         # The anchor's own cut counter, kept separate from the demand's: the
         # anchor fires on nearly every prompt and would drown the convergence
         # signal `chunks_cut_for_demand` exists to expose.
@@ -3488,6 +3495,16 @@ class BlockManager:
             return 0
         return max(int((seq.num_prompt_tokens - room) // interval) * interval, 0)
 
+    def _drop_demand_under_min(self, seq: Sequence, pos: int) -> bool:
+        """Whether the demand of `seq`, kept at `pos`, saves too little to be worth
+        an image (the gap is recomputed instead); counted once per `seq`."""
+        least = self.state_checkpoint_demand_min_tokens
+        if not least or pos - seq.checkpoint_demand_hit_tokens >= least:
+            return False
+        self.demands_dropped_under_min += not seq.checkpoint_demand_dropped
+        seq.checkpoint_demand_dropped = True
+        return True
+
     def _record_checkpoint_demand(
         self,
         seq: Sequence,
@@ -3602,6 +3619,9 @@ class BlockManager:
                 self.demands_dropped_at_grid_hit += not seq.checkpoint_demand_dropped
                 seq.checkpoint_demand_dropped = True
                 demand = 0
+        seq.checkpoint_demand_hit_tokens = hit_tokens
+        if demand and self._drop_demand_under_min(seq, demand):
+            demand = 0
         # A demand is an instruction to cut a prefill chunk onto a rung, and
         # that cut costs the request a forward. Buying one for a store
         # `begin_store` is about to refuse is the only part of this funnel
@@ -3867,6 +3887,12 @@ class BlockManager:
             # name — nothing to file it under, so it cannot be found again.
             if nblocks > len(hashes):
                 continue
+            # The demand's minimum was held against `pos`; snapping moved it.
+            if pos not in (
+                rung,
+                seq.checkpoint_end_pos,
+            ) and self._drop_demand_under_min(seq, snapped):
+                continue
             out[snapped] = hashes[nblocks - 1]
         return sorted(out.items())
 
@@ -4088,6 +4114,7 @@ class BlockManager:
             "demands_recorded": self.demands_recorded,
             "demands_declined_no_room": self.demands_declined_no_room,
             "demands_dropped_at_grid_hit": self.demands_dropped_at_grid_hit,
+            "demands_dropped_under_min": self.demands_dropped_under_min,
             "chunks_cut_for_demand": self.chunks_cut_for_demand,
             "chunks_cut_for_end": self.chunks_cut_for_end,
             "midstep_positions_unreadable": self.midstep_positions_unreadable,
