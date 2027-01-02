@@ -625,8 +625,19 @@ def test_a_pp_engine_core_takes_the_push_choice_from_its_config(
             pipeline_parallel_rank=0, pp_meta_addrs=[], pp_token_addr=""
         ),
     )
+    monkeypatch.setenv("ATOM_PP_INFLIGHT_TOKENS", "30000")
+    monkeypatch.setenv("ATOM_PP_INFLIGHT_BATCH_TOKENS", "2400")
     head = PPEngineCoreProc(config, "in", "out")
     assert head._stages_push_load_terminals is pushes
+    assert (head.pp_inflight_tokens, head.pp_inflight_batch_tokens) == (30000, 2400)
+    # A bad bound on the work in flight fails before the stage starts.
+    base = PPEngineCoreProc.__bases__[0]
+    monkeypatch.setattr(base, "__init__", lambda *_: pytest.fail("the stage started"))
+    for name in ("ATOM_PP_INFLIGHT_TOKENS", "ATOM_PP_INFLIGHT_BATCH_TOKENS"):
+        for value in ("2,400", "-1"):
+            with monkeypatch.context() as bad, pytest.raises(ValueError, match=name):
+                bad.setenv(name, value)
+                PPEngineCoreProc(config, "in", "out")
 
 
 @pytest.mark.parametrize("pushes", [True, False])
@@ -642,6 +653,7 @@ def test_the_head_takes_kv_reports_between_the_launches_of_a_step(pushes):
     head = SimpleNamespace(
         _in_flight=deque(),
         _stages_push_load_terminals=pushes,
+        pp_size=3,
         pp_max_inflight=3,
         kv_transfer_enabled=True,
         output_queue=MagicMock(),

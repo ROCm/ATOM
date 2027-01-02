@@ -2027,6 +2027,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_MAX_INFLIGHT": lambda: (
         _optional_int_env("ATOM_PP_MAX_INFLIGHT", min_value=0) or 0
     ),
+    # A second bound for the PP head, in tokens: past one batch a stage it launches none
+    # while those in flight hold this many. 0 (default): no such bound.
+    "ATOM_PP_INFLIGHT_TOKENS": lambda: (
+        _optional_int_env("ATOM_PP_INFLIGHT_TOKENS", min_value=0) or 0
+    ),
+    # What that bound counts a prefill batch beside its tokens, for what it costs a
+    # stage whatever its size: the time of an empty one over that of a token.
+    "ATOM_PP_INFLIGHT_BATCH_TOKENS": lambda: (
+        _optional_int_env("ATOM_PP_INFLIGHT_BATCH_TOKENS", min_value=0) or 0
+    ),
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",

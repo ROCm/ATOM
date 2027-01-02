@@ -2233,7 +2233,7 @@ def _pp_engine_core_cls():
     return PPEngineCoreProc
 
 
-def _fake_head(batch, *, launches=1, pp_size=4, pp_max_inflight=4):
+def _fake_head(batch, *, launches=1, pp_size=4, pp_max_inflight=4, tokens=0):
     PPEngineCoreProc = _pp_engine_core_cls()
 
     head = SimpleNamespace(
@@ -2241,6 +2241,8 @@ def _fake_head(batch, *, launches=1, pp_size=4, pp_max_inflight=4):
         _defer_prefix_hash=False,
         pp_size=pp_size,
         pp_max_inflight=pp_max_inflight,
+        pp_inflight_tokens=tokens,
+        pp_inflight_batch_tokens=2400,
         _stages_push_load_terminals=False,
         kv_transfer_enabled=True,
         output_queue=MagicMock(),
@@ -2291,6 +2293,28 @@ def test_the_head_fills_its_inflight_cap_past_the_stage_count():
     head = _fake_head(chunk, launches=8, pp_size=2, pp_max_inflight=4)
     assert len(head._in_flight) == 4
     assert head.scheduler.schedule.call_count == 4
+
+
+@pytest.mark.parametrize(
+    "size, prefill, bound, batches",
+    [
+        (8192, 8192, 0, 8),  # off: the number alone
+        (8192, 8192, 30000, 3),
+        (300, 300, 30000, 8),  # short ones fill the line
+        (5, 0, 12000, 8),  # a decode batch counts its rows alone
+        (32768, 32768, 30000, 2),  # one a stage is always let through
+    ],
+)
+def test_the_head_stops_at_the_tokens_in_flight_too(size, prefill, bound, batches):
+    chunk = SimpleNamespace(
+        req_ids=["r1"],
+        connector_meta_output=None,
+        produces_output=lambda: False,
+        total_tokens_num=size,
+        total_tokens_num_prefill=prefill,
+    )
+    head = _fake_head(chunk, launches=12, pp_size=2, pp_max_inflight=8, tokens=bound)
+    assert len(head._in_flight) == batches
 
 
 @pytest.mark.parametrize("env, cap", [("0", 2), ("16", 16), ("-1", None)])

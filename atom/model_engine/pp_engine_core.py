@@ -44,6 +44,22 @@ def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
     return envs.ATOM_PP_MAX_INFLIGHT or (2 * pp_size if ipc_boundary else pp_size)
 
 
+def pipeline_has_room(head) -> bool:
+    """Whether the head may launch another batch: by the number in flight, and with
+    ATOM_PP_INFLIGHT_TOKENS, past one a stage, by the work they hold."""
+    count = len(head._in_flight)
+    if count >= head.pp_max_inflight:
+        return False
+    if count < head.pp_size or not head.pp_inflight_tokens:
+        return True
+    each = head.pp_inflight_batch_tokens
+    held = sum(
+        batch.total_tokens_num + each * (batch.total_tokens_num_prefill > 0)
+        for batch, _, _ in head._in_flight
+    )
+    return held < head.pp_inflight_tokens
+
+
 class PPEngineCoreProc(EngineCore):
     # Its own stage loops run no step hooks.
     runs_step_hooks = False
@@ -56,7 +72,10 @@ class PPEngineCoreProc(EngineCore):
         self.is_head = self.pp_rank == 0
         self.is_last = self.pp_rank == self.pp_size - 1
         ipc = pp_ipc_enabled(config)
+        # Read here, so that a bad value fails before the stage starts.
         self.pp_max_inflight = pp_max_inflight(self.pp_size, ipc)
+        self.pp_inflight_tokens = envs.ATOM_PP_INFLIGHT_TOKENS
+        self.pp_inflight_batch_tokens = envs.ATOM_PP_INFLIGHT_BATCH_TOKENS
         # Over the IPC boundary the last stage collects a batch's sampled ids
         # after launching the next forward (`_downstream_busy_loop`).
         self.pp_last_async_out = self.is_last and ipc
@@ -88,7 +107,8 @@ class PPEngineCoreProc(EngineCore):
         logger.info(
             f"{self.label}: PP stage {self.pp_rank}/{self.pp_size} "
             f"(head={self.is_head}, last={self.is_last}, "
-            f"max_inflight={self.pp_max_inflight}) ready"
+            f"max_inflight={self.pp_max_inflight}, "
+            f"inflight_tokens={self.pp_inflight_tokens}) ready"
         )
 
     def busy_loop(self):
@@ -219,7 +239,7 @@ class PPEngineCoreProc(EngineCore):
 
     def _pp_head_step(self):
         launched = 0
-        while len(self._in_flight) < self.pp_max_inflight:
+        while pipeline_has_room(self):
             result = self.scheduler.schedule()
 
             rejected = self.scheduler.take_rejected()
@@ -262,9 +282,7 @@ class PPEngineCoreProc(EngineCore):
             self.scheduler.mark_pp_inflight(scheduled_batch)
             self._in_flight.append((scheduled_batch, seqs, needs_output))
             launched += 1
-            if self._stages_push_load_terminals and (
-                len(self._in_flight) < self.pp_max_inflight
-            ):
+            if self._stages_push_load_terminals and pipeline_has_room(self):
                 # Before the next schedule(): take the reports that landed during
                 # the forward RPC, so a request loaded meanwhile can join.
                 self._poll_kv_transfer_progress()
