@@ -159,6 +159,9 @@ class MoRIIOConnector(KVConnectorBase):
     5. Periodically pinging the proxy for service discovery.
     """
 
+    # pd_admission refuses num_receives_ahead beside this connector.
+    is_moriio = True
+
     _write_protocol_name: str = "RDMA"
 
     def __init__(self, config: Config) -> None:

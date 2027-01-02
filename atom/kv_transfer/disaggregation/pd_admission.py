@@ -136,6 +136,11 @@ class PdAdmissionController:
             raise ValueError(
                 "pd_admission.num_receives_ahead cannot be combined with an offload tier"
             )
+        if num_receives_ahead and getattr(connector, "is_moriio", False):
+            # MoRIIO is not measured with receives ahead; refused until it is.
+            raise ValueError(
+                "pd_admission.num_receives_ahead is not supported with the MoRIIO connector"
+            )
         if fraction is not None:
             if byte_limit is not None:
                 raise ValueError("Set only one PD byte limit: bytes or fraction")

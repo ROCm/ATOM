@@ -1852,6 +1852,22 @@ def test_receives_ahead_refused_beside_an_offload_tier(build):
         )
 
 
+def test_receives_ahead_refused_beside_the_moriio_connector(build):
+    def moriio(connector):
+        connector.is_moriio = True
+        return connector
+
+    with pytest.raises(ValueError, match="not supported with the MoRIIO connector"):
+        build(
+            options={
+                "enabled": True,
+                "num_reserved_decode_tokens": 8,
+                "num_receives_ahead": 2,
+            },
+            connector_wrapper=moriio,
+        )
+
+
 def test_a_local_prefill_still_waits_for_a_running_slot(build, seq_factory):
     sched, request, _ = full(build, 2)
     local, remote = seq_factory(list(range(8))), request()
