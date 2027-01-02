@@ -20,7 +20,7 @@ slow scan for overlong prompts. Qwen3-8B-Base and the Qwen3-30B-A3B models share
 byte-identical tokenizer, so one filtered set serves every example. Anything already
 present at the configured immutable revision is kept; legacy or mismatched model
 directories are refreshed. ``--source modelscope`` uses ModelScope with the same IDs
-and source-specific immutable revisions.
+and source-specific immutable revisions, for the models that have one pinned.
 """
 
 from __future__ import annotations
@@ -36,10 +36,14 @@ from pathlib import Path
 class ModelSpec:
     repo: str
     hf_revision: str
-    modelscope_revision: str
+    modelscope_revision: str | None = None  # None: pinned on the Hugging Face Hub only
 
     def revision(self, source: str) -> str:
-        return self.hf_revision if source == "hf" else self.modelscope_revision
+        if source == "hf":
+            return self.hf_revision
+        if self.modelscope_revision is None:
+            raise SystemExit(f"{self.repo} has no pinned ModelScope revision; use hf")
+        return self.modelscope_revision
 
 
 MODELS = {
@@ -62,6 +66,12 @@ MODELS = {
         "Qwen/Qwen3-30B-A3B",
         "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39",
         "8143878278a202cc0ff9ef1bbe00b2abb1adf86d",
+    ),
+    "Qwen3-32B": ModelSpec(
+        "Qwen/Qwen3-32B", "9216db5781bf21249d130ec9da846c4624c16137"
+    ),
+    "Qwen3-235B-A22B": ModelSpec(
+        "Qwen/Qwen3-235B-A22B", "8efa61729e24bd65b1d152b5ab5409052aa80e65"
     ),
 }
 DATASETS = {

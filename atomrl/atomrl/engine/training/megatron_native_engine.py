@@ -465,13 +465,19 @@ class MegatronNativeEngine(MegatronBaseEngine):
         from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
         from megatron.core.transformer.transformer_config import TransformerConfig
 
+        from atomrl.engine.training import megatron_te_rmsnorm
         from atomrl.engine.training.megatron_te_gemm_compat import (
             install as install_te_gemm_compat,
+        )
+        from atomrl.lumen.kernels.te_grouped_fp8_quant import (
+            install as install_grouped_fp8_quant,
         )
 
         # No-op unless megatron-core and TransformerEngine disagree about the
         # general_gemm signature, which the MoE router path would otherwise hit.
         install_te_gemm_compat()
+        install_grouped_fp8_quant()
+        megatron_te_rmsnorm.install()
 
         ec = self.engine_config
         tp = int(ec.get("tensor_model_parallel_size", 1))
@@ -893,6 +899,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             is_moe=self._is_moe,
             names={"moe_training"},
         )
+        megatron_te_rmsnorm.keep_te_modules(self.module)
         if not bool(ec.get("build_optimizer", True)):
             self._ddp = None
             self.optimizer = None

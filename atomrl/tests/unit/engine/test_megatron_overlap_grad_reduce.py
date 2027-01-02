@@ -177,10 +177,9 @@ def test_sft_refuses_overlap(monkeypatch):
         eng._engine_update_sft(_batch())
 
 
-@pytest.mark.parametrize("overlap", [True, False])
-def test_native_schedule_uses_ddp_no_sync_only_with_overlap(
-    monkeypatch, tmp_path, overlap
-):
+def native_engine(monkeypatch, tmp_path, options, ddp):
+    """A `MegatronNativeEngine` whose `initialize()` runs without a device or a process group, on a
+    linear layer in place of the GPT model and `ddp` in place of Megatron's DDP."""
     pytest.importorskip("megatron.core", exc_type=ImportError)
     from atomrl.engine.training import megatron_native_engine as native
     from megatron.core import (
@@ -192,7 +191,6 @@ def test_native_schedule_uses_ddp_no_sync_only_with_overlap(
     from megatron.core.models.gpt import gpt_layer_specs, gpt_model
     from megatron.core.tensor_parallel import random
 
-    # Exercise the config-to-DDP transition without a device or process group.
     config = {
         "num_hidden_layers": 1,
         "num_attention_heads": 2,
@@ -202,7 +200,6 @@ def test_native_schedule_uses_ddp_no_sync_only_with_overlap(
         "vocab_size": 8,
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
-    options = {"overlap_grad_reduce": overlap}
     eng = MegatronNativeEngine({}, options, {}, str(tmp_path))
     model = torch.nn.Linear(4, 4)
     monkeypatch.setattr(model, "cuda", lambda: model)
@@ -217,11 +214,6 @@ def test_native_schedule_uses_ddp_no_sync_only_with_overlap(
     monkeypatch.setattr(native, "hf_to_megatron", lambda *a, **kw: model.state_dict())
     monkeypatch.setattr(eng, "_rank", lambda: 0)
     monkeypatch.setattr(eng, "get_data_parallel_size", lambda: 1)
-
-    def ddp(*, ddp_config, **kwargs):
-        assert ddp_config.overlap_grad_reduce is overlap
-        return _DDP()
-
     monkeypatch.setattr(distributed, "DistributedDataParallel", ddp)
     monkeypatch.setattr(optimizer, "OptimizerConfig", SimpleNamespace)
     monkeypatch.setattr(
@@ -232,6 +224,19 @@ def test_native_schedule_uses_ddp_no_sync_only_with_overlap(
     monkeypatch.setattr(
         optimizer_param_scheduler, "OptimizerParamScheduler", lambda *a, **kw: object()
     )
+    return eng
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_native_schedule_uses_ddp_no_sync_only_with_overlap(
+    monkeypatch, tmp_path, overlap
+):
+    def ddp(*, ddp_config, **kwargs):
+        assert ddp_config.overlap_grad_reduce is overlap
+        return _DDP()
+
+    options = {"overlap_grad_reduce": overlap}
+    eng = native_engine(monkeypatch, tmp_path, options, ddp)
     eng.initialize()
     eng._pp_setup_config()
 

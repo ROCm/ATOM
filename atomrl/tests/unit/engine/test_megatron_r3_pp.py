@@ -386,7 +386,8 @@ def _install_pp_group(monkeypatch, group="pp-group"):
     parallel_state = types.ModuleType("megatron.core.parallel_state")
     parallel_state.get_pipeline_model_parallel_group = lambda: group
     core = sys.modules.get("megatron.core", types.ModuleType("megatron.core"))
-    core.parallel_state = parallel_state
+    # `core` may be the real module: put its attribute back for the tests that follow
+    monkeypatch.setattr(core, "parallel_state", parallel_state, raising=False)
     monkeypatch.setitem(sys.modules, "megatron", types.ModuleType("megatron"))
     monkeypatch.setitem(sys.modules, "megatron.core", core)
     monkeypatch.setitem(sys.modules, "megatron.core.parallel_state", parallel_state)

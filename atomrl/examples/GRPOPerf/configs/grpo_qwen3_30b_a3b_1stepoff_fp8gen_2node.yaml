@@ -12,9 +12,9 @@
 
 # F2: B2 with FP8 generation (ATOM online quantization; attention, router and
 # lm_head stay BF16 as in NeMo-RL's grpo-qwen3-30ba3b-4n4g-async-1off-mxfp8-rollout;
-# training BF16). ptpc_fp8 measured fastest; per_block_fp8 also
-# works (mxfp8 experts cannot be resynced). Needs ATOM's FP8 expert
-# requantization. Change the format with
+# training BF16). ptpc_fp8 measured faster than
+# per_block_fp8; mxfp8 is as fast or slightly faster (report: Tables 3 and 4).
+# Needs ATOM's FP8 expert requantization. Change the format with
 #   policy.generation.atom_cfg.online_quant_config.global_quant_config=<format>
 #
 # B2: GRPO Qwen3-30B-A3B, 1-step off-policy, Megatron on one node, ATOM on the other.
