@@ -22,6 +22,14 @@ from atom.kv_transfer.offload.mooncake_store.layouts import (
 )
 
 
+@pytest.fixture(autouse=True)
+def backends_forget_lookups(monkeypatch):
+    """What `AsyncStoreLookup` asks of the Store's lookup besides `lookup`."""
+    monkeypatch.setattr(
+        LookupClient, "clear_lookup_status", lambda *_: None, raising=False
+    )
+
+
 def _counting_submits(monkeypatch, executor):
     """Count the tasks handed to `executor`."""
     submitted = []
