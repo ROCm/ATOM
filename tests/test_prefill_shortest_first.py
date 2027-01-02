@@ -442,6 +442,19 @@ def test_a_load_that_admission_would_put_off_takes_no_place(monkeypatch, seq_fac
     assert load.status == SequenceStatus.WAITING
 
 
+def test_a_hit_whose_state_image_is_gone_is_sized_anew(monkeypatch, seq_factory):
+    """The tier lost it between its answer and the request's turn: the prompt is long
+    again, and a shorter one goes first."""
+    sched = _sched(monkeypatch, pool_entries={STATE_SLOT_CLASS: 2})
+    (load,) = _loads(sched, seq_factory, [10_000], **HYBRID)
+    assert _left(sched, load) == (64, True)
+    monkeypatch.setattr(sched.block_manager, "tier_reach", lambda seq: 0)
+    sched.kv_connector.should_park_for_load_after_alloc = lambda seq: False
+    short = _add(sched, seq_factory, 20_000, 300)
+    assert _step(sched) == [(short, 256)]
+    assert _left(sched, load) == (1064, False)
+
+
 def test_the_room_kept_for_decodes_is_not_given_out(monkeypatch, seq_factory):
     """Each of two loads fits beside it, both do not."""
     sched = _sched(monkeypatch, num_kvcache_blocks=600)
@@ -622,8 +635,9 @@ def test_room_for_images_once_a_second_request_has_its_place(monkeypatch, seq_fa
     monkeypatch.setattr(bm, "admission_fits", lambda units: units <= 600)
     first, second = (_add(sched, seq_factory, i, 64) for i in (1000, 2000))
     room = _Room(sched)
-    assert room.take(first, load=False)
-    assert not room.take(second, load=False)
+    assert room.fits(first, load=False)
+    room.take(first, load=False)
+    assert not room.fits(second, load=False)
 
 
 def test_a_request_held_at_the_admission_gate_takes_no_seat(monkeypatch, seq_factory):

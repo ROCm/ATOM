@@ -553,7 +553,7 @@ class _Room:
     def has_seat(self, *, load: bool) -> bool:
         return self._seats > (self._loading if load else 0)
 
-    def take(self, seq: Sequence, *, load: bool) -> bool:
+    def fits(self, seq: Sequence, *, load: bool) -> bool:
         """Whether there is room for `seq` beside those that took theirs before."""
         if not self.has_seat(load=load):
             return False
@@ -561,18 +561,21 @@ class _Room:
             return False
         need = self._blocks.admission_need(seq)
         images = self._images if self._others else 0
-        if need < 0 or not self._blocks.admission_fits(images + self._pages + need):
-            return False
-        if load and self._blocks.awaits_state_verdict(seq):
-            return False  # admission would put it off: the next one gets its place
+        return (
+            need >= 0
+            and self._blocks.admission_fits(images + self._pages + need)
+            # Admission would put it off: the next one gets its place.
+            and not (load and self._blocks.awaits_state_verdict(seq))
+        )
+
+    def take(self, seq: Sequence, *, load: bool) -> None:
         self._others = True
-        self._pages += need
+        self._pages += self._blocks.admission_need(seq)
         self._slots -= seq.has_per_req_cache
         if load:
             self._loading += 1
         else:
             self._seats -= 1
-        return True
 
 
 class ShortestFirstOrder(ArrivalOrder):
@@ -710,6 +713,15 @@ class ShortestFirstOrder(ArrivalOrder):
         self._windows -= 1
         return conn.lookup_pending(seq)
 
+    def _reach_fell(self, sched: Scheduler, seq: Sequence) -> bool:
+        """Whether the tier no longer has the state image its answer counted on: `seq` is
+        then sized anew, from the next step on."""
+        reach = sched.block_manager.tier_reach(seq)
+        fell = reach < self._answers.get(seq, 0)
+        if fell:
+            self._answers[seq] = reach
+        return fell
+
     def _left(self, sched: Scheduler, seq: Sequence) -> tuple[int, int, bool] | None:
         """Tokens `seq` has to compute, those it asks of its first step, and whether it
         loads from the tier first. None while it waits for a prefix that a prompt in
@@ -815,12 +827,16 @@ class ShortestFirstOrder(ArrivalOrder):
                 rest.append(seq)
             elif sched._held_at_admission_gate(seq):
                 gated.append(seq)
-            elif not places.take(seq, load=loads):
+            elif not places.fits(seq, load=loads) or (
+                loads and self._reach_fell(sched, seq)
+            ):
                 rest.append(seq)
-            elif loads:
-                starts.append(seq)  # takes no tokens: before those that do
             else:
-                runs.append(entry)
+                places.take(seq, load=loads)
+                if loads:
+                    starts.append(seq)  # takes no tokens: before those that do
+                else:
+                    runs.append(entry)
         runs.sort(key=lambda entry: entry[:2])
         first = [entry for entry in runs if not partials or entry[0] < partials[0][0]]
         order = ended + starts + [entry[-1] for entry in first]
