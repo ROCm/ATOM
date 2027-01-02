@@ -48,10 +48,10 @@ case "$WHICH" in
             "B3||$B"
             "L1|vae_bf16|$B"
             "L2|vae_bf16,vae_conv|$B"
-            "L4|vae_bf16,vae_conv,sdpa_efficient|$B"
-            "L5|vae_bf16,vae_conv,sdpa_efficient,attn_triton_fwd|$B"
-            "L6|vae_bf16,vae_conv,sdpa_efficient,attn_triton_fwd,rmsnorm_fuse|$B"
-            "L7|vae_bf16,vae_conv,sdpa_efficient,attn_triton_fwd,rmsnorm_fuse,local_adamw|$B"
+            "L4|vae_bf16,vae_conv,sdpa_route=torch_efficient|$B"
+            "L5|vae_bf16,vae_conv,sdpa_route=triton_fwd|$B"
+            "L6|vae_bf16,vae_conv,sdpa_route=triton_fwd,rmsnorm_fuse|$B"
+            "L7|vae_bf16,vae_conv,sdpa_route=triton_fwd,rmsnorm_fuse,local_adamw|$B"
         )
         ;;
     wan)
@@ -65,9 +65,9 @@ case "$WHICH" in
             "L1|vae_bf16|$B"
             "L2|vae_bf16,vae_conv_video|$B"
             "L3|vae_bf16,vae_conv_video,conv_pad_in_kernel|$B"
-            "L4|vae_bf16,vae_conv_video,conv_pad_in_kernel,sdpa_efficient|$B"
-            "L5|vae_bf16,vae_conv_video,conv_pad_in_kernel,sdpa_efficient,attn_triton_fwd|$B"
-            "L7|vae_bf16,vae_conv_video,conv_pad_in_kernel,sdpa_efficient,attn_triton_fwd,local_adamw|$B"
+            "L4|vae_bf16,vae_conv_video,conv_pad_in_kernel,sdpa_route=torch_efficient|$B"
+            "L5|vae_bf16,vae_conv_video,conv_pad_in_kernel,sdpa_route=triton_fwd|$B"
+            "L7|vae_bf16,vae_conv_video,conv_pad_in_kernel,sdpa_route=triton_fwd,local_adamw|$B"
         )
         ;;
     wanemb)
@@ -96,8 +96,8 @@ case "$WHICH" in
         WL="$EC $NOGC $LOADER"
         RUNGS=(
             "q:emb|vae_bf16,vae_conv|$EC --train.training_task offline_embedding --data.offline_embedding_save_dir @EMBED@"
-            "q:train|sdpa_efficient,attn_triton_fwd,rmsnorm_fuse,local_adamw,qwen_offline_fix|$QL --train.training_task offline_training --data.train_path $QE"
-            "w:train|sdpa_efficient,attn_triton_fwd,local_adamw|$WL --train.training_task offline_training --data.train_path $WE"
+            "q:train|sdpa_route=triton_fwd,rmsnorm_fuse,local_adamw,qwen_offline_fix|$QL --train.training_task offline_training --data.train_path $QE"
+            "w:train|sdpa_route=triton_fwd,local_adamw|$WL --train.training_task offline_training --data.train_path $WE"
         )
         ;;
     *) echo "unknown ladder: $WHICH (qwen|wan|wanemb|offline)" >&2; exit 2 ;;

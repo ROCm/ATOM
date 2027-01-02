@@ -53,10 +53,13 @@ Which ops get replaced is set by LUMEN_PATCH (comma-separated):
 The rest are veomni_patches/ entries, applied before the trainer builds
 anything (see that package for what each one does and how it was measured):
 
-    sdpa_efficient    SDPA flash backend off, so the attention backward is
+    sdpa_route=torch_efficient
+                      SDPA flash backend off, so the attention backward is
                       aiter's fused fmha_bwd. Makes the run nondeterministic.
-    attn_triton_fwd   DiT attention forward on aiter's Triton kernel, backward
-                      on the efficient one. Requires sdpa_efficient.
+    sdpa_route=triton_fwd
+                      As torch_efficient, and DiT attention's forward on aiter's
+                      Triton kernel. See atomrl/docs/sdpa_route.md; these replace
+                      the former sdpa_efficient / attn_triton_fwd entries.
     rmsnorm_fuse      diffusers RMSNorm forward fused by torch.compile. Only
                       Qwen-Image's DiT uses diffusers' RMSNorm; Wan's is
                       torch.nn.RMSNorm, already one fused kernel.
@@ -99,10 +102,20 @@ from veomni_patches import INSTALLERS as _VEOMNI_PATCHES
 _PATCH = [p.strip() for p in os.environ.get("LUMEN_PATCH", "").split(",") if p.strip()]
 _LUMEN_FEATURES = {
     "linear",
-    "sdpa_efficient",
-    "attn_triton_fwd",
     "rmsnorm_fuse",
     "local_adamw",
+}
+_SDPA_ROUTE_ENTRY = "sdpa_route="
+_SDPA_ROUTES = [
+    p[len(_SDPA_ROUTE_ENTRY) :] for p in _PATCH if p.startswith(_SDPA_ROUTE_ENTRY)
+]
+_SDPA_ROUTE = _SDPA_ROUTES[0] if _SDPA_ROUTES else None
+# The route the LumenConfig resolved (entry, else LUMEN_SDPA_ROUTE); None until
+# _enable_lumen builds one.
+_ACTIVE_SDPA_ROUTE = None
+_REMOVED_ENTRIES = {
+    "sdpa_efficient": "sdpa_route=torch_efficient",
+    "attn_triton_fwd": "sdpa_route=triton_fwd",
 }
 
 
@@ -112,18 +125,23 @@ def _rank0(msg):
 
 
 def _enable_lumen(model):
+    global _ACTIVE_SDPA_ROUTE
     from atomrl.lumen.config import LumenConfig
     from torch import nn
+
+    from atomrl.lumen import sdpa_switches
 
     n_linear = sum(1 for m in model.modules() if isinstance(m, nn.Linear))
     config = LumenConfig(
         scaling="none",
         lumen_linear="linear" in _PATCH,
-        dit_sdpa_efficient="sdpa_efficient" in _PATCH,
-        dit_sdpa_triton_forward="attn_triton_fwd" in _PATCH,
+        sdpa_route=_SDPA_ROUTE,
         diffusers_rmsnorm_fuse="rmsnorm_fuse" in _PATCH,
         local_shard_adamw="local_adamw" in _PATCH,
     )
+    _ACTIVE_SDPA_ROUTE = sdpa_switches.resolve(
+        config.sdpa_route, config.hf_attn_patch
+    ).route
     config.enable(model)
 
     if config.lumen_linear:
@@ -352,7 +370,7 @@ def _report_backends():
         from atomrl.lumen.ops.conv import conv_calls
 
         _rank0(f"aiter conv calls: {conv_calls()}")
-    if "attn_triton_fwd" in _PATCH:
+    if _ACTIVE_SDPA_ROUTE == "triton_fwd":
         from atomrl.lumen.ops.attention import hf_patch as sdpa
 
         _rank0(f"sdpa routing: {sdpa.stats()}")
@@ -380,7 +398,25 @@ def _install_hook():
         *_LUMEN_FEATURES,
         *_VEOMNI_PATCHES,
     }
-    unknown = set(_PATCH) - known
+    removed = [name for name in _REMOVED_ENTRIES if name in _PATCH]
+    if removed:
+        use = _REMOVED_ENTRIES[removed[-1]]
+        raise SystemExit(
+            f"[lumen] LUMEN_PATCH entries {removed} were removed; use {use} "
+            "(sdpa_efficient is sdpa_route=torch_efficient; with attn_triton_fwd, "
+            "sdpa_route=triton_fwd)"
+        )
+    if len(_SDPA_ROUTES) > 1:
+        raise SystemExit(f"[lumen] more than one sdpa_route= entry: {_SDPA_ROUTES}")
+    if _SDPA_ROUTES:
+        from atomrl.lumen.sdpa_switches import normalize
+
+        global _SDPA_ROUTE
+        try:
+            _SDPA_ROUTE = normalize(_SDPA_ROUTES[0])
+        except ValueError as exc:
+            raise SystemExit(f"[lumen] {exc}") from None
+    unknown = {p for p in _PATCH if not p.startswith(_SDPA_ROUTE_ENTRY)} - known
     if unknown:
         raise SystemExit(f"[lumen] unknown LUMEN_PATCH entries: {sorted(unknown)}")
     if {"vae_conv", "vae_conv_video"} <= set(_PATCH):
@@ -388,10 +424,6 @@ def _install_hook():
     if "conv_pad_in_kernel" in _PATCH and "vae_conv_video" not in _PATCH:
         raise SystemExit(
             "[lumen] conv_pad_in_kernel modifies vae_conv_video; add vae_conv_video"
-        )
-    if "attn_triton_fwd" in _PATCH and "sdpa_efficient" not in _PATCH:
-        raise SystemExit(
-            "[lumen] attn_triton_fwd keeps the efficient backward; add sdpa_efficient"
         )
     if "norm" in _PATCH:
         raise SystemExit(
@@ -423,7 +455,7 @@ def _install_hook():
         if "vae_conv" in _PATCH or "vae_conv_video" in _PATCH:
             _patch_vae_conv(self, video="vae_conv_video" in _PATCH)
 
-        if set(_PATCH) & _LUMEN_FEATURES:
+        if set(_PATCH) & _LUMEN_FEATURES or _SDPA_ROUTE is not None:
             _enable_lumen(self.base.model)
 
         # Last, so the timer wraps the patched encode rather than being wrapped

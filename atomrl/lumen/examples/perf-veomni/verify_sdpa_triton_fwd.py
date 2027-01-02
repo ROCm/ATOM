@@ -13,7 +13,8 @@ attention:
      it, so a base-2 or differently laid out LSE would corrupt every gradient
      without raising;
   2. accuracy of out, dQ, dK, dV against FP32 SDPA, for the efficient backend
-     alone (sdpa_efficient) and for the Triton-forward splice (attn_triton_fwd);
+     alone (sdpa_route=torch_efficient) and for the Triton-forward splice
+     (sdpa_route=triton_fwd);
   3. fwd+bwd time of each.
 
 Expected on MI350X: LSE within ~2e-6 of FP32 for both; SNR 52.5-52.9 dB for
@@ -107,8 +108,8 @@ def main():
             return (o,) + torch.autograd.grad(o, [qq, kk, vv], g)
 
         for name, fn in (
-            ("sdpa_efficient", run_efficient),
-            ("attn_triton_fwd", run_splice),
+            ("torch_efficient", run_efficient),
+            ("triton_fwd", run_splice),
         ):
             o, dq, dk, dv = fn()
             t = timed(fn)

@@ -60,8 +60,8 @@ by both models, so a level that does not apply leaves a gap.
 | B3 | `--train.accelerator.fsdp_config.reshard_after_forward false` | **0.971 s** | 0.6% | −7.1% | 8e-7 | 108.9 GB |
 | L1 | `vae_bf16`: the VAE runs in BF16 | 0.889 s | 0.6% | −8.4% | 5e-7 | 108.7 GB |
 | L2 | `vae_conv`: VAE convolutions on aiter FlyDSL | 0.881 s | 1.4% | −0.9%, within spread, not counted | 7e-4 | 108.8 GB |
-| L4 | `sdpa_efficient`: attention backward on aiter's fused `fmha_bwd` | 0.771 s | 3.0% | −12.5% | 3e-8 | 108.8 GB |
-| L5 | `attn_triton_fwd`: DiT attention forward on aiter Triton | 0.742 s | 0.8% | −3.8% | 4e-7 | 108.8 GB |
+| L4 | `sdpa_route=torch_efficient`: attention backward on aiter's fused `fmha_bwd` | 0.771 s | 3.0% | −12.5% | 3e-8 | 108.8 GB |
+| L5 | `sdpa_route=triton_fwd`: DiT attention forward on aiter Triton | 0.742 s | 0.8% | −3.8% | 4e-7 | 108.8 GB |
 | L6 | `rmsnorm_fuse`: RMSNorm forward fused into one kernel | 0.702 s | 2.2% | −5.3% | 4e-7 | 100.4 GB |
 | L7 | `local_adamw`: AdamW on the local shards | **0.680 s** | 2.7% | −3.1% | 3e-6 | 100.4 GB |
 
@@ -76,8 +76,8 @@ by both models, so a level that does not apply leaves a gap.
 | L1 | `vae_bf16` | 1.633 s | 0.3% | −38.5% | 3e-9 | 70.7 GB |
 | L2 | `vae_conv_video`: convolutions including T>1 and the feature cache | 1.535 s | 1.0% | −6.0% | 3e-9 | 70.9 GB |
 | L3 | `conv_pad_in_kernel`: causal-conv padding handed to the kernel | 1.495 s | 0.4% | −2.6% | 3e-9 | 70.9 GB |
-| L4 | `sdpa_efficient` | 1.215 s | 0.9% | −18.8% | 8e-7 | 70.9 GB |
-| L5 | `attn_triton_fwd` | 1.170 s | 1.0% | −3.7% | 6e-6 | 70.9 GB |
+| L4 | `sdpa_route=torch_efficient` | 1.215 s | 0.9% | −18.8% | 8e-7 | 70.9 GB |
+| L5 | `sdpa_route=triton_fwd` | 1.170 s | 1.0% | −3.7% | 6e-6 | 70.9 GB |
 | L7 | `local_adamw` | **1.160 s** | 1.5% | −0.8%, within spread, not counted | 4e-3 | 70.9 GB |
 
 **Wan2.1 video embedding** (`offline_embedding` runs only the VAE and the text encoder: no DiT, no backward, no optimizer)
@@ -131,9 +131,9 @@ which kernel replaced which; step times are in §2.1.
 | L2 FlyDSL convolution | Qwen | CK BF16 convolutions ~12.8 ms → `conv3d_implicit` 22 calls, 3.95 ms, + transpose 0.69 ms |
 | | Wan | CK BF16 convolutions 460 calls, 187.9 ms, + ~48 ms transposes → `conv3d_implicit` 525 calls, 146.5 ms, + transpose 19.2 ms |
 | L3 padding in the kernel | Wan | `aten::pad` copies and fills 1131 calls, 40.7 ms → 295 calls, 6.6 ms; `conv3d_implicit` 146.5 → 140.7 ms (tuned table for these shapes, §2.5) |
-| L4 `sdpa_efficient` | Qwen | AOTriton `bwd_kernel_dk_dv` + `bwd_kernel_dq` 202.8 ms → aiter `fmha_bwd_hd128_bf16_a32` + postprocess 77.2 ms |
+| L4 `sdpa_route=torch_efficient` | Qwen | AOTriton `bwd_kernel_dk_dv` + `bwd_kernel_dq` 202.8 ms → aiter `fmha_bwd_hd128_bf16_a32` + postprocess 77.2 ms |
 | | Wan | the same, 607.7 ms → 313.9 ms |
-| L5 `attn_triton_fwd` | Qwen | `attn_fwd` 61 calls, 72.2 ms → 1 call, 7.8 ms (the VAE's); aiter Triton `_attn_fwd` 60 calls, 23.5 ms |
+| L5 `sdpa_route=triton_fwd` | Qwen | `attn_fwd` 61 calls, 72.2 ms → 1 call, 7.8 ms (the VAE's); aiter Triton `_attn_fwd` 60 calls, 23.5 ms |
 | | Wan | `attn_fwd` 81 calls, 170.3 ms → 21 calls, 20.4 ms; Triton `_attn_fwd` 60 calls, 87.1 ms |
 | L6 `rmsnorm_fuse` | Qwen | 120–240 fewer elementwise and reduction launches per step, one new fused Triton kernel (120 calls, 2.3 ms); GPU total −48.5 ms |
 | L7 `local_adamw` | Qwen | no kernel change (host side); optimizer-phase host time 44.5 → 6.4 ms |
@@ -156,9 +156,9 @@ Three grades:
 | | L3 `conv_pad_in_kernel` | Wan VAE latents bit-identical to the pre-padded path at 81×368×544; L2 and L3 losses equal on 10/10 steps within the same round |
 | | L7 `local_adamw` | on the deterministic B3, loss and grad_norm equal to stock AdamW's on 10/10 steps |
 | **Changes the numbers, deterministically** | L1 `vae_bf16` + L2 FlyDSL convolution | SNR against an FP32 encode: Qwen 50.4 dB (stock BF16 50.3 dB), Wan 50.7 dB (stock BF16 50.4 dB); each level's 3 repeats bit-identical |
-| | L5 `attn_triton_fwd` | out and dQ/dK/dV 52.9/52.5/52.6/52.6 dB against FP32, the same as the efficient backend; LSE within 1.9e-6 |
+| | L5 `sdpa_route=triton_fwd` | out and dQ/dK/dV 52.9/52.5/52.6/52.6 dB against FP32, the same as the efficient backend; LSE within 1.9e-6 |
 | | L6 `rmsnorm_fuse` | 55.6 dB against FP32 vs 52.6 dB stock (more accurate: the intermediate stays FP32) |
-| **Nondeterministic** | L4 `sdpa_efficient` | the fused backward accumulates dQ with FP32 atomics (`a32` in the kernel name); Qwen repeats of one configuration differ by up to 0.66% in the loss, against 0 at every level from A0 to L2 |
+| **Nondeterministic** | L4 `sdpa_route=torch_efficient` | the fused backward accumulates dQ with FP32 atomics (`a32` in the kernel name); Qwen repeats of one configuration differ by up to 0.66% in the loss, against 0 at every level from A0 to L2 |
 
 Wan's loss is not reproducible to begin with: the example as shipped differs by up to 1.4% between repeats. Wan's
 numerics are therefore judged only on latent comparisons, SNR and input hashes, never on the loss.
@@ -361,11 +361,11 @@ dx ". $EX/env.sh && RUN_NAME=<name> RUN_SUFFIX=r1 LUMEN_PATCH=<patches> \
 | Qwen | B3 = best configuration | (empty) | B2 + `--train.accelerator.fsdp_config.reshard_after_forward false` |
 | Wan | B4 = best configuration | (empty) | B2 + `--data.dataloader.num_workers 2 --data.dataloader.pin_memory true` |
 | Embedding | B4 = best configuration | (empty) | B1 + the two data-loading flags |
-| Qwen | L7 = best with Lumen | `vae_bf16,vae_conv,sdpa_efficient,attn_triton_fwd,rmsnorm_fuse,local_adamw` | as B3 |
-| Wan | L7 = best with Lumen | `vae_bf16,vae_conv_video,conv_pad_in_kernel,sdpa_efficient,attn_triton_fwd,local_adamw` | as B4 |
+| Qwen | L7 = best with Lumen | `vae_bf16,vae_conv,sdpa_route=triton_fwd,rmsnorm_fuse,local_adamw` | as B3 |
+| Wan | L7 = best with Lumen | `vae_bf16,vae_conv_video,conv_pad_in_kernel,sdpa_route=triton_fwd,local_adamw` | as B4 |
 | Embedding | L3 = best with Lumen | `vae_bf16,vae_conv_video,conv_pad_in_kernel` | as B4 |
 
-The levels in between add one `LUMEN_PATCH` entry at a time, in the order of §2.1. For the offline workflow,
+The levels in between add one `LUMEN_PATCH` entry at a time, in the order of §2.1 (L5 replaces `sdpa_route=torch_efficient` with `sdpa_route=triton_fwd`). For the offline workflow,
 generate the embeddings with `--train.training_task offline_embedding --data.offline_embedding_save_dir <dir>`, then
 train with `--train.training_task offline_training --data.train_path <dir>`. Training loads no VAE, so it takes no
 VAE patch; Qwen also needs `qwen_offline_fix`.
@@ -377,8 +377,8 @@ VAE patch; Qwen also needs `qwen_offline_fix`.
 | `vae_bf16` | The frozen VAE runs in BF16; `encode()` returns FP32 latents | `train_dit_lumen.py` |
 | `vae_conv` / `vae_conv_video` | VAE convolutions use Lumen's AITER-backed Conv2d/Conv3d route. The first is for images (exact T=1 → conv2d); the second also covers T>1 and the feature cache | `lumen_vae_conv.py`, `atomrl.lumen.ops.conv` |
 | `conv_pad_in_kernel` | Causal convolutions no longer `F.pad` a full copy; the kernel applies the symmetric padding with masks | `lumen_vae_conv.py` |
-| `sdpa_efficient` | SDPA's flash backend off; on ROCm the backward runs aiter's fused `fmha_bwd`. **Nondeterministic** | `atomrl.lumen.ops.attention.hf_patch` |
-| `attn_triton_fwd` | DiT attention only (no mask, non-causal, BF16, head_dim 128) gets aiter's Triton forward, with the efficient backward kept; requires `sdpa_efficient` | `atomrl.lumen.ops.attention.hf_patch` |
+| `sdpa_route=torch_efficient` | SDPA's flash backend off; on ROCm the backward runs aiter's fused `fmha_bwd`. **Nondeterministic** | `atomrl.lumen.ops.attention.hf_patch` |
+| `sdpa_route=triton_fwd` | DiT attention only (no mask, non-causal, BF16, head_dim 128) gets aiter's Triton forward, with the efficient backward kept; flash stays off as with `sdpa_route=torch_efficient` | `atomrl.lumen.ops.attention.hf_patch` |
 | `rmsnorm_fuse` | diffusers `RMSNorm` forward fused with `torch.compile`; weighted RMSNorm only, LayerNorm never touched | `atomrl.lumen.ops.normalization.rmsnorm` |
 | `local_adamw` | Fused AdamW runs directly on the FSDP2 local shards, bypassing DTensor dispatch; bit-identical | `atomrl.lumen.quantize.local_adamw` |
 | `qwen_offline_fix` | Works around a VeOmni `573848a` defect: Qwen-Image `offline_training` reads `self.vae.config` with no VAE loaded and crashes on step 1. Should be fixed upstream | `veomni_patches/qwen_offline.py` |
