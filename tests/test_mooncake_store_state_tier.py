@@ -85,6 +85,7 @@ from atom.kv_transfer.offload.mooncake_store.layouts import (
 from atom.kv_transfer.offload.mooncake_store.pool import TransferSlotPool
 from atom.model_engine import state_offload
 from atom.model_engine.prefix_hash import chained_block_hashes
+from atom.utils.mooncake_transfer import CallClock
 
 UNIT = 24  # bytes of one PAGE unit
 UNITS = 8
@@ -540,22 +541,29 @@ def test_the_tier_unregisters_its_lanes_at_close(k3_worker):
     assert ("unregister", lanes) in store.calls
 
 
-def test_a_failed_store_returns_its_lane(k3_worker):
+@pytest.mark.parametrize("seconds", [0.0, 30.0])
+def test_a_failed_store_returns_its_lane(k3_worker, monkeypatch, seconds):
+    monkeypatch.setattr(CallClock, "seconds", lambda _self: seconds)
     worker, _backend, store = k3_worker()
     codec = worker._state_tier.codec
     store.put_codes[codec.key(1)] = store_client.TRANSFER_FAIL
     assert not codec.put(1, [0, 1])
     assert codec._free.qsize() == store_k3.STATE_LANES
-    assert worker._store_distrusted is None
+    # One that stalled over TCP may still write its owner.
+    assert (worker._store_distrusted is not None) is (seconds == 30.0)
 
 
-def test_a_given_up_store_retires_its_lane_and_taints_the_store(k3_worker, monkeypatch):
+@pytest.mark.parametrize(
+    ("seconds", "one_round"), [(store_client.BATCH_WAIT_S, 1 << 20), (0.0, 1)]
+)
+def test_a_given_up_store_retires_its_lane_and_taints_the_store(
+    k3_worker, monkeypatch, seconds, one_round
+):
     worker, _backend, store = k3_worker()
     codec = worker._state_tier.codec
     store.put_codes[codec.key(1)] = store_client.TRANSFER_FAIL
-    monkeypatch.setattr(
-        store_client.CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
-    )
+    monkeypatch.setattr(CallClock, "seconds", lambda _self: seconds)
+    monkeypatch.setattr(worker._client, "one_round_bytes", one_round)
     assert not codec.put(1, [0, 1])
     assert codec._free.qsize() == store_k3.STATE_LANES - 1
     assert worker._store_distrusted is not None

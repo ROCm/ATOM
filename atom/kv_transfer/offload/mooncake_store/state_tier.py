@@ -52,6 +52,7 @@ from atom.kv_transfer.offload.mooncake_store.worker import (
 from atom.model_engine.prefix_hash import chained_block_hashes
 from atom.model_engine.state_offload import state_tier_chunk_tokens
 from atom.utils import envs
+from atom.utils.mooncake_transfer import CallClock
 
 logger = logging.getLogger("atom")
 
@@ -221,17 +222,16 @@ class StoreStateCodec:
     def _exhausted(self) -> bool:
         return self._retired >= self._lanes.shape[0]
 
-    def _settle(self, lane: int, code: int, seconds: float) -> bool:
+    def _settle(self, lane: int, code: int, seconds: float) -> None:
         """Free `lane` if no NIC access can still reach it, else retire it."""
-        if store_client.buffer_settled(code, seconds):
+        if self._client.buffer_settled(code, seconds, self.entry_bytes):
             self._free.put(lane)
-            return True
+            return
         self._retire(
             lane,
-            f"a transfer gave up after {seconds:.0f}s "
+            f"a transfer failed after {seconds:.3f}s "
             f"({store_client.describe(code)}) with pending transfers possibly posted",
         )
-        return False
 
     def _distrust(self, why: str) -> None:
         if self._on_unsettled_put is not None:
@@ -279,7 +279,7 @@ class StoreStateCodec:
         # `pack` synchronized its stream: the units are no longer read.
         if on_source_released is not None:
             on_source_released()
-        clock = store_client.CallClock()
+        clock = CallClock()
         try:
             [code] = self._client.put(
                 [key],
@@ -295,8 +295,9 @@ class StoreStateCodec:
             self._distrust(f"a state image put raised {exc!r}")
             raise
         seconds = clock.seconds()
-        if not self._settle(lane, code, seconds):
-            self._distrust(f"a state image put gave up after {seconds:.0f}s")
+        self._settle(lane, code, seconds)
+        if not self._client.put_settled(code, seconds, self.entry_bytes):
+            self._distrust(f"a state image put was left unsettled after {seconds:.3f}s")
         return code == 0
 
     def get(self, h: int, slot, deadline=None) -> bool:
@@ -306,7 +307,7 @@ class StoreStateCodec:
         if self._past(deadline, h, "load"):
             self._free.put(lane)
             return False
-        clock = store_client.CallClock()
+        clock = CallClock()
         try:
             [code] = self._client.get(
                 [self.key(h)], [self._lanes[lane].data_ptr()], [self.entry_bytes]

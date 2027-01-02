@@ -140,7 +140,7 @@ Four rules carry the module:
 | `mooncake_store/nic.py` | One PCI-local RDMA device per worker. |
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
 | `mooncake_store/pool.py` | `TransferSlotPool` named for the Mooncake Store. |
-| `mooncake_store/taint.py` | The Store's taint marker, placed after a put Mooncake gave up on, which every client of the Store checks before it loads. |
+| `mooncake_store/taint.py` | The Store's taint marker, placed after a put Mooncake failed without proving its transfer over, which every client of the Store checks before it loads. |
 | `umbp_store/config.py` | The settings of `umbp_pool` at `share_ratio` 0, the layouts UMBP moves (dense, M3 PAGE, V4.1 replay PAGE), the `atomumbp1-` key namespace, and the startup refusals. |
 | `umbp_store/client.py` | `mori.umbp.UMBPClient` against one standalone server: bool-per-key answers, one deregister for every region, per-call counters. |
 | `umbp_store/taint.py` | Which servers this process no longer loads from, after a put that raised (UMBP has no pinned object for a shared mark). |
@@ -654,34 +654,72 @@ reverse).
 - Every load ends in exactly one done or failed, all-or-nothing: any key whose
   result is not exactly the chunk's size (missing, unready, lease expired, an
   object of another size) fails the whole load.
-- A slot returns to the pool only when no GPU or NIC access can still reach
-  it. Mooncake leaves RDMA work posted only when a batch runs out its
-  hard-coded 60 s wait: any result of a call that returned sooner -- a
-  `TRANSFER_FAIL` from a dead owner after a second included -- frees its
-  slots. A `TRANSFER_FAIL` (or unknown code) from a call that took 60 s, a
-  call that raised, or a GPU copy that failed without a device fence
-  quarantines its slots for good: nothing bounds how late that work can
-  land (a NIC whose completion queue stalls holds it indefinitely, as rdma2
-  of pit2-p03-g23 did for the last 5 minutes of a c56 run). The startup
-  probe's put and get are settled the same way. A region with no usable slot
-  left fails its transfers at once (logged once as an error), and a pool with
-  a quarantined or still-leased slot stays registered and allocated after
-  `close()` for the life of the process, while the Store client's teardown
-  ends its RDMA work. Re-creating the client after repeated stalls, which
-  would let the slots return, is a follow-up.
-- A put that quarantines its slot may also still write the owner memory it
-  was given, and that memory is no longer the put's. Mooncake revokes a put
-  it gave up on before the call returns (`FinalizeBatchPut` sends
-  `BatchPutRevoke`), and the master frees the memory at once for the next put
-  that needs as much (`PutRevoke`). A late write would land inside another
-  key's object of the same size, of any namespace, which a load's size check
-  accepts. After such a put (or a startup probe put that raised or gave up)
-  the worker loads nothing more from the Store, logged once as an error, and
-  marks the Store tainted, so no client of it loads from it again: not the
-  engine's other workers, not other engines on the same Store, and not an
-  engine restarted against it. A put refused before Mooncake was called
-  (duplicate keys, a `ReplicateConfig` the binding refuses) posts nothing
-  and fails only its save.
+- A slot returns to the pool only when no GPU or NIC access can still reach it.
+  Mooncake leaves RDMA work posted in two cases: a transfer runs out its
+  hard-coded 60 s wait, or a submission fails after it posted part of its work.
+  The second returns at once: Mooncake posts a submission in rounds of
+  `MC_MAX_WR` (256) slices of `MC_SLICE_SIZE` (64 KiB), and the NIC goes down
+  between two. A chunk in an owner's memory is a submission of its own, so one
+  that fits a round cannot meet it. The worker counts on 240 slices, so 15 MiB,
+  less if either is set lower and no more if it is set higher (TCP has no
+  rounds). A slice also ends where a registration does, so with
+  `MC_MAX_MR_SIZE` below about 2 MiB it counts on nothing. A chunk of at most those 15 MiB frees its slot on any result of a call
+  shorter than 60 s, a `TRANSFER_FAIL` from a dead owner after a second
+  included. In the two cases a `TRANSFER_FAIL`, an `INTERNAL_ERROR` or an
+  unknown code quarantines the slot for good, since nothing bounds how late
+  that work can land (a NIC whose completion queue stalls holds it
+  indefinitely), and so do a call that raised and a GPU copy that failed
+  without a device fence. A failure that Mooncake returns only before a
+  transfer is submitted or after it completed (no space, a missing object,
+  `LEASE_EXPIRED` after a read, `ILLEGAL_CLIENT` after a put whose key another
+  client took over, a failed master RPC) always frees it. The startup probe's
+  put and get are settled the same way. A region with no usable slot left fails
+  its transfers at once (logged once as an error), and a pool with a
+  quarantined or still-leased slot stays registered and allocated after
+  `close()` for the life of the process, while the Store client's teardown ends
+  its RDMA work. Re-creating the client after repeated stalls, which would let
+  the slots return, is a follow-up.
+- The chunks of one get that an owner holds only on its disk (`enable_offload`)
+  are one submission together, so its rounds count over all of them. When
+  several chunks of a get fail and pass the 15 MiB only together, the worker
+  asks the master where they are (`batch_get_replica_desc`), and settles each
+  by the bytes of all of them if any has a disk replica, or if the master does
+  not answer. A chunk it answers is gone, as one of an owner that died, counts as
+  on disk only once a disk replica was seen in this Store. A get that succeeds asks nothing, and one
+  that failed because the owner could not read its disk posted nothing. The
+  answer is later than the get: a chunk promoted to memory since still shows its
+  disk replica, but one that lost it in between does not. Nor does the answer say
+  which replica the get read, and with `enable_offload` Mooncake copies every
+  object to disk by default: there a failed get whose chunks pass one round
+  together costs their slots also when it read them from memory.
+- A put that quarantines its slot may also still write the owner memory it was
+  given, and that memory is no longer the put's. Mooncake revokes a failed put
+  before the call returns (`FinalizeBatchPut` sends `BatchPutRevoke`), and the
+  master frees the memory at once for the next put that needs as much
+  (`PutRevoke`). A late write would land inside another key's object of the
+  same size, of any namespace, which a load's size check accepts. After such a
+  put (or a startup probe put that raised or was left unsettled) the worker
+  loads nothing more from the Store, logged once as an error, and marks the
+  Store tainted, so no client of it loads from it again: not the engine's other
+  workers, not other engines on the same Store, and not an engine restarted
+  against it. Over TCP a put can write late too, though its slot is free:
+  Mooncake fails one that makes no progress for 30 s
+  (`MC_TCP_PROGRESS_TIMEOUT_SEC`), or that the owner does not acknowledge for
+  30 s once all is sent (`MC_TCP_STATUS_TIMEOUT_SEC`), and closes the socket,
+  but the kernel still delivers what it had buffered. So a `TRANSFER_FAIL` of a
+  put after 30 s, or the lower of the two if one is set lower, taints the Store
+  as well: the owner hangs, or its host is gone. One whose process died refuses
+  or resets the connection sooner. Over RDMA, a put of a chunk or a state image
+  above the 15 MiB is one of them whenever it returns `TRANSFER_FAIL`, so there
+  a dead owner taints the Store too. `mooncake_store.chunk_tokens` keeps a
+  rank's chunk below it but does not change a state image: Kimi-K3's is 57.4 MB
+  a rank at TP8 (with an fp32 SSM state), so one put of it to a dead owner
+  taints the Store, and each such failure of a put or a get retires one of the
+  worker's two lanes. A put whose end the master refuses 10 minutes after its
+  start taints it as well: the master has given its memory away by then
+  (`put_start_release_timeout_sec`). A put refused before Mooncake was called
+  (duplicate keys, a `ReplicateConfig` the binding refuses) posts nothing and
+  fails only its save.
 - The mark is one object, `atomkv/store-tainted`, outside every namespace.
   The master creates it on its own, through Mooncake's put session (no
   transfer, so it gets there while the fabric is stalled), hard-pinned
@@ -696,7 +734,7 @@ reverse).
   for it with the chunks; a process that has seen it loads nothing from that
   Store for the rest of its life, and a look that gets no answer refuses that
   load or lookup. What no look can catch is a late write that lands, and is
-  read by a load that ends, between Mooncake giving up the put and the mark
+  read by a load that ends, between Mooncake failing the put and the mark
   landing: one master call when the Store takes the mark at once. A worker that cannot tell at startup refuses to start. A load needs
   every rank's chunks, so every load of an engine on a tainted Store fails
   and its request prefills. Saves go on.
@@ -751,9 +789,12 @@ reverse).
   `deferred_free_blocks` until admission stalled: each retry restarts the
   reclaim clock, as it must, since the workers count a save's source read
   deadline from its dispatch.
-- At startup every worker sends one chunk of random bytes through the Store and
-  compares it back: an unregistered pool, an unreachable owner or a misrouted
-  NIC fails startup instead of turning every lookup into a miss.
+- At startup every worker sends one chunk of random bytes (at most the 15 MiB
+  above) through the Store and compares it back: an unregistered pool, an
+  unreachable owner or a misrouted NIC fails startup instead of turning every
+  lookup into a miss. A probe put that returns a failure in under 60 s
+  (30 s over TCP) taints no Store (where something fits a round); one that raises,
+  or that returns a `TRANSFER_FAIL` later, does.
 
 ### Configuration
 
@@ -776,6 +817,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.load_pool_mib` | 1024 | Load region per worker, MiB. |
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
+| `mooncake_store.put_release_timeout_s` | 600 | Seconds after which a put that the master refuses to end may have written memory that is another key's by then, and marks the Store. Must not exceed the master's `--put_start_release_timeout_sec`. |
 | `mooncake_store.session_migrate_margin` | unset | With DP session affinity, lets a session move off its owner once the owner holds `max(1, margin × mean)` requests above the per-rank mean and another rank is as far below it; the new rank may then reuse the session's saved chunks from the Store, as much of the history its new prompt still starts with (by prompt hash chain), past the new rank's own cached prefix, as clears the load floor (`OFFLOAD_MIN_LOAD_TOKENS`) in whole chunks and, for a model whose per-request state resumes only at a checkpoint or replays below the hit, up to where the load can restore that state; routing charges it the rest as prefill. Unset keeps sessions pinned. Needs one shared pool (refused with `pools` on distinct masters) and a role that both saves and loads (`offload` / `kv_both`; otherwise ignored, with a warning). With DP across nodes, every rank must reach that same Store: each node checks only its own config. Must be >= 0. |
 | `mooncake_store.worker_metrics_port_base` | unset | Every worker serves its Mooncake client's own metrics over HTTP (`/metrics`), on port `base + dp_rank * W + rank`, where `W` is the workers of one DP replica (pipeline stages × TP) and `rank` the worker's place among them. Servers that share a host need ranges that do not overlap: Mooncake goes on without the endpoint when its port is taken, and says so only in its own log. The lookup clients serve none. The endpoint has no authentication, and Mooncake has to be new enough to offer it (v0.3.14 is). Refused with prefill context parallelism, whose workers share a Store rank. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
@@ -827,6 +869,9 @@ this worker config.
 - **Leases and timeouts.** A read lease lasts 10 s (`--default_kv_lease_ttl`);
   a get that completes later returns `LEASE_EXPIRED` and fails its load. Every
   transfer batch waits at most 60 s, hard-coded in Mooncake.
+  The master gives the memory of an unfinished put away after its
+  `--put_start_release_timeout_sec` (600 s). A master started with a lower value
+  needs `mooncake_store.put_release_timeout_s` at most that high.
 - **HBM.** The pool (1.25 GiB per worker by default, plus 2 MiB to align it)
   is allocated after the KV cache, and so are the staging buffers scattered
   windows go through: one per save and load thread, each at most

@@ -63,6 +63,7 @@ from atom.kv_transfer.offload.mooncake_store.state_tier import (
 )
 from atom.kv_transfer.offload.mooncake_store.worker import MooncakeStoreOffloadConnector
 from atom.model_engine.swa_window import SWA_POOL_CLASS, swa_hybrid_enabled
+from atom.utils.mooncake_transfer import CallClock
 
 logger = logging.getLogger("atom")
 
@@ -467,7 +468,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             except BaseException:
                 self._release_once_device_idle(pool, slots)
                 raise
-            t_put = time.perf_counter()
+            clock = CallClock()
             try:
                 clock_codes = client.put(
                     keys[lo : lo + len(part)],
@@ -482,9 +483,11 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
                 pool.quarantine(slots, reason="a tail put raised")
                 self._distrust_store(f"a tail put raised {exc!r}")
                 return False
-            secs = time.perf_counter() - t_put
+            secs = clock.seconds()
             put_ms += secs * 1000
-            problem = self._settle_put(pool, slots, (clock_codes, secs))
+            problem = self._settle_put(
+                pool, slots, (clock_codes, secs), nbytes=obj_bytes
+            )
             if problem is not None:
                 self._warn_rate_limited(
                     "swa:put",
@@ -658,7 +661,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
                 raise
             if hi == nobj:
                 release()
-            t_put = time.perf_counter()
+            clock = CallClock()
             try:
                 clock_codes = client.put(
                     keys[lo:hi],
@@ -673,9 +676,11 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
                 pool.quarantine(slots, reason="a tail put raised")
                 self._distrust_store(f"a tail put raised {exc!r}")
                 return False
-            secs = time.perf_counter() - t_put
+            secs = clock.seconds()
             put_ms += secs * 1000
-            problem = self._settle_put(pool, slots, (clock_codes, secs))
+            problem = self._settle_put(
+                pool, slots, (clock_codes, secs), nbytes=obj_bytes
+            )
             if problem is not None:
                 self._warn_rate_limited(
                     "swa:put",
@@ -762,7 +767,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
                 )
                 return False
             slots = pool.acquire("load", len(idx))
-            t_get = time.perf_counter()
+            clock = CallClock()
             try:
                 codes = client.get(
                     [keys[i] for i in idx],
@@ -775,10 +780,13 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             except Exception:
                 pool.quarantine(slots, reason="a tail get raised")
                 raise
-            secs = time.perf_counter() - t_get
+            secs = clock.seconds()
             bad = [c for c in codes if c != obj_bytes]
             if bad:
-                self._settle(pool, slots, codes, secs)
+                nbytes = client.submission_bytes(
+                    [keys[i] for i in idx], codes, obj_bytes
+                )
+                self._settle(pool, slots, codes, secs, nbytes=nbytes)
                 self._warn_rate_limited(
                     "swa:get",
                     "[SWA-HYBRID] tail get failed (%s), req=%s; it is prefilled instead",

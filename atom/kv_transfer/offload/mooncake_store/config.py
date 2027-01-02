@@ -19,6 +19,7 @@ from typing import Any, NamedTuple
 
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.kv_store.layouts import check_store_engine
+from atom.kv_transfer.offload.mooncake_store.client import PUT_RELEASE_S
 from atom.kv_transfer.offload.mooncake_store.layouts import require_mooncake_layout
 from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
 
@@ -63,6 +64,8 @@ class MooncakeStoreOffloadConfig:
     # First port of the workers' Mooncake HTTP metrics (`worker_metrics_port`);
     # None serves none.
     worker_metrics_port_base: int | None = None
+    # The master's --put_start_release_timeout_sec, or less.
+    put_release_timeout_s: float = PUT_RELEASE_S
 
     @property
     def load_pool_bytes(self) -> int:
@@ -201,6 +204,10 @@ def parse_mooncake_store_config(
             else offcfg._strict_integer(
                 "mooncake_store.worker_metrics_port_base", port_base, minimum=1
             )
+        ),
+        put_release_timeout_s=offcfg._positive_seconds(
+            "mooncake_store.put_release_timeout_s",
+            values.get("put_release_timeout_s", PUT_RELEASE_S),
         ),
     )
 

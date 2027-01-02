@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""The mark of a Store a put may still write after Mooncake gave up on it.
+"""The mark of a Store that a put Mooncake failed may still write.
 
-Mooncake revokes a put whose transfer it gave up on before the call returns,
-and the master frees the owner memory it had given the put at once, for the
-next put that needs as much (``FinalizeBatchPut``, ``PutRevoke``). The
-abandoned RDMA write can still land there later, with that put's bytes, inside
+Mooncake can fail a put without proving its transfer over
+(``MooncakeStoreClient.put_settled``). It revokes a failed put before the call
+returns, and the master frees the owner memory it had given the put at once,
+for the next put that needs as much (``FinalizeBatchPut``, ``PutRevoke``). A
+write left under way can still land there later, with that put's bytes, inside
 another key's object of the same size, and nothing in a load would tell. The
 owners' memory is out of every client's reach, so no client of that Store may
 load from it again: not this worker, not the other workers and engines that

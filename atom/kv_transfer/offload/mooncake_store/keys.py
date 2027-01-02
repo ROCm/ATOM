@@ -70,9 +70,9 @@ def chunk_group_ids(namespace: str, hashes: bytes, start: int, end: int) -> list
     ]
 
 
-# Present in a Store that a put Mooncake gave up on may still write (see
-# `taint`). Outside every namespace: the late write can land in an object of
-# any namespace.
+# Present in a Store that a put Mooncake failed, without proving its transfer
+# over, may still write (see `taint`). Outside every namespace: the late write
+# can land in an object of any namespace.
 STORE_TAINT_KEY = "atomkv/store-tainted"
 
 __all__ = [

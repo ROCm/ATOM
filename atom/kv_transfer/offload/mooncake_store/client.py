@@ -18,8 +18,16 @@ Mooncake facts this wrapper is shaped by (v0.3.14):
 * There is no per-call timeout. A key's transfer batch waits up to a hard-coded
   60 s after it was posted and then gives up *without cancelling* the RDMA
   work, so a buffer whose key failed that way may still be read or written by
-  the NIC. Sooner, a key fails only once every transfer of it has completed or
-  failed, or before one was posted (see :func:`buffer_settled`).
+  the NIC. Sooner, a key in an owner's memory fails only once every RDMA
+  transfer of it has completed or failed, or before one was posted, unless it
+  is large enough to be posted in several rounds: a NIC that goes down between
+  two fails it at once, with the earlier rounds still posted (see
+  :meth:`MooncakeStoreClient.buffer_settled`). One get reads every key an owner
+  holds only on its disk in one submission, whose rounds count together (see
+  :meth:`MooncakeStoreClient.submission_bytes`).
+* A TCP put that makes no progress for 30 s fails with its socket closed, but
+  the owner still writes what the kernel had buffered (see
+  :meth:`MooncakeStoreClient.put_settled`).
 * The data, lookup, remove and ``setup`` calls release the GIL; ``close`` does
   not. A blocked call spins its thread's CPU core until the transfer is done.
 """
@@ -27,7 +35,6 @@ Mooncake facts this wrapper is shaped by (v0.3.14):
 from __future__ import annotations
 
 import logging
-import time
 from typing import Any
 
 from atom.kv_transfer.offload.kv_store.client import (
@@ -36,40 +43,83 @@ from atom.kv_transfer.offload.kv_store.client import (
     require_answer_per_key,
     require_unique_keys,
 )
+from atom.utils.mooncake_transfer import (
+    mooncake_setting,
+    one_round_bytes,
+    sliced_bytes,
+)
 
 logger = logging.getLogger("atom")
 
-# Mooncake Store ErrorCode values (mooncake-store/include/types.h, v0.3.14).
+# Mooncake Store ErrorCode values (mooncake-store/include/types.h, v0.3.14 and
+# the commit the release image builds).
 INTERNAL_ERROR = -1
+BUFFER_OVERFLOW = -10
 NO_AVAILABLE_HANDLE = -200
+INVALID_KEY = -400
 INVALID_PARAMS = -600
+ILLEGAL_CLIENT = -601
+INVALID_WRITE = -700
+INVALID_REPLICA = -702
 REPLICA_IS_NOT_READY = -703
 OBJECT_NOT_FOUND = -704
 OBJECT_ALREADY_EXISTS = -705
 OBJECT_HAS_LEASE = -706
 LEASE_EXPIRED = -707
 TRANSFER_FAIL = -800
+CHECKSUM_MISMATCH = -801
 RPC_FAIL = -900
 RPC_TIMEOUT = -901
+UNAVAILABLE_IN_CURRENT_STATUS = -1010
+FILE_OPEN_FAIL = -1101
+FILE_READ_FAIL = -1102
+BUCKET_NOT_FOUND = -1200
+TASK_PENDING_LIMIT_EXCEEDED = -1401
+TENANT_QUOTA_EXCEEDED = -1700
+TENANT_NOT_REGISTERED = -1701
 
 _ERROR_NAMES = {
     INTERNAL_ERROR: "INTERNAL_ERROR",
+    BUFFER_OVERFLOW: "BUFFER_OVERFLOW",
     NO_AVAILABLE_HANDLE: "NO_AVAILABLE_HANDLE",
+    INVALID_KEY: "INVALID_KEY",
     INVALID_PARAMS: "INVALID_PARAMS",
+    ILLEGAL_CLIENT: "ILLEGAL_CLIENT",
+    INVALID_WRITE: "INVALID_WRITE",
+    INVALID_REPLICA: "INVALID_REPLICA",
     REPLICA_IS_NOT_READY: "REPLICA_IS_NOT_READY",
     OBJECT_NOT_FOUND: "OBJECT_NOT_FOUND",
     OBJECT_ALREADY_EXISTS: "OBJECT_ALREADY_EXISTS",
     OBJECT_HAS_LEASE: "OBJECT_HAS_LEASE",
     LEASE_EXPIRED: "LEASE_EXPIRED",
     TRANSFER_FAIL: "TRANSFER_FAIL",
+    CHECKSUM_MISMATCH: "CHECKSUM_MISMATCH",
     RPC_FAIL: "RPC_FAIL",
     RPC_TIMEOUT: "RPC_TIMEOUT",
+    UNAVAILABLE_IN_CURRENT_STATUS: "UNAVAILABLE_IN_CURRENT_STATUS",
+    FILE_OPEN_FAIL: "FILE_OPEN_FAIL",
+    FILE_READ_FAIL: "FILE_READ_FAIL",
+    BUCKET_NOT_FOUND: "BUCKET_NOT_FOUND",
+    TASK_PENDING_LIMIT_EXCEEDED: "TASK_PENDING_LIMIT_EXCEEDED",
+    TENANT_QUOTA_EXCEEDED: "TENANT_QUOTA_EXCEEDED",
+    TENANT_NOT_REGISTERED: "TENANT_NOT_REGISTERED",
 }
 
 # Seconds after posting a key's transfer that Mooncake stops waiting for it,
 # leaving the RDMA work it posted running (transfer_task.cpp,
-# wait_for_completion; timed on the wall clock).
+# wait_for_completion; timed on the wall clock). MC_SLICE_TIMEOUT does not shorten
+# it: the Store takes a slice past that for one still under way.
 BATCH_WAIT_S = 60.0
+
+# Seconds after its start that the master takes the memory of a put that has not
+# ended and gives it to another key: the default of its flag
+# put_start_release_timeout_sec (`mooncake_store.put_release_timeout_s`).
+PUT_RELEASE_S = 600.0
+
+# Seconds after which Mooncake closes the socket of a TCP transfer that makes no
+# progress (MC_TCP_PROGRESS_TIMEOUT_SEC), or of a put the owner has not
+# acknowledged once all of it is sent (MC_TCP_STATUS_TIMEOUT_SEC).
+_TCP_STALL_S = 30
 
 # Seconds the read lease lasts that a get, or an `exists` that found the key,
 # grants on the master: `--default_kv_lease_ttl=10000`, as the offload README and
@@ -82,24 +132,48 @@ _LOOKUP_BATCH_KEYS = 8192
 _DUPLICATE_KEYS = "a duplicate collapses onto one buffer while both report success"
 
 # Failures after which Mooncake has no transfer outstanding on the key's
-# buffer, however long the call took: it never issued one (no space, missing
-# or unready object, bad arguments, a failed master RPC before the transfer),
-# or the transfer finished and only its result was discarded (LEASE_EXPIRED is
-# decided after the bytes arrived; a failed master RPC after it, as a put's
-# BatchPutEnd, likewise).
+# buffer: every place a put of one memory replica, or a get of it or of an
+# object on an owner's disk, returns the code is before the transfer is
+# submitted or after it completed. A put answers its BatchPutEnd's error only
+# when the transfer succeeded: a failed one keeps its own code. Left out:
+# TRANSFER_FAIL; INTERNAL_ERROR, the catch-all; and the file and DFS errors,
+# which a direct DFS read returns too (`_FAILED_BEFORE_POSTING`).
 _SETTLED_FAILURES = frozenset(
     {
+        # The master refused the put's start or the get's query.
         NO_AVAILABLE_HANDLE,
-        INVALID_PARAMS,
-        REPLICA_IS_NOT_READY,
-        OBJECT_NOT_FOUND,
         OBJECT_ALREADY_EXISTS,
-        OBJECT_HAS_LEASE,
+        REPLICA_IS_NOT_READY,
+        TASK_PENDING_LIMIT_EXCEEDED,
+        TENANT_QUOTA_EXCEEDED,
+        TENANT_NOT_REGISTERED,
+        # The client refused the call, or found no complete replica to read.
+        INVALID_PARAMS,
+        INVALID_REPLICA,
+        # An owner could not bring an object back from its disk to be read.
+        BUFFER_OVERFLOW,
+        INVALID_KEY,
+        BUCKET_NOT_FOUND,
+        # The put's bytes arrived, but the master did not take its end: another
+        # client had taken the key over, or it was no longer being written.
+        ILLEGAL_CLIENT,
+        INVALID_WRITE,
+        # The get's bytes arrived, but too late, or not as they were stored.
         LEASE_EXPIRED,
+        OBJECT_HAS_LEASE,
+        CHECKSUM_MISMATCH,
+        # The master, before the transfer or after it.
+        OBJECT_NOT_FOUND,
+        UNAVAILABLE_IN_CURRENT_STATUS,
         RPC_FAIL,
         RPC_TIMEOUT,
     }
 )
+
+
+# The owner could not read the objects from its disk, so nothing was posted. A call
+# that also ran out the batch wait may have posted something else.
+_FAILED_BEFORE_POSTING = frozenset({FILE_OPEN_FAIL, FILE_READ_FAIL})
 
 
 def describe(rc: int) -> str:
@@ -109,36 +183,19 @@ def describe(rc: int) -> str:
     return f"{name}({rc})" if name is not None else f"rc={rc}"
 
 
-def buffer_settled(rc: int, call_seconds: float) -> bool:
-    """Whether no NIC access can still reach a buffer whose key returned ``rc``.
-
-    ``call_seconds`` is how long the call that returned it took (see
-    :class:`CallClock`). Mooncake leaves RDMA work behind a key only when its
-    batch wait gives up, :data:`BATCH_WAIT_S` after posting it, so every result
-    of a shorter call is settled. From a longer one, a success and the failures
-    that leave no transfer behind are; TRANSFER_FAIL and any code this module
-    does not know are not.
-    """
-    rc = int(rc)
-    return call_seconds < BATCH_WAIT_S or rc >= 0 or rc in _SETTLED_FAILURES
+def _ended(rc: int) -> bool:
+    """Whether ``rc`` alone proves that the key's transfer is over."""
+    return int(rc) >= 0 or int(rc) in _SETTLED_FAILURES
 
 
-class CallClock:
-    """Times one Store call at least as long as Mooncake's batch wait counts it.
-
-    Mooncake times that wait on the wall clock, which a clock step moves: the
-    longer of the monotonic and the wall-clock span never comes out shorter.
-    """
-
-    __slots__ = ("_monotonic", "_wall")
-
-    def __init__(self) -> None:
-        self._monotonic = time.monotonic()
-        self._wall = time.time()
-
-    def seconds(self) -> float:
-        """Seconds since the clock was made."""
-        return max(time.monotonic() - self._monotonic, time.time() - self._wall)
+def _put_wait_s(protocol: str) -> float:
+    """How long a failed put may have taken with nothing of it left to land."""
+    if protocol != "tcp":
+        return BATCH_WAIT_S
+    return min(
+        mooncake_setting("MC_TCP_PROGRESS_TIMEOUT_SEC", _TCP_STALL_S),
+        mooncake_setting("MC_TCP_STATUS_TIMEOUT_SEC", _TCP_STALL_S),
+    )
 
 
 def _new_distributed_store() -> Any:
@@ -184,9 +241,14 @@ class MooncakeStoreClient:
         protocol: str,
         rdma_devices: str,
         metrics_port: int | None = None,
+        put_release_s: float = PUT_RELEASE_S,
     ) -> None:
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
+        self.one_round_bytes = one_round_bytes(protocol)
+        self._owners_use_disk = False  # until a replica says so
+        self.put_wait_s = _put_wait_s(protocol)
+        self.put_release_s = put_release_s
         self._calls = CallStats()
         store = _new_distributed_store()
         # Positional: pybind requires all seven. global_segment_size=0 mounts
@@ -342,6 +404,104 @@ class MooncakeStoreClient:
         read = sum(code for code in codes if code > 0)
         self._count("get", keys, read, codes, failed=lambda code: code < 0)
         return codes
+
+    def buffer_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
+        """Whether no NIC access can still reach a buffer whose key returned ``rc``.
+
+        ``call_seconds`` is how long the call that returned it took (see
+        :class:`CallClock`), ``nbytes`` the bytes asked for, or for a get what
+        :meth:`submission_bytes` says. Mooncake leaves RDMA
+        work behind a key in two cases: its batch wait gives up,
+        :data:`BATCH_WAIT_S` after posting it, or a submission fails after
+        posting part of it, which returns at once but takes more than
+        ``one_round_bytes``. Any other result is settled. In those two cases a
+        success and the ``_SETTLED_FAILURES`` are; TRANSFER_FAIL and any code
+        this module does not know are not, since a transfer that did end in
+        failure, as one to a dead owner, returns the same.
+        """
+        return _ended(rc) or (
+            call_seconds < BATCH_WAIT_S
+            and (nbytes <= self.one_round_bytes or int(rc) in _FAILED_BEFORE_POSTING)
+        )
+
+    def put_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
+        """Whether a put that returned ``rc`` can no longer write its owner.
+
+        As :meth:`buffer_settled` over RDMA. Over TCP Mooncake fails a stalled
+        put after ``put_wait_s`` and closes the socket. Its buffer is no longer
+        read, but the kernel still delivers what it had copied, and the owner
+        writes that to memory the Store has since given to another key. A put
+        that fails sooner got no connection, or the owner refused or reset it.
+        One whose bytes arrived may have written another key's memory if the
+        master refused its end after ``put_release_s``.
+        """
+        return self.buffer_settled(rc, call_seconds, nbytes) and (
+            int(rc) >= 0
+            or call_seconds < (self.put_release_s if _ended(rc) else self.put_wait_s)
+        )
+
+    def submission_bytes(self, keys: list[str], codes: list[int], nbytes: int) -> int:
+        """The most a submission of a get that returned ``codes`` can have held.
+
+        An object in an owner's memory is a submission of its own, of
+        ``nbytes``. All the keys an owner holds only on its disk are one, which
+        fails as a whole: then it is the bytes of every key that failed, in the
+        whole slices each key is posted in. Which it was makes a difference
+        only when those pass ``one_round_bytes`` and one key does not, and only
+        then is the master asked. One disk replica among them says "disk", and
+        that this Store's owners have one. From then on a key the master does
+        not list counts as on disk too; before, it is one whose owner died, if
+        the master says that it is gone. Without an answer it may be on disk.
+
+        The answer does not say which replica the get read. A key in memory with
+        a copy on disk, which Mooncake makes of every object by default where
+        owners have one, is judged as read from disk. And the answer is later: a
+        key that lost its disk replica in between is not.
+        """
+        failed = [
+            key
+            for key, rc in zip(keys, codes)
+            if not _ended(rc) and int(rc) not in _FAILED_BEFORE_POSTING
+        ]
+        together = sliced_bytes(nbytes) * len(failed)
+        if not nbytes <= self.one_round_bytes < together:
+            return nbytes
+        try:
+            replicas = self._store.batch_get_replica_desc(failed)
+        except Exception:
+            logger.warning(
+                "Mooncake Store: the master did not say where %d chunks of a "
+                "failed get are",
+                len(failed),
+                exc_info=True,
+            )
+            replicas = {}
+        on_disk = any(
+            not replica.is_memory_replica()
+            for key in failed
+            for replica in replicas.get(key) or ()
+        )
+        self._owners_use_disk = self._owners_use_disk or on_disk
+        unlisted = [key for key in failed if not replicas.get(key)]
+        if on_disk or (
+            unlisted and (self._owners_use_disk or not self._are_gone(unlisted))
+        ):
+            return together
+        return nbytes
+
+    def _are_gone(self, keys: list[str]) -> bool:
+        """Whether the master answers that it holds none of ``keys``. The replica
+        query leaves a key out for that and for a query that failed."""
+        try:
+            return not any(self.exists(keys))
+        except Exception:
+            logger.warning(
+                "Mooncake Store: the master did not say whether %d chunks of a "
+                "failed get are gone",
+                len(keys),
+                exc_info=True,
+            )
+            return False
 
     def put_marker(self, key: str, nbytes: int, *, replicas: int) -> int:
         """Create ``key`` as a hard-pinned object nothing writes; 0 or a negative code.
