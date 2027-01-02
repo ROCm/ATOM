@@ -5,7 +5,9 @@
 extension's launch runs (`eplb.own_expert_launch`), CPU: a plan, the refusals,
 and four ranks that serve while the experts move."""
 
+import gc
 import sys
+import weakref
 from datetime import timedelta
 from functools import partial
 from types import ModuleType, SimpleNamespace
@@ -35,6 +37,7 @@ class _Layer(torch.nn.Module):
     use_ep, gathers_dp_rows, num_redundant_experts = True, True, 0
     global_num_experts, top_k, ep_size = NUM_EXPERTS, TOP_K, NUM_RANKS
     moe_parallel_config = SimpleNamespace(local_ep_size=RANKS_PER_NODE)
+    expert_layout = SimpleNamespace(shared_is_routed=False)
 
     def __init__(self, layer_id, ep_rank, tile_rows, device="cpu"):
         super().__init__()
@@ -80,11 +83,15 @@ def _config(ranks_per_node=RANKS_PER_NODE, **eplb_config):
     "tile_rows, nodes_alike, moved",
     [(32, True, 8), (8, True, 4), (3, True, 0), (None, True, 0), (32, False, 0)],
 )
-def test_a_plan_evens_out_the_tiles_inside_each_node(tile_rows, nodes_alike, moved):
+@pytest.mark.parametrize("num_shared", [0, 1])
+def test_a_plan_evens_out_the_tiles_inside_each_node(
+    tile_rows, nodes_alike, moved, num_shared
+):
     """Six experts of three rows a step against one of 18: two swaps a node even
     out tiles of 32 rows, one swap tiles of 8. With tiles of 3 a swap would gain
     next to nothing, and the rows alone are even. Nor does an expert leave a node
-    whose two ranks have six experts each for one whose ranks have one."""
+    whose two ranks have six experts each for one whose ranks have one. A shared
+    expert that is routed is one of a row's three routes."""
     picks = PICKS if nodes_alike else PICKS.view(2, 2, SLOTS).transpose(0, 1).flatten()
     live = eplb.ExpertLocationMetadata.from_trivial(
         num_layers=1, num_logical_experts=NUM_EXPERTS, ep_size=NUM_RANKS, ep_rank=0
@@ -93,6 +100,10 @@ def test_a_plan_evens_out_the_tiles_inside_each_node(tile_rows, nodes_alike, mov
     monitor.set_load_group(SimpleNamespace(world_size=1))
     monitor.initialize_for_metadata(live)
     layers = {0: _Layer(0, 0, tile_rows)}
+    layers[0].top_k = TOP_K - num_shared
+    layers[0].expert_layout = SimpleNamespace(
+        shared_is_routed=num_shared > 0, num_fused_shared_experts=num_shared
+    )
     context = eplb.PlanContext(live, layers, num_nodes=1, dp_size=NUM_RANKS)
     policy = eplb.make_placement_policy("node_swap")
     assert policy.plan(monitor, context) is None  # no load yet
@@ -119,6 +130,15 @@ def test_a_deployment_it_cannot_place_is_refused(monkeypatch, key, value):
     policy = eplb.make_placement_policy("node_swap")
     with _config(given.pop("local")), pytest.raises(RuntimeError, match="'node_swap'"):
         policy.check_deployment(**given)
+
+
+def test_a_registered_layer_is_freed_with_its_model():
+    layer = _Layer(0, 0, tile_rows=None)
+    eplb.own_expert_launch(layer)
+    gone = weakref.ref(layer)
+    del layer
+    gc.collect()
+    assert gone() is None
 
 
 @pytest.mark.parametrize("policy", ["naive", "biased", "swap"])

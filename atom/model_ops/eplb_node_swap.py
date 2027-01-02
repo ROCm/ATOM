@@ -109,8 +109,11 @@ class NodeSwapPolicy(PlacementPolicy):
         # and every rank must commit the same placement.
         for layer_id in layer_ids[live.ep_rank :: live.ep_size]:
             layer, picks = ctx.moe_layers[layer_id], load[layer_id]
+            routes, layout = layer.top_k, layer.expert_layout
+            if layout.shared_is_routed:  # routes of every row, in `picks` too
+                routes += layout.num_fused_shared_experts
             # The group's rows in a forward, on average over the window.
-            num_rows = picks.sum() / layer.top_k / monitor.num_passes
+            num_rows = picks.sum() / routes / monitor.num_passes
             tile_rows = layer.quant_method.decode_m_tile(
                 round(num_rows / ctx.dp_size), dp_size=ctx.dp_size
             )
@@ -118,7 +121,7 @@ class NodeSwapPolicy(PlacementPolicy):
                 np.zeros(len(picks)),  # no term for prefill rows
                 picks,
                 num_rows,
-                layer.top_k,
+                routes,
                 live.ep_size,
                 tile_rows,
             )
