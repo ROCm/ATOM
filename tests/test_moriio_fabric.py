@@ -271,6 +271,18 @@ class FabricPrimitivesAndConfigTest(unittest.TestCase):
                     make_config(prod_kv, **{bad_field: 2})
                 )
 
+        # RDMA: pipeline stages alone are refused, for every model.
+        rdma = {"kv_connector": "moriio", "kv_role": "kv_producer"}
+        multi_rdma = {"kv_connector": "multi", "connectors": [rdma]}
+        KVConnectorFactory.validate_config(
+            make_config(rdma, prefill_context_parallel_size=2)
+        )
+        for cfg in (rdma, multi_rdma):
+            with self.assertRaisesRegex(ValueError, "pipeline_parallel_size=1, got 2"):
+                KVConnectorFactory.validate_config(
+                    make_config(cfg, pipeline_parallel_size=2)
+                )
+
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ATOM_MORIIO_MODE", None)
             for bad_kv in (
@@ -535,7 +547,10 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             (t, h, p)
         )
         wrapper.write_remote_data_status.side_effect = (
-            lambda szs, lo, ro, s: conn.writes.append((s, lo, ro, szs)) or ok_status
+            lambda szs, lo, ro, s: conn.writes.append(
+                (s, *(c.tolist() for c in (lo, ro, szs) if c.format == "l"))
+            )
+            or ok_status
         )
         # Local pool has 8 blocks; peer has 16 (distinct totals catch region swaps).
         conn._page_regions = [
@@ -566,6 +581,10 @@ class FabricBatchAndSlotTest(unittest.TestCase):
         return conn, remote_regions, remote_offsets
 
     @staticmethod
+    def page_batch(*args, **kwargs):
+        return tuple(c.tolist() for c in fabric.build_page_batch(*args, **kwargs))
+
+    @staticmethod
     def recv_meta(local, remote, **extra):
         return SimpleNamespace(
             **{
@@ -588,7 +607,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
 
     def test_fabric_batch_dedup_bounds_and_length_check(self):
         conn, remote, offsets = self.make_conn(producer=True)
-        call = lambda lb, rb, **kw: fabric.build_page_batch(
+        call = lambda lb, rb, **kw: self.page_batch(
             conn._page_regions, remote, conn._page_offsets, offsets, lb, rb, **kw
         )
         self.assertEqual(
@@ -635,7 +654,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
     def test_state_slot_batch_push_scalar_oracle_and_refusals(self):
         conn, remote, offsets = self.make_conn(producer=True, with_slot=True)
         self.assertEqual(
-            fabric.build_page_batch(
+            self.page_batch(
                 conn._page_regions,
                 remote,
                 conn._page_offsets,
@@ -660,7 +679,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
         conn._page_offsets.append(2400)
         offsets2 = [*offsets, 9400]
         for lb_ids, rb_ids in (([2, 3, 4, 7, 0, 1], [5, 6, 7, 0, 12, 13]), ([], [])):
-            got = fabric.build_page_batch(
+            got = self.page_batch(
                 conn._page_regions,
                 remote,
                 conn._page_offsets,
