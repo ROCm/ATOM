@@ -86,7 +86,9 @@ def minimax_config(
         tensor_parallel_size=1,
         decode_context_parallel_size=1,
         pipeline_parallel_size=pp_size,
-        parallel_config=SimpleNamespace(pipeline_parallel_rank=pp_rank),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_rank=pp_rank, server_instance_id="abc123"
+        ),
         kv_cache_block_size=block_size,
         dcp_config=SimpleNamespace(interleave_size=1),
         kv_transfer_config={
@@ -1139,14 +1141,15 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
         writer.send(message)
     sp._follow_stage(c, reader)
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", ",".join(map(str, h.partition)))
-    release = msgpack.dumps({"transfer_id": "xfer-a", "consumer_tp_size": 4})
+    answered_id = "xfer-a@abc123"  # `minimax_config`'s server
+    release = msgpack.dumps({"transfer_id": answered_id, "consumer_tp_size": 4})
     context = zmq.Context()
     decode = context.socket(zmq.DEALER)
     decode.setsockopt(zmq.LINGER, 0)
     decode.setsockopt(zmq.RCVTIMEO, 30_000)
     decode.connect(f"tcp://127.0.0.1:{state['_side_channel_port']}")
     try:
-        request = dict(h.req, src_block_ids=list(SRC))
+        request = dict(h.req, src_block_ids=list(SRC), transfer_id=answered_id)
         decode.send_multipart([mc.MSG_WRITE_REQUEST, msgpack.dumps(request)])
         wait_until(lambda: write_dones, "the write-done")
         landed = write_dones[0]["landed_slots"]

@@ -53,7 +53,9 @@ from atom.kv_transfer.disaggregation.types import (
     ReqId,
     ReqMeta,
     TransferId,
+    answered_transfer_id,
     produced_no_handoff,
+    read_transfer_id,
 )
 from atom.kv_transfer.disaggregation.utils import (
     MAX_RDMA_CHUNK_BYTES,
@@ -249,20 +251,26 @@ class MoRIIOConnector(KVConnectorBase):
         self._handshake_lock = threading.RLock()
         self._handshake_timeout_s = envs.ATOM_MORIIO_HANDSHAKE_TIMEOUT_S
         self._remote_agents: dict[EngineId, set[str]] = {}
-        # Read mode: the handshake with each producer DP rank, and the requests
-        # waiting on one with their deadlines.
-        self._read_handshakes: dict[EngineId, Future[set[str]]] = {}
+        # Read mode: the handshake with each producer DP rank and the server it was
+        # begun for, and the requests waiting on one with their deadlines.
+        self._read_handshakes: dict[EngineId, tuple[str, Future[set[str]]]] = {}
         self._awaiting_handshake: dict[ReqId, tuple[float, ReqMeta]] = {}
+        # Those whose handshake ended, whether it was begun for the server that
+        # answered them, and its error.
         self._ready_requests: queue.Queue[
-            tuple[ReqId, ReqMeta, BaseException | None]
+            tuple[ReqId, ReqMeta, bool, BaseException | None]
         ] = queue.Queue()
+        # The server each peer was at our last handshake with it ("" for one of an
+        # older version), and those that a later handshake found replaced.
+        self._peer_servers: dict[EngineId, str] = {}
+        self._replaced_servers: set[str] = set()
         # MoRIIO is not guaranteed to be thread-safe, limit to 1 worker.
         self._handshake_executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="atom-moriio-handshake-initiator",
         )
-        # Sessions of peers dropped after a failed transfer; kept alive for
-        # transfers still posted on them.
+        # Sessions `_forget_peer_sessions` took off a dropped peer or one we shook
+        # hands with again; kept alive for transfers still posted on them.
         self._retired_sessions: list[Any] = []
 
         # In-flight receive transfers
@@ -289,9 +297,10 @@ class MoRIIOConnector(KVConnectorBase):
         # status to poll, so get_finished has to report them from here.
         self._failed_before_read: set[ReqId] = set()
 
-        # Serial WRITE mode, producer side. The listener thread only queues
-        # requests; the worker thread, which owns every RDMA call, drains them,
-        # waits out each consumer's handshake, and tracks the writes in flight.
+        # Serial WRITE mode, producer side. The listener thread refuses requests
+        # this producer did not answer and queues the others; the worker thread,
+        # which owns every RDMA call, drains them, waits out each consumer's
+        # handshake, and tracks the writes in flight.
         self._write_requests: queue.Queue[dict[str, Any]] = queue.Queue()
         self._pending_writes: list[tuple[dict[str, Any], float]] = []
         self._write_handshakes: dict[EngineId, Future[set[str]]] = {}
@@ -317,6 +326,7 @@ class MoRIIOConnector(KVConnectorBase):
         # _finish_write, so swapped out under the lock.
         self.done_sending: set[int] = set()
         self._done_sending_lock = threading.Lock()
+        self._server_id = config.parallel_config.server_instance_id
 
         # Transfer ID mapping (worker side)
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
@@ -475,6 +485,7 @@ class MoRIIOConnector(KVConnectorBase):
             state_descs={n: d for n, (d, _, _) in state.items()} or None,
             state_slot_bytes={n: b for n, (_, b, _) in state.items()} or None,
             num_state_slots=self._num_state_slots,
+            server_id=self._server_id,
         )
         self._start_handshake_listener(metadata)
 
@@ -549,6 +560,7 @@ class MoRIIOConnector(KVConnectorBase):
             engine_id=self.engine_id,
             agent_metadata=self.moriio_wrapper.get_agent_metadata(),
             region_layout=json.dumps([r.layout() for r in regions]),
+            server_id=self._server_id,
         )
 
     def _remote_regions(
@@ -763,8 +775,15 @@ class MoRIIOConnector(KVConnectorBase):
             peer = self._engine_name_with_dp(
                 remote_engine_id, int(meta.remote_dp_rank or 0)
             )
+            _, server_id = read_transfer_id(meta.transfer_id)
             with self._handshake_lock:
                 known = peer in self._remote_agents
+            other = known and not self._is_server(peer, server_id)
+            if other and server_id not in self._replaced_servers:
+                # The answer or our handshake is from before a restart, and no later
+                # handshake has shown that it is the answer: ask.
+                self._forget_peer(peer)
+                known = False
             if known:
                 self._issue_read_for_req(req_id, meta)
                 continue
@@ -818,13 +837,14 @@ class MoRIIOConnector(KVConnectorBase):
         """Issue the reads whose handshake finished; fail those that cannot start."""
         while True:
             try:
-                req_id, meta, error = self._ready_requests.get_nowait()
+                req_id, meta, own, error = self._ready_requests.get_nowait()
             except queue.Empty:
                 break
             # Gone if it already timed out below.
-            if self._awaiting_handshake.pop(req_id, None) is None:
+            waiting = self._awaiting_handshake.pop(req_id, None)
+            if waiting is None:
                 continue
-            if error is not None:
+            if own and error is not None:
                 logger.error(
                     "req %s: handshake with %s failed (%s); failing it",
                     req_id,
@@ -832,6 +852,22 @@ class MoRIIOConnector(KVConnectorBase):
                     error,
                 )
                 self._fail_before_transfer(req_id, meta)
+                continue
+            peer = self._engine_name_with_dp(meta.remote_engine_id, meta.remote_dp_rank)
+            _, server_id = read_transfer_id(meta.transfer_id)
+            with self._handshake_lock:
+                # One begun for another server says nothing of this request's, unless
+                # it found that one or that one is known to be gone.
+                known = peer in self._remote_agents and (
+                    own
+                    or self._is_server(peer, server_id)
+                    or server_id in self._replaced_servers
+                )
+            if not known:
+                # Also if a request another prefill answered dropped it since: wait
+                # for the next one, no longer than before.
+                self._awaiting_handshake[req_id] = waiting
+                self._initiate_background_handshake(req_id, meta.remote_engine_id, meta)
                 continue
             self._issue_read_for_req(req_id, meta)
 
@@ -858,6 +894,22 @@ class MoRIIOConnector(KVConnectorBase):
         if self._rejects_transfer_subset(req_id, meta):
             self._fail_before_transfer(req_id, meta)
             return
+        peer = self._engine_name_with_dp(meta.remote_engine_id, meta.remote_dp_rank)
+        _, server_id = read_transfer_id(meta.transfer_id)
+        # A handshake that ends meanwhile, on its own thread, publishes under this
+        # lock too: the server asked about here is the one read from.
+        with self._handshake_lock:
+            if self._is_server(peer, server_id):
+                self._post_read(req_id, meta)
+                return
+        logger.error(
+            "req %s: the server now at %s is not the one that answered it; failing it",
+            req_id,
+            meta.remote_engine_id,
+        )
+        self._fail_before_transfer(req_id, meta)
+
+    def _post_read(self, req_id: str, meta: ReqMeta) -> None:
         try:
             self._read_blocks(
                 request_id=req_id,
@@ -880,6 +932,14 @@ class MoRIIOConnector(KVConnectorBase):
                     posted.append(_POST_FAILED)
             if not posted:
                 self._fail_before_transfer(req_id, meta)
+
+    def _is_server(self, peer: EngineId, server_id: str) -> bool:
+        """Whether ``peer`` was ``server_id`` at our last handshake with it. Not when
+        that was dropped (`_forget_peer`) just as it ended, before its agent was
+        noted. A prefill cannot refuse a read; one over a handshake of before its
+        restart fails by itself, as its connection ended with that prefill."""
+        known = self.remote_moriio_metadata.get(peer)
+        return known is not None and known.server_id == server_id
 
     def _fail_before_transfer(self, req_id: ReqId, meta: ReqMeta) -> None:
         """Fail a receive that moved nothing, and let the producer release it."""
@@ -1044,6 +1104,7 @@ class MoRIIOConnector(KVConnectorBase):
         request = {
             "transfer_id": self.request_id_to_transfer_id.get(req_id, meta.transfer_id),
             "decode_req_id": req_id,
+            "decode_server_id": self._server_id,
             "decode_host": self.local_ip,
             "decode_handshake_port": self.base_handshake_port,
             "decode_dp_rank": self.dp_rank,
@@ -1718,8 +1779,7 @@ class MoRIIOConnector(KVConnectorBase):
                 request = self._write_requests.get_nowait()
             except queue.Empty:
                 break
-            if self._is_valid_write_request(request):
-                self._accept_write_request(request)
+            self._accept_write_request(request)
         self._forget_finished_writes()
 
         waiting: list[tuple[dict[str, Any], float]] = []
@@ -1795,6 +1855,26 @@ class MoRIIOConnector(KVConnectorBase):
             else:
                 self._finish_write(request, ok=True)
 
+    def _queue_write_request(self, request: Any) -> None:
+        """Queue a push for the worker thread, which owns the RDMA engine, or
+        refuse it if this prefill did not answer it. Runs on the listener thread: a
+        prefill that holds no source and has no request to run does not poll its
+        workers."""
+        if not self._is_valid_write_request(request):
+            return
+        transfer_id, server_id = read_transfer_id(request["transfer_id"])
+        if server_id != self._server_id:
+            logger.error(
+                "transfer %s was answered by another prefill than this one (%s); "
+                "failing the push",
+                request["transfer_id"],
+                self._server_id,
+            )
+            self._report_write(request, ok=False)
+            return
+        request["transfer_id"] = transfer_id
+        self._write_requests.put(request)
+
     def _accept_write_request(self, request: dict[str, Any]) -> None:
         """Queue a push, unless it is a second ask for the same transfer."""
         transfer_id = int(request["transfer_id"])
@@ -1831,13 +1911,13 @@ class MoRIIOConnector(KVConnectorBase):
     def _is_valid_write_request(request: Any) -> bool:
         """Whether a WRITE_REQ has every field the push and its report need.
 
-        Checked on dequeue because the fields are indexed and cast on the
-        worker thread, where one bad request would take down the rank. A
+        Checked before it is queued because the fields are indexed and cast on
+        the worker thread, where one bad request would take down the rank. A
         malformed one names nothing that could be released or answered, so it
         is dropped.
         """
         try:
-            int(request["transfer_id"])
+            int(read_transfer_id(request["transfer_id"])[0])
             int(request["decode_handshake_port"])
             int(request.get("decode_dp_rank", 0))
             int(request.get("decode_tp_size") or 0)
@@ -1908,6 +1988,7 @@ class MoRIIOConnector(KVConnectorBase):
     ) -> dict[str, Any]:
         report: dict[str, Any] = {
             "decode_req_id": request["decode_req_id"],
+            "decode_server_id": request.get("decode_server_id"),
             "ok": ok,
         }
         if ok and "state_digest" in request:
@@ -1925,6 +2006,10 @@ class MoRIIOConnector(KVConnectorBase):
         # reason to come back for these blocks.
         with self._done_sending_lock:
             self.done_sending.add(transfer_id)
+        self._report_write(request, ok)
+
+    def _report_write(self, request: dict[str, Any], ok: bool) -> None:
+        """Tell the consumer how the push went."""
         port = int(request["decode_handshake_port"]) + get_port_offset(
             int(request.get("decode_dp_rank", 0)),
             self.tp_rank,
@@ -1939,7 +2024,8 @@ class MoRIIOConnector(KVConnectorBase):
             )
         except Exception:
             logger.exception(
-                "transfer %s: could not report the push to the consumer", transfer_id
+                "transfer %s: could not report the push to the consumer",
+                request["transfer_id"],
             )
 
     def _collect_write_reports(
@@ -2018,7 +2104,8 @@ class MoRIIOConnector(KVConnectorBase):
         Handles four message types:
         - ``GET_META_MSG``: Responds with engine + per-layer KV cache metadata.
         - ``POP_DONE_RECV``: Records that the consumer finished reading the request.
-        - ``WRITE_REQ`` (producer): queues a consumer's request for a push.
+        - ``WRITE_REQ`` (producer): queues a consumer's request for a push, or
+          refuses it.
         - ``WRITE_DONE`` (consumer): records the producer's report on a push.
         """
         encoder = msgspec.msgpack.Encoder()
@@ -2045,9 +2132,17 @@ class MoRIIOConnector(KVConnectorBase):
                 elif msg == MoRIIOConstants.POP_DONE_RECV:
                     if len(parts) < 3:
                         raise ValueError("POP_DONE_RECV missing request ID")
-                    req_id = int(parts[2])
+                    req_id, server_id = read_transfer_id(parts[2].decode())
+                    if server_id != self._server_id:
+                        logger.warning(
+                            "Ignoring the release of transfer %s: another prefill "
+                            "than this one (%s) answered it",
+                            parts[2].decode(),
+                            self._server_id,
+                        )
+                        continue
                     with self._done_sending_lock:
-                        self.done_sending.add(req_id)
+                        self.done_sending.add(int(req_id))
                     logger.debug(
                         "Handshake listener: consumer finished reading req %d", req_id
                     )
@@ -2055,9 +2150,8 @@ class MoRIIOConnector(KVConnectorBase):
                 # A bad write frame is logged and dropped rather than raised:
                 # this thread also serves every other peer's handshake.
                 elif msg == MoRIIOConstants.WRITE_REQ:
-                    # Only queued; the worker thread owns the RDMA engine.
                     try:
-                        self._write_requests.put(msgpack.loads(parts[2]))
+                        self._queue_write_request(msgpack.loads(parts[2]))
                     except Exception:
                         logger.exception("Dropping undecodable WRITE_REQ")
 
@@ -2065,8 +2159,18 @@ class MoRIIOConnector(KVConnectorBase):
                     try:
                         report = msgpack.loads(parts[2])
                         req_id, ok = report["decode_req_id"], bool(report["ok"])
+                        # None from a producer of an older version.
+                        asked_by = report.get("decode_server_id")
                     except Exception:
                         logger.exception("Dropping undecodable WRITE_DONE")
+                        continue
+                    if asked_by not in (None, self._server_id):
+                        logger.warning(
+                            "Ignoring the report on req %s: another decode than this "
+                            "one (%s) asked for the push",
+                            req_id,
+                            self._server_id,
+                        )
                         continue
                     with self._write_reports_lock:
                         self._write_reports[req_id] = ok
@@ -2164,10 +2268,16 @@ class MoRIIOConnector(KVConnectorBase):
                 raise ValueError(f"unexpected frame! {received_frame = }")
             buf = received_frame[1]
             with self._handshake_lock:
+                # Built on what the peer had registered before.
+                self._forget_peer_sessions(expected_engine_id)
                 self.layer_name_to_remote_kv_cache_metadata[expected_engine_id] = (
                     msgpack.loads(buf)
                 )
                 self.remote_moriio_metadata[expected_engine_id] = metadata
+                before = self._peer_servers.get(expected_engine_id)
+                if before and before != metadata.server_id:
+                    self._replaced_servers.add(before)
+                self._peer_servers[expected_engine_id] = metadata.server_id
             setup_agent_time = time.perf_counter()
             logger.debug(
                 "MoRIIO handshake: add agent took: %s",
@@ -2182,7 +2292,8 @@ class MoRIIOConnector(KVConnectorBase):
         """Queue the request for its reads once its producer rank is handshaken.
 
         Requests for a rank whose handshake is already running share it. The
-        outcome goes on ``_ready_requests`` for ``get_finished``.
+        outcome goes on ``_ready_requests`` for ``get_finished``, which begins
+        another for a request whose producer restarted since this one was begun.
         """
         logger.debug(
             "Initiating background handshake for req %s -> %s",
@@ -2192,13 +2303,14 @@ class MoRIIOConnector(KVConnectorBase):
         peer = self._engine_name_with_dp(
             remote_engine_id, int(meta.remote_dp_rank or 0)
         )
-        future = self._read_handshakes.get(peer)
+        _, server_id = read_transfer_id(meta.transfer_id)
+        begun_for, future = self._read_handshakes.get(peer, ("", None))
         if future is None or future.done():
             self._start_read_handshakes(remote_engine_id, meta)
-            future = self._read_handshakes[peer]
+            begun_for, future = self._read_handshakes[peer]
 
-        def _on_done(f: Future[set[str]], entry=(req_id, meta)):
-            self._ready_requests.put((*entry, f.exception()))
+        def _on_done(f: Future[set[str]], own=begun_for == server_id):
+            self._ready_requests.put((req_id, meta, own, f.exception()))
 
         future.add_done_callback(_on_done)
 
@@ -2208,11 +2320,12 @@ class MoRIIOConnector(KVConnectorBase):
         port = int(meta.remote_handshake_port)
         tp_size = int(meta.tp_size)
         wanted = int(meta.remote_dp_rank or 0)
+        _, server_id = read_transfer_id(meta.transfer_id)
 
         # In dp(prefill)<->dp(decode) communication, all-to-all handshake is required.
         for cur_dp_rank in range(max(int(meta.remote_dp_size), wanted + 1)):
             dp_engine_id = self._engine_name_with_dp(remote_engine_id, cur_dp_rank)
-            running = self._read_handshakes.get(dp_engine_id)
+            _, running = self._read_handshakes.get(dp_engine_id, ("", None))
             if running is not None and not running.done():
                 continue
             if cur_dp_rank != wanted:
@@ -2231,7 +2344,7 @@ class MoRIIOConnector(KVConnectorBase):
                         logger.exception("Handshake with %s failed", eid)
 
             future.add_done_callback(_on_single_done)
-            self._read_handshakes[dp_engine_id] = future
+            self._read_handshakes[dp_engine_id] = (server_id, future)
 
     def _pop_done_transfers(self) -> tuple[set[str], set[str]]:
         """Return the (done, failed) receive request IDs.
@@ -2294,7 +2407,7 @@ class MoRIIOConnector(KVConnectorBase):
             self._retired_sessions.append(state_sessions)
 
     def _forget_peer(self, engine_id: EngineId) -> None:
-        """Drop a peer's cached handshake after a failed transfer to it.
+        """Drop a peer's cached handshake: a transfer to it failed, or it restarted.
 
         The next request handshakes again, so a peer that restarted on the
         same host and port is used with its new memory registrations.
@@ -2305,10 +2418,7 @@ class MoRIIOConnector(KVConnectorBase):
             self._forget_peer_sessions(engine_id)
             self.remote_moriio_metadata.pop(engine_id, None)
             self.layer_name_to_remote_kv_cache_metadata.pop(engine_id, None)
-        logger.warning(
-            "Dropped the cached handshake with %s after a failed transfer",
-            engine_id,
-        )
+        logger.warning("Dropped the cached handshake with %s", engine_id)
 
     def get_finished(self) -> KVConnectorOutput:
         """Return the finished sending, receiving, and failed request IDs.
@@ -2403,6 +2513,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.dp_size = config.parallel_config.data_parallel_size
         self.dp_rank = config.parallel_config.data_parallel_rank
         self.host_ip = get_ip()
+        self._server_id = config.parallel_config.server_instance_id
         self.block_size = config.kv_cache_block_size
         self.dcp_size = config.decode_context_parallel_size
         # Tokens one block-table entry covers: the unit of a kept prefix.
@@ -2614,7 +2725,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             "dcp_size": self.dcp_size,
             "tp_size": self.tp_size,
             "dp_rank": self.dp_rank,
-            "transfer_id": seq.id,
+            "transfer_id": answered_transfer_id(seq.id, self._server_id),
             "first_token_id": first_token_id,
             "draft_token_ids": draft_token_ids,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),

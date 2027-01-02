@@ -88,7 +88,9 @@ def _make_scheduler_connector(
         kv_transfer_config={"kv_role": "kv_producer" if is_producer else "kv_consumer"},
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
-        parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, data_parallel_rank=0, server_instance_id=""
+        ),
         kv_cache_block_size=4,
         decode_context_parallel_size=1,
         num_kvcache_blocks=num_kvcache_blocks,
@@ -231,7 +233,9 @@ def test_connector_channel_uses_configured_handshake_port(monkeypatch):
         kv_transfer_config={"kv_role": "kv_producer", "handshake_port": 31520},
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
-        parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, data_parallel_rank=0, server_instance_id=""
+        ),
         kv_cache_block_size=4,
         decode_context_parallel_size=1,
         num_kvcache_blocks=100,

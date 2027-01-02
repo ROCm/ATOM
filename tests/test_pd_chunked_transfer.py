@@ -671,7 +671,9 @@ def scheduler_connector(
             },
             tensor_parallel_size=1,
             pipeline_parallel_size=pp_size,
-            parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+            parallel_config=SimpleNamespace(
+                data_parallel_size=1, data_parallel_rank=0, server_instance_id=""
+            ),
             kv_cache_block_size=4,
             decode_context_parallel_size=dcp_size,
             # Sized like an engine's pool: with ATOM_PD_EARLY_HANDOFF on, a
@@ -2542,7 +2544,9 @@ def test_a_preempted_producer_request_rejected_on_readmission_hands_nothing_off(
             kv_transfer_config={"kv_role": "kv_producer"},
             tensor_parallel_size=1,
             pipeline_parallel_size=1,
-            parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+            parallel_config=SimpleNamespace(
+                data_parallel_size=1, data_parallel_rank=0, server_instance_id=""
+            ),
             kv_cache_block_size=4,
             decode_context_parallel_size=1,
             num_kvcache_blocks=100,  # early handoff, when on, sizes its rule

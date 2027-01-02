@@ -61,6 +61,7 @@ def _mooncake(is_producer=True):
     return _build(
         MooncakeConnectorScheduler,
         is_producer,
+        _server_id="abc123",
         block_size=16,
         dcp_size=1,
         hash_block_size=16,
@@ -78,6 +79,7 @@ def _moriio(is_producer=True):
         block_size=16,
         dcp_size=1,
         _push_keeps_prefix=False,
+        _server_id="abc123",
     )
 
 

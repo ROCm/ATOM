@@ -94,7 +94,7 @@ def make_config(kv_transfer_config: dict, **overrides) -> SimpleNamespace:
             "sequence_parallel_size": 1,
             "tensor_parallel_size": 8,
             "parallel_config": SimpleNamespace(
-                data_parallel_size=1, data_parallel_rank=0
+                data_parallel_size=1, data_parallel_rank=0, server_instance_id=""
             ),
             "state_transfer_slots": 0,
             "hf_config": SimpleNamespace(architectures=None),

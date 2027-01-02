@@ -323,7 +323,7 @@ def scheduler(*, slots: int = 8, role: str = "kv_producer"):
         kv_transfer_config={"kv_role": role},
         tensor_parallel_size=8,
         parallel_config=types.SimpleNamespace(
-            data_parallel_size=1, data_parallel_rank=0
+            data_parallel_size=1, data_parallel_rank=0, server_instance_id=""
         ),
         state_transfer_slots=slots,
         kv_cache_block_size=16,
@@ -438,7 +438,7 @@ def producer(*, live: int = 4, transfer: int = 2):
     conn._write_blocks = write_blocks
     conn.moriio_wrapper = types.SimpleNamespace(
         send_message=lambda frames, host, port: conn.reports.append(
-            moriio.msgpack.loads(frames[1])
+            tuple(moriio.msgpack.loads(frames[1]).values())
         )
     )
     return conn
@@ -489,6 +489,7 @@ def registered_worker(
     config = types.SimpleNamespace(
         kv_transfer_config={"kv_role": "kv_producer", "moriio_mode": "write"},
         kv_cache_block_size=2,
+        parallel_config=types.SimpleNamespace(server_instance_id=""),
         state_transfer_slots=transfer_slots,
         hf_config=types.SimpleNamespace(model_type=model_type),
     )
@@ -595,7 +596,7 @@ def test_a_live_slot_is_pushed_without_staging():
     queue_push(conn, 9, src_slot=2)
     conn._service_write_requests()
     assert conn.pushed == [9]
-    assert conn.reports == [{"decode_req_id": "d9", "ok": True}]
+    assert conn.reports == [("d9", None, True)]
 
 
 def test_a_transfer_slot_is_pushed_only_once_its_copy_landed():
@@ -610,7 +611,7 @@ def test_a_transfer_slot_is_pushed_only_once_its_copy_landed():
     conn._staged_sources[9].done = True
     conn._service_write_requests()
     assert (conn.pushed, conn._pending_writes) == ([9], [])
-    assert conn.reports == [{"decode_req_id": "d9", "ok": True}]
+    assert conn.reports == [("d9", None, True)]
 
 
 def test_a_copy_that_never_lands_fails_after_the_handshake_timeout(caplog):
@@ -621,7 +622,7 @@ def test_a_copy_that_never_lands_fails_after_the_handshake_timeout(caplog):
         conn._service_write_requests()
     assert "its state never reached transfer slot 5" in caplog.text
     assert (conn.pushed, conn.done_sending) == ([], {9})
-    assert conn.reports == [{"decode_req_id": "d9", "ok": False}]
+    assert conn.reports == [("d9", None, False)]
 
 
 def test_a_released_transfer_forgets_its_copy():

@@ -59,6 +59,7 @@ def _connector_scheduler():
     sched._awaiting_send = set()
     sched._aborted_sends = set()
     sched._source_numbers = mc.itertools.count()
+    sched._server_id = "p1"
     sched._pending_chunked_admissions = {}
     sched._chunked_waiting = {}
     sched._chunked_ready = set()
@@ -664,8 +665,9 @@ class _PPRig(_Rig):
             self.catch_up()
 
     def tid(self, seq):
-        """The transfer id P advertised for ``seq``'s source."""
-        return seq.kv_transfer_params_output["transfer_id"]
+        """The transfer id of ``seq``'s source in what P advertised for it."""
+        answered_id = seq.kv_transfer_params_output["transfer_id"]
+        return mc.read_transfer_id(answered_id)[0]
 
     source_key = tid
 

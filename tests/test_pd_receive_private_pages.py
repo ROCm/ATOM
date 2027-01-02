@@ -95,7 +95,9 @@ def _decode(
         pool_entries={"state": 8},
         state_checkpoint_interval_tokens=BLOCK * dcp,
         tensor_parallel_size=1,
-        parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, data_parallel_rank=0, server_instance_id=""
+        ),
         kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_consumer", **kv},
         hf_config=hf_config or _MockHFConfig(),
     )
@@ -369,7 +371,7 @@ def _worker(moriio, *, regions=None):
     """The decode's worker with only what a push request reads. `sent` holds the
     requests it makes."""
     worker = object.__new__(moriio.MoRIIOConnector)
-    worker.tp_size, worker.tp_rank, worker.dp_rank = 1, 0, 0
+    worker.tp_size, worker.tp_rank, worker.dp_rank, worker._server_id = 1, 0, 0, ""
     worker.local_ip, worker.base_handshake_port = "127.0.0.1", 6301
     worker._regions, worker._state_tensors, worker._verify_kv = regions, {}, False
     worker._write_timeout_s, worker._awaiting_write = 600.0, {}
