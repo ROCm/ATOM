@@ -25,7 +25,8 @@ T_MAX, CAP = 8, 24
 @pytest.mark.parametrize("flush", [False, True])
 @pytest.mark.parametrize("head_step", [1, 2])
 @pytest.mark.parametrize("graph", [False, True])
-def test_strided_beta_matches_contiguous(lens, flush, head_step, graph):
+@pytest.mark.parametrize("record", [torch.bfloat16, torch.float32])
+def test_strided_beta_matches_contiguous(lens, flush, head_step, graph, record):
     torch.manual_seed(0)
     T = sum(lens)
     slots = max(8, 2 * len(lens))
@@ -41,8 +42,8 @@ def test_strided_beta_matches_contiguous(lens, flush, head_step, graph):
     lo, hi = (T_MAX + 1, CAP - T_MAX) if flush else (1, CAP - 2 * T_MAX)
     state = {
         "ckpt": torch.randn(slots, HV, D, D, device=DEV) * 0.1,
-        "buf_k": torch.randn(slots, HV, CAP, D, **bf16),
-        "buf_u": torch.randn(slots, HV, CAP, D, **bf16) * 0.1,
+        "buf_k": torch.randn(slots, HV, CAP, D, **bf16).to(record),
+        "buf_u": (torch.randn(slots, HV, CAP, D, **bf16) * 0.1).to(record),
         "buf_g": -torch.rand(slots, HV, CAP, D, device=DEV) * 0.1,
         "write_pos": torch.randint(lo, hi + 1, (slots,), device=DEV, dtype=torch.int32),
     }

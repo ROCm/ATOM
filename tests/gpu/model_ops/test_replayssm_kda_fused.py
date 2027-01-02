@@ -45,7 +45,7 @@ SCENES = {
 }
 
 
-def make_inputs(lens, write_pos, seed=0):
+def make_inputs(lens, write_pos, seed=0, record=torch.bfloat16):
     torch.manual_seed(seed)
     bf16 = {"device": DEV, "dtype": torch.bfloat16}
     T = sum(lens)
@@ -69,9 +69,9 @@ def make_inputs(lens, write_pos, seed=0):
             "conv": torch.randn(CONV_SLOTS, STATE_LEN, 3 * LP, **bf16),
             "ckpt": torch.randn(SLOTS, HV, D, D, device=DEV) * 0.1,
             "buf_k": Fn.normalize(torch.randn(SLOTS, HV, CAP, D, device=DEV), dim=-1)
-            .to(torch.bfloat16)
+            .to(record)
             .contiguous(),
-            "buf_u": torch.randn(SLOTS, HV, CAP, D, **bf16) * 0.1,
+            "buf_u": (torch.randn(SLOTS, HV, CAP, D, **bf16) * 0.1).to(record),
             "buf_g": -torch.rand(SLOTS, HV, CAP, D, device=DEV) * 0.1,
             "write_pos": pos.to(torch.int32),
         },
@@ -244,9 +244,10 @@ def reference(inp, lens, accepted, a):
 
 @pytest.mark.parametrize("scene", list(SCENES))
 @pytest.mark.parametrize("graph", [False, True])
-def test_fused_matches_conv_fb_proj_and_recurrence(scene, graph):
+@pytest.mark.parametrize("record", [torch.bfloat16, torch.float32])
+def test_fused_matches_conv_fb_proj_and_recurrence(scene, graph, record):
     lens, accepted, write_pos, fork = SCENES[scene]
-    inp = make_inputs(lens, write_pos)
+    inp = make_inputs(lens, write_pos, record=record)
     a = step_args(lens, accepted, fork)
     plant_step_records(inp, lens, write_pos, a)
 
@@ -267,7 +268,13 @@ def test_fused_matches_conv_fb_proj_and_recurrence(scene, graph):
     # A k or u record may round to the neighbouring bf16 value; a flushed
     # checkpoint sums the replayed records in another order.
     for name in ("buf_k", "buf_u"):
-        torch.testing.assert_close(got[name], want[name], rtol=2**-7, atol=1e-6)
+        rtol = 2**-7 if record is torch.bfloat16 else 1e-5
+        torch.testing.assert_close(got[name], want[name], rtol=rtol, atol=1e-6)
+    if record is torch.float32:  # the written rows were not rounded on the way
+        for name, writes in (("buf_k", got["buf_k"]), ("buf_u", got["buf_u"])):
+            new = writes != inp["state"][name]
+            assert new.any(), name
+            assert (writes[new] != writes[new].bfloat16().float()).any(), name
     torch.testing.assert_close(got["ckpt"], want["ckpt"], rtol=1e-5, atol=4e-6)
     # A flush rewrote checkpoints and no other slot's moved.
     flushed = [SLOT_IDX[i] for i in flushing(write_pos)]

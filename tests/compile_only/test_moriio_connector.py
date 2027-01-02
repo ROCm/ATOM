@@ -1268,6 +1268,7 @@ class WritePathTest(unittest.TestCase):
             "--num-speculative-tokens",
             "model dtype",
             "ATOM_REPLAYSSM_CACHE_LEN",
+            "ATOM_REPLAYSSM_RECORD_DTYPE",
             "ATOM_GDN_SSM_DTYPE",
             "mamba_ssm_dtype",
         ):

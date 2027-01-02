@@ -116,6 +116,26 @@ def test_mono_layers_that_disagree_on_the_recurrent_dtype_are_refused(monkeypatc
         runner._state_constants()
 
 
+@pytest.mark.parametrize("broken", [None, "replay_buf_k", "replay_buf_u"])
+def test_fp32_replayssm_records_are_refused(monkeypatch, broken):
+    # the kernel reads k and u as BF16 words (ATOM_REPLAYSSM_RECORD_DTYPE=fp32)
+    shape = (2, runner_mod.k1.NH, 24, runner_mod.k1.HD)
+    records = {
+        "replay_buf_k": torch.zeros(shape, dtype=torch.bfloat16),
+        "replay_buf_u": torch.zeros(shape, dtype=torch.bfloat16),
+        "replay_buf_g": torch.zeros(shape),
+    }
+    if broken:
+        records[broken] = records[broken].float()
+    caches = {lid: SimpleNamespace(**records) for lid in range(4)}
+    runner = _runner(monkeypatch, caches)
+    if broken is None:
+        assert runner._replay_cap() == 24
+        return
+    with pytest.raises(MonoUnsupported, match=r"record buffer is .* torch\.float32"):
+        runner._replay_cap()
+
+
 class _PastTheChecks(Exception):
     pass
 

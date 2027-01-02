@@ -1464,10 +1464,11 @@ class KimiKDAAttention(nn.Module):
     # this (22-35 requests at TP8), steps keep the split path.
     fused_kda_lean_from = 1.65
     # The one setup the second wave was measured in, (local heads, CUs,
-    # ReplaySSM records, verify rows, state pool dtype): TP8 on a 256-CU gfx950
-    # (measured on MI355X), the default record cache and fp32 pool, a K5
-    # drafter. Any other setup keeps one wave; None keeps one everywhere.
-    fused_kda_lean_measured = (12, 256, 16, 6, torch.float32)
+    # ReplaySSM records, verify rows, state pool dtype, record dtype): TP8 on a
+    # 256-CU gfx950 (measured on MI355X), the default record cache, its records
+    # and the fp32 pool, a K5 drafter. Any other setup keeps one wave; None keeps
+    # one everywhere.
+    fused_kda_lean_measured = (12, 256, 16, 6, torch.float32, torch.bfloat16)
 
     @property
     def mamba_type(self) -> str:
@@ -1706,11 +1707,16 @@ class KimiKDAAttention(nn.Module):
         self._in_proj_fused = True
 
     def _init_fused_kda_decode(
-        self, records: int, rows: int, state_dtype: torch.dtype
+        self,
+        records: int,
+        rows: int,
+        state_dtype: torch.dtype,
+        record_dtype: torch.dtype,
     ) -> None:
         """Cache device/model constants once after normal or cached-weight
         loading; ``records`` is the ReplaySSM record cache's length, ``rows``
-        a verify window's, ``state_dtype`` the KDA state pool's."""
+        a verify window's, ``state_dtype`` the KDA state pool's and
+        ``record_dtype`` the records'."""
         supported = (
             get_gfx_runtime() == "gfx950"
             and self.head_dim == 128
@@ -1731,7 +1737,8 @@ class KimiKDAAttention(nn.Module):
         self._fused_kda_lean_min_seqs = math.ceil(
             self.fused_kda_lean_from * num_cus / self.num_local_heads
         )
-        setup = (self.num_local_heads, num_cus, records, rows, state_dtype)
+        dtypes = (state_dtype, record_dtype)
+        setup = (self.num_local_heads, num_cus, records, rows, *dtypes)
         waves = 2 if setup == self.fused_kda_lean_measured else 1
         self._fused_kda_max_seqs = waves * num_cus // self.num_local_heads
         self._fused_kda_pool = None
@@ -2093,6 +2100,7 @@ class KimiKDAAttention(nn.Module):
                     cache.replay_buf_k.shape[2],
                     kda_metadata.replayssm_max_query_len,
                     cache.v_cache.dtype,
+                    cache.replay_buf_k.dtype,
                 )
             if self._fused_kda_max_seqs > 0:
                 num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
