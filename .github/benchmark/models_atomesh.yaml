@@ -2239,7 +2239,7 @@ models:
       apply_chat_template: true
       fewshot_as_multiturn: true
 
-  # recipes/MiniMax-M3.md, "MiniMax-M3.1-Flash on 4xMI355 GPUs".
+  # This cell's own config (online PTPC FP8, FP8 KV); no recipe runs it.
   MiniMax-M3.1-Flash-MXFP4:
     backend: atom
     model_path: "${ATOMESH_MODEL_ROOT}/amd/MiniMax-M3.1-Flash-Quark-MXFP4"
@@ -2282,7 +2282,7 @@ models:
           decode:
             workers: 1
             tp: 4
-            # The server's own capture sizes, as the recipe runs it.
+            # The server's own capture sizes.
             cudagraph: none
           benchmark:
             wait_server_timeout: 3600
