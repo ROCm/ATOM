@@ -172,59 +172,6 @@ class ATOMDeepseekV4BackendForSgl(AttentionBackend):
         )
         return SimpleNamespace(**values)
 
-    def _init_decode_cuda_graph_metadata(
-        self,
-        *,
-        bs: int,
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-        forward_mode,
-        seq_lens_cpu=None,
-        out_cache_loc=None,
-        positions=None,
-        actual_forward_mode=None,
-    ) -> None:
-        if not forward_mode.is_decode_or_idle():
-            self.atom_v4_graph_metadata = None
-            return
-
-        if positions is None:
-            positions = (seq_lens[:bs].to(torch.int64) - 1).clamp_min_(0)
-        elif positions.shape[0] < bs:
-            padded_positions = (seq_lens[:bs].to(torch.int64) - 1).clamp_min_(0)
-            padded_positions[: positions.shape[0]].copy_(positions)
-            positions = padded_positions
-        if seq_lens_cpu is None:
-            seq_lens_cpu = seq_lens.detach().cpu()
-
-        forward_batch = SimpleNamespace(
-            forward_mode=forward_mode,
-            actual_forward_mode=actual_forward_mode or forward_mode,
-            batch_size=bs,
-            req_pool_indices=req_pool_indices,
-            seq_lens=seq_lens,
-            seq_lens_cpu=seq_lens_cpu,
-            out_cache_loc=out_cache_loc,
-        )
-
-        from atom.plugin.sglang.deepseek_v4_bridge import (
-            build_atom_v4_decode_graph_metadata_from_sglang,
-        )
-
-        atom_model = getattr(getattr(self.model_runner, "model", None), "model", None)
-        self.forward_metadata = forward_batch
-        self.atom_v4_graph_metadata = build_atom_v4_decode_graph_metadata_from_sglang(
-            forward_batch,
-            positions,
-            proxy_pool=self.token_to_kv_pool,
-            req_to_token_pool=self.req_to_token_pool,
-            model=atom_model,
-        )
-        forward_batch.atom_v4_graph_metadata = self.atom_v4_graph_metadata
-        ATOMDeepseekV4BackendForSgl._last_atom_v4_graph_metadata = (
-            self.atom_v4_graph_metadata
-        )
-
     def _init_verify_cuda_graph_metadata(
         self,
         *,
