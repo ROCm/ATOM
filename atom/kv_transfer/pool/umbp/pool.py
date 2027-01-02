@@ -217,7 +217,8 @@ class UmbpL1Pool(KVBlockPool):
         self._on_evict = on_evict
         self._on_remap = on_remap
         # Told (block id, hash, tokens) before UMBP's grant destroys indexed
-        # content, while the block still holds it (`UmbpBlockPool` keeps it).
+        # content, while the block still holds it (`UmbpBlockPool` keeps it). Not
+        # by `take_fresh`, which only a pool with nothing to keep calls.
         self.on_reclaim: Callable[[int, int, bytes], None] | None = None
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self._hash_to_block_id: dict[int, int] = {}
@@ -396,18 +397,23 @@ class UmbpL1Pool(KVBlockPool):
         self._client.apply(self.pool_id, kinds, slots, keys, time.monotonic_ns())
 
     # ---------------------------- allocation ------------------------------- #
-    def _refill(self, need: int) -> bool:
+    def _grant(self, need: int) -> tuple[list[int], list[bytes]]:
         """Get blocks from UMBP: `need` of them even if that evicts content,
-        and up to a batch more as long as they cost nothing."""
+        and up to a batch more as long as they cost nothing. The slots, and the
+        keys of what UMBP evicted; this view still has that content."""
         # Blocks already granted are free here but held at UMBP.
         available = self.num_free - len(self._stash) - len(self._granted)
         need = min(need, available)
         if need <= 0:
-            return False
+            return [], []
         self.flush()
-        slots, evicted = self._client.allocate(
+        return self._client.allocate(
             self.pool_id, min(max(need, self._grant_batch), available), need
         )
+
+    def _refill(self, need: int) -> bool:
+        """Put the blocks `_grant` gets in the stash, what they held dropped."""
+        slots, evicted = self._grant(need)
         gone = [h for h in map(self._forget, slots) if h != -1]
         self._check_evicted(gone, evicted)
         self._stash.extend(slots)
@@ -436,6 +442,33 @@ class UmbpL1Pool(KVBlockPool):
         block.reset()
         self._used.add(block_id)
         return block
+
+    def take_fresh(self, count: int) -> tuple[list[int], list[int]]:
+        stash, blocks, index = self._stash, self.blocks, self._hash_to_block_id
+        slots, keys = self._grant(count - len(stash))
+        evicted: list[int] = []
+        for block_id in slots:  # `_forget` of each
+            block = blocks[block_id]
+            h = block.hash
+            if h != -1 and index.get(h) == block_id:
+                del index[h]
+                evicted.append(h)
+            block.hash = -1
+            block.token_bytes = b""
+        self.index_version += len(evicted)
+        self.blocks_evicted += len(evicted)
+        self._cached_free -= len(evicted)
+        # UMBP names them in the order it took the slots: sort only if not.
+        if [_key(h) for h in evicted] != keys:
+            self._check_evicted(evicted, keys)
+        stash.extend(slots)
+        taken = [stash.popleft() for _ in range(min(count, len(stash)))]
+        for block_id in taken:
+            block = blocks[block_id]
+            assert block.ref_count == 0
+            block.reset()
+        self._used.update(taken)
+        return taken, evicted
 
     def claim(self, block_id: int) -> Block:
         block = self.blocks[block_id]
@@ -1304,6 +1337,11 @@ class UmbpBlockPool(KVBlockPool):
         ):
             self._demote(block_id, block.hash, block.token_bytes)
         return self.private.allocate(block_id)
+
+    def take_fresh(self, count: int) -> tuple[list[int], list[int]] | None:
+        # With a private part a block's content may move to the other part as
+        # the block is taken, and is then not gone (`holds`): one by one.
+        return None if self.offset else self.umbp.take_fresh(count)
 
     def _demote(self, block_id: int, h: int, token_ids: bytes) -> None:
         """Keep the content `block_id` is about to lose in a UMBP block."""
