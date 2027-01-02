@@ -287,7 +287,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
                 continue
             entry = memo.get(sid)
             if entry is not None and entry[0]() is seq:
-                if entry[2] > 0 or not self._min_lookup_defer_s:
+                if entry[2] > 0 or not self.sends_lookup_at_admission:
                     continue
                 self._forget_answer(sid)
             if self._load_failed_seqs.get(sid) is seq:

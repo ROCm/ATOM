@@ -657,10 +657,10 @@ class _MPLookupClient(LookupClient):
                         raise
                     if time.monotonic() >= deadline:
                         logger.warning(
-                            "LMCache MP async lookup timed out after %.1fs for "
-                            "request %s",
-                            self._timeout,
+                            "LMCache MP async lookup of request %s has no answer "
+                            "after its timeout of %.1fs",
                             lookup_id,
+                            self._timeout,
                         )
                         self._orphans.add(lookup_id)
                         return None

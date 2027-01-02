@@ -2161,14 +2161,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "OFFLOAD_PROFILE": lambda: _flag_env("OFFLOAD_PROFILE"),
     # lmcache_mp sends tier lookups for the head of the waiting queue ahead of
     # admission; this is how many waiting requests per scheduling pass. With DP
-    # ranks ATOM's admission sends the lookups past it, one for each request.
+    # ranks that step together, ATOM's admission sends those past it, one a request.
     "OFFLOAD_ASYNC_LOOKUP_DEPTH": lambda: _nonnegative_int_env(
         "OFFLOAD_ASYNC_LOOKUP_DEPTH", 16
     ),
     # How long admission may pass over a request whose async lookup has not
-    # answered; after it `lmcache_mp` waits for the answer (with DP ranks
-    # only after `lmcache.mp.lookup_timeout`, and never in ATOM's own engine) and
-    # the Mooncake Store admits the request without one.
+    # answered; after it `lmcache_mp` waits for the answer (not in ATOM's
+    # own engine with DP ranks that step together: it passes on for
+    # `lmcache.mp.lookup_timeout`) and the Mooncake Store admits without one.
     "OFFLOAD_LOOKUP_DEFER_S": lambda: _finite_float_env(
         "OFFLOAD_LOOKUP_DEFER_S", 2.0, allow_zero=True
     ),
