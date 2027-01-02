@@ -498,7 +498,7 @@ def _make_async_manager(eplb, *, communicator: _RingComm, num_layers: int = 2):
     mgr.target.initial = initial_kw
     mgr.target.layers = {i: SimpleNamespace(layer_id=i) for i in range(num_layers)}
     mgr.target.weights = {
-        i: [torch.zeros((num_experts, 4), dtype=torch.float32)]
+        i: eplb.ExpertSlots([torch.zeros((num_experts, 4), dtype=torch.float32)])
         for i in range(num_layers)
     }
     mgr.target.communicator = communicator
@@ -1987,7 +1987,7 @@ def test_eplb_manager_async_lifecycle_draft_and_teardown(monkeypatch):
     draft.meta = eplb.ExpertLocationMetadata.from_trivial(**draft_initial)
     draft.initial = draft_initial
     draft.layers = {0: SimpleNamespace(layer_id=0)}
-    draft.weights = {0: [torch.zeros((2, 4), dtype=torch.float32)]}
+    draft.weights = {0: eplb.ExpertSlots([torch.zeros((2, 4), dtype=torch.float32)])}
     draft.communicator = draft_comm
     draft.temp_slots = [[torch.zeros((2, 4), dtype=torch.float32)] for _ in range(2)]
     draft.temp = draft.temp_slots[0]
@@ -2175,7 +2175,11 @@ def test_eplb_manager_close_logs_and_keeps_closing(caplog):
         draft_comm = _RingComm(num_buffers=2)
         mgr.placements.append(
             SimpleNamespace(
-                label="draft ", communicator=draft_comm, temp=None, temp_slots=[]
+                label="draft ",
+                communicator=draft_comm,
+                temp=None,
+                temp_slots=[],
+                weights={},
             )
         )
 
@@ -2249,6 +2253,9 @@ def test_eplb_runtime_init_groups_monitor_and_singleton(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", ps_mod)
 
+    class _StagedSlots(eplb.ExpertSlots):
+        is_staged = True
+
     class _FakeLayer(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -2259,7 +2266,12 @@ def test_eplb_runtime_init_groups_monitor_and_singleton(monkeypatch):
             self.global_num_experts = 4
             self.num_local_experts = 2
             self.num_redundant_experts = 0
-            self.quant_method = SimpleNamespace(places_experts=True)
+            self.quant_method = SimpleNamespace(
+                places_experts=True,
+                get_eplb_weight_views=lambda layer: _StagedSlots(
+                    [layer.w13_weight, layer.w2_weight]
+                ),
+            )
             self.expert_layout = SimpleNamespace(
                 num_logical=4, num_physical=4, shared_is_routed=False
             )
@@ -2344,8 +2356,13 @@ def test_eplb_runtime_init_groups_monitor_and_singleton(monkeypatch):
         assert mgr._async.worker._worker_cpu_group is fake_worker_pg
         assert mgr._async.worker._num_buffers == 2
         assert mgr._async.main_cpu_group is fake_main_pg
+        # Staged layers send from one layer of send buffers bound at init.
+        staging = mgr.target.weights[0].staging
+        assert [t.shape for t in staging] == [(2, 4), (2, 4)]
+        assert all(w.staging is staging for w in mgr.target.weights.values())
     finally:
         mgr.close(timeout=5.0)
+    assert all(w.staging is None for w in mgr.target.weights.values())
 
     # 1b. use_async=False: one Gloo group, one receive slot, no worker.
     new_group_calls.clear()

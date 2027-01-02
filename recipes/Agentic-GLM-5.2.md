@@ -63,10 +63,11 @@ enables `OFFLOAD_PROFILE=1` and `OFFLOAD_MIN_LOAD_TOKENS=0`. The decode node set
 
 Why these settings matter at high concurrency (c48 and above):
 
-- **`LMCACHE_LOOKUP_SERVER_WORKER_IDS=0,1,2,3` (prefill).** Run an LMCache
-  lookup server on every PP stage. If only stage 0 looks up, stages 1-3 never
-  refresh their LRU and evict in FIFO order. Once the CPU tier fills, the
-  stages disagree on which chunks exist, and loads fail all-or-nothing.
+- **`LMCACHE_LOOKUP_SERVER_WORKER_IDS=0,1,2,3` (prefill).** Only spells out the
+  default: without it every PP stage answers an LMCache lookup too. Do not limit
+  it to stage 0. Stages 1-3 would then never refresh their LRU and evict in FIFO
+  order; once the CPU tier fills, the stages disagree on which chunks exist, and
+  loads fail all-or-nothing.
 - **`--timeout-keep-alive 900` (prefill and decode).** uvicorn's 5 s default
   is shorter than the router's 50 s idle-connection timeout. The router can
   reuse a socket the server just closed. It then retries both prefill and
