@@ -744,6 +744,16 @@ class ShortestFirstOrder(ArrivalOrder):
         del self._answers[seq]
         return True
 
+    def _reach_fell(self, sched: Scheduler, seq: Sequence) -> bool:
+        """Whether the tier no longer has the state image its answer counted on: `seq` is
+        then sized anew, from the next step on."""
+        reach = sched.block_manager.tier_reach(seq)
+        read, counted = self._answers.get(seq, (0.0, 0))
+        fell = reach < counted
+        if fell:
+            self._answers[seq] = read, reach
+        return fell
+
     def _left(self, sched: Scheduler, seq: Sequence) -> tuple[int, int, bool] | None:
         """Tokens `seq` has to compute, those it asks of its first step, and whether it
         loads from the tier first. None while it waits for a prefix that a prompt in
@@ -872,8 +882,10 @@ class ShortestFirstOrder(ArrivalOrder):
                 rest.append(seq)
             elif sched._held_at_admission_gate(seq):
                 gated.append(seq)
-            elif not places.fits(seq, load=loads) or (
-                before < self.ahead and self._ask_again(sched, seq, left)
+            elif (
+                not places.fits(seq, load=loads)
+                or (loads and self._reach_fell(sched, seq))
+                or (before < self.ahead and self._ask_again(sched, seq, left))
             ):
                 rest.append(seq)
             else:  # those without a place do not run before anybody
