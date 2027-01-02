@@ -23,12 +23,14 @@ Source provenance:
   without changing the other model's implementation.
 """
 
+from __future__ import annotations
+
 import torch
 import triton
 import triton.language as tl
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.flydsl.kernels.mqa_logits import qsa_flydsl_layout
+from aiter.ops import qsa as aiter_qsa
 from aiter.ops.topk import top_k_per_row_prefill
 from aiter.ops.triton.utils.fast_launch import fast_launch
 
@@ -1925,6 +1927,7 @@ def qsa_paged_mqa_logits(
     row_starts: torch.Tensor | None = None,
     allow_flydsl: bool = False,
     compressed_k_scale: torch.Tensor | None = None,
+    flydsl_scorer: aiter_qsa.QsaPagedMqaLogitsFlydsl | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score compressed key groups.
 
@@ -1941,7 +1944,11 @@ def qsa_paged_mqa_logits(
 
     `allow_flydsl` lets the FlyDSL MFMA scorer take prefill calls. It tiles
     64 rows and makes one pass per request in the tile, so decode-shaped
-    batches (a few rows per request) must not set it.
+    batches (a few rows per request) must not set it. The optional backend's
+    capability API is accessed only for eligible, opted-in prefill calls;
+    native scoring does not require that API. FlyDSL still requires an AITER
+    build with the documented capability contract; missing support is not
+    silently ignored.
 
     `max_columns` caps how many compressed groups are scored. Column `c`
     addresses group `c` through the page table, so dropping the tail simply
@@ -1989,11 +1996,11 @@ def qsa_paged_mqa_logits(
     columns = page_table.shape[1] * compressed_k_cache.shape[1]
     if max_columns is not None:
         columns = max(1, min(columns, int(max_columns)))
-    logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
-    # The scorer writes every row's count; no separate zero-fill launch.
-    visible_groups = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
     if q.shape[0] == 0 or columns == 0:
-        visible_groups.zero_()
+        logits = torch.empty(
+            (q.shape[0], columns), dtype=torch.float32, device=q.device
+        )
+        visible_groups = torch.zeros(q.shape[0], dtype=torch.int32, device=q.device)
         if row_starts is not None:
             row_starts.zero_()
         return logits, visible_groups
@@ -2014,7 +2021,7 @@ def qsa_paged_mqa_logits(
     # so a few rows per request still fill it and a request's keys are read
     # once rather than once per row. With gfx1250 tiles an MTP verify batch
     # (bmt rows per request) stays stacked past 256 rows.
-    if (
+    use_stacked = (
         (
             q.shape[0] <= 256
             or (
@@ -2029,7 +2036,51 @@ def qsa_paged_mqa_logits(
         and bmt * heads >= 16
         and head_dim & (head_dim - 1) == 0
         and head_dim >= 16
+    )
+    use_mfma = q.shape[0] > 256 and contiguous and head_dim >= 16
+    # Layers retain a bound capability. Standalone calls query the public
+    # dispatcher without constructing a binding; unsupported calls stay native.
+    scorer = None
+    if not use_stacked and use_mfma and allow_flydsl and key_fmt == _FMT_BF16:
+        scorer = flydsl_scorer
+        if scorer is None:
+            if aiter_qsa.qsa_paged_mqa_logits_supports_flydsl(
+                q, compressed_k_cache, page_table, compress_ratio
+            ):
+                return aiter_qsa.qsa_paged_mqa_logits(
+                    q,
+                    compressed_k_cache,
+                    page_table,
+                    token_to_request,
+                    query_positions,
+                    context_lens,
+                    compress_ratio=compress_ratio,
+                    score_divisor=divisor,
+                    max_columns=max_columns,
+                    row_starts=row_starts,
+                    allow_flydsl=True,
+                )
+        elif (
+            scorer.cache is not compressed_k_cache
+            or scorer.compress_ratio != compress_ratio
+        ):
+            scorer = None
+
+    logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
+    visible_groups = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
+    if scorer is not None and scorer(
+        q,
+        page_table,
+        token_to_request,
+        query_positions,
+        context_lens,
+        float(divisor),
+        logits,
+        visible_groups,
+        row_starts,
     ):
+        return logits, visible_groups
+    if use_stacked:
         _scorer_stacked[(row_programs, min(triton.cdiv(columns, bn), column_programs))](
             q,
             compressed_k_cache,
@@ -2067,36 +2118,7 @@ def qsa_paged_mqa_logits(
         return logits, visible_groups
     # Otherwise decode-sized batches keep the CUDA-core kernel: one row per
     # request leaves the MFMA M dimension mostly empty and cuts the grid 16x.
-    if (
-        q.shape[0] > 256
-        and q.stride(2) == 1
-        and compressed_k_cache.stride(3) == 1
-        and page_table.stride(1) == 1
-        and q.shape[2] >= 16
-    ):
-        # The FlyDSL kernel tiles 64 rows and makes one pass per request in
-        # the tile, so it only pays off for prefill; it is built for 16
-        # compressed rows per page (KV block size 64, as SGLang serving uses)
-        # and BF16 keys.
-        if (
-            allow_flydsl
-            and key_fmt == _FMT_BF16
-            and compressed_k_cache.shape[1] == qsa_flydsl_layout.PAGE_SIZE
-        ):
-            qsa_flydsl_layout.qsa_paged_mqa_logits_flydsl(
-                q,
-                compressed_k_cache,
-                page_table,
-                token_to_request,
-                query_positions,
-                context_lens,
-                compress_ratio,
-                float(divisor),
-                logits,
-                visible_groups,
-                row_starts,
-            )
-            return logits, visible_groups
+    if use_mfma:
         bmt, bn = 16, 128
         _scorer_mfma[(triton.cdiv(q.shape[0], bmt), triton.cdiv(columns, bn))](
             q,
@@ -2326,6 +2348,7 @@ def qsa_select_paged_groups(
     max_seq_len: int | None = None,
     allow_flydsl: bool = False,
     compressed_k_scale: torch.Tensor | None = None,
+    flydsl_scorer: aiter_qsa.QsaPagedMqaLogitsFlydsl | None = None,
 ) -> tuple[torch.Tensor, int]:
     """Score and select: `[tokens, block_topk]` group ids, and the token width
     `qsa_expand_block_indices` must emit for them.
@@ -2359,6 +2382,7 @@ def qsa_select_paged_groups(
             row_starts=row_starts,
             allow_flydsl=allow_flydsl,
             compressed_k_scale=compressed_k_scale,
+            flydsl_scorer=flydsl_scorer,
         )
         top_k_per_row_prefill(
             logits,
@@ -2391,6 +2415,7 @@ def qsa_select_paged_tokens(
     max_seq_len: int | None = None,
     allow_flydsl: bool = False,
     compressed_k_scale: torch.Tensor | None = None,
+    flydsl_scorer: aiter_qsa.QsaPagedMqaLogitsFlydsl | None = None,
 ) -> torch.Tensor:
     """Score, select and expand in one call: `[tokens, width]` token ids
     (see `qsa_selection_widths` for the width)."""
@@ -2419,6 +2444,7 @@ def qsa_select_paged_tokens(
         max_seq_len=max_seq_len,
         allow_flydsl=allow_flydsl,
         compressed_k_scale=compressed_k_scale,
+        flydsl_scorer=flydsl_scorer,
     )
     return qsa_expand_block_indices(
         groups,
