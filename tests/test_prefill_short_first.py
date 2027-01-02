@@ -10,8 +10,9 @@ request that ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS steps have overtaken stay in
 arrival order at the front; the rest goes by the prefill work left, the
 requests with at most ATOM_PREFILL_SHORT_FIRST_ROWS new tokens left ahead of
 the longer prompts. With one of those waiting, admission takes them and no
-other request, inside the step less ATOM_PREFILL_SHORT_FIRST_LONG_ROWS tokens,
-and the long prompts in progress take what is left.
+other request, inside the step less ATOM_PREFILL_SHORT_FIRST_LONG_ROWS tokens
+(no more than the next chunks of the long prompts in progress can take), and
+those prompts take what is left.
 
 The schedulers below take 16 tokens a step, a long prompt 8 of them.
 """
@@ -808,7 +809,7 @@ def test_key_is_the_work_left_after_the_prefix_hit(monkeypatch, seq_factory):
 
 
 def _under_cost_target(
-    monkeypatch, seq_factory, rows, others, long_prompts=1, shorts=2
+    monkeypatch, seq_factory, rows, others, long_prompts=1, shorts=2, min_tokens=1
 ):
     """A rank under DP cost balancing whose own prefill costs more than the
     group's target: a long prompt 256 tokens in and two short requests of 64
@@ -817,11 +818,11 @@ def _under_cost_target(
     new / 2): a short request 2,048, the long prompt's whole chunk 98,304, and
     the 64 held for it, sized one token up for the rounding, 18,752.5.
     `others`: the cost each other rank reports. `long_prompts`: that many in
-    progress, each 256 tokens further in than the next. Returns the scheduler
-    and the tokens the step takes."""
+    progress, each 256 tokens further in than the next. `min_tokens`: the
+    balancing floor. Returns the scheduler and the tokens the step takes."""
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT", "0")
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_SLACK", "0.1")
-    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", "1")
+    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", str(min_tokens))
     sched = _sched(
         monkeypatch,
         rows=rows,
@@ -908,7 +909,13 @@ def test_the_held_tokens_are_costed_from_where_the_forward_starts(
     """A prompt in progress whose next forward replays rows below its progress
     (`BlockManager.replay_start`) pays for its tokens from there, and so do
     the tokens held for it."""
-    sched = _sched(monkeypatch, rows=4, long_rows=64, max_num_batched_tokens=1024)
+    sched = _sched(
+        monkeypatch,
+        rows=4,
+        long_rows=64,
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=256,
+    )
     long_one = _prompt(seq_factory, 1000, 96)
     long_one.num_cached_tokens = 32
     monkeypatch.setattr(
@@ -917,6 +924,20 @@ def test_the_held_tokens_are_costed_from_where_the_forward_starts(
     sched._tick_cost_limit = 10_000.0
     sched.prefill_order._hold(sched, [long_one], 1)
     assert sched._tick_cost_limit == 10_000.0 - sched._chunk_cost(24, 65)
+
+
+def test_replayed_rows_are_held_on_top_of_the_chunk_cap(monkeypatch, seq_factory):
+    """The next chunk of a prompt still replaying a hit takes the rows below the
+    hit on top of the long-prefill cap, and so much is held for it."""
+    sched = _sched(monkeypatch, rows=4, long_rows=64, max_num_batched_tokens=1024)
+    assert sched.long_prefill_token_threshold == 8
+    long_one = _prompt(seq_factory, 1000, 96)
+    long_one.num_cached_tokens = 32
+    sched.prefill_order._hold(sched, [long_one], 1)
+    assert sched.prefill_order.held == 8
+    long_one.replay = SimpleNamespace(until=48)
+    sched.prefill_order._hold(sched, [long_one], 1)
+    assert sched.prefill_order.held == 48 - 32 + 8
 
 
 @pytest.mark.parametrize("rows", [0, 64])
@@ -1043,3 +1064,60 @@ def test_the_order_is_bound_once(monkeypatch):
     # A later change of the environment does not reach a running scheduler.
     monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_ROWS", "0")
     assert sched.prefill_order is order
+
+
+@pytest.mark.parametrize(
+    "min_tokens,expected",
+    [
+        (64, [64]),  # the held tokens fill the floor: nobody is admitted
+        (96, [32, 64]),  # half of the first short request fits beside them
+        (128, [64, 64]),
+        (192, [64, 64, 64]),
+        # Both short requests leave the long prompt more than its held tokens.
+        (256, [64, 64, 128]),
+    ],
+)
+def test_admission_up_to_the_balancing_floor_leaves_the_held_tokens(
+    monkeypatch, seq_factory, min_tokens, expected
+):
+    """The target is below the cost of the held tokens. Past it, admission fills
+    the floor less the held tokens, and the long prompt takes the rest."""
+    _, taken = _under_cost_target(
+        monkeypatch, seq_factory, rows=64, others=[1.0] * 7, min_tokens=min_tokens
+    )
+    assert taken == expected
+    assert sum(taken) == min_tokens
+
+
+@pytest.mark.parametrize(
+    "threshold,expected",
+    [(0, [1000, 1000, 576, 1500]), (512, [512] * 8)],
+)
+def test_a_long_prompt_holds_no_more_than_its_chunk_can_take(
+    monkeypatch, seq_factory, threshold, expected
+):
+    """The defaults hold 4096 tokens, as many as the floor. A long prompt with
+    1,500 left, or with a chunk cap below that, holds those only, and waiting
+    requests fill the floor beside it, but for what the chunk grid leaves."""
+    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", "4096")
+    sched = _sched(
+        monkeypatch,
+        rows=1024,
+        long_rows=4096,
+        max_num_batched_tokens=16384,
+        long_prefill_token_threshold=threshold,
+        max_model_len=16384,
+        num_kvcache_blocks=10_000,
+        enable_dp_attention=True,
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+    )
+    delayer = _Delayer(others=[1.0] * 7)
+    sched.set_prefill_delayer(delayer)
+    long_one = _prompt(seq_factory, 10_000, 5596)
+    sched.add(long_one)
+    while long_one.num_tokens - long_one.num_cached_tokens > 1500:
+        assert [seq for seq, _ in _step(sched)] == [long_one]
+    sched.extend([_prompt(seq_factory, 50_000 + 1000 * i, 1000) for i in range(9)])
+    step = _step(sched)
+    assert step[-1][0] is long_one
+    assert _tokens(step) == expected

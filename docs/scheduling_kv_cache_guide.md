@@ -143,8 +143,9 @@ DP > 1, mixed prefill-decode and P/D with it.) `ShortFirstOrder`'s order is:
 2. the requests with at most `N` new tokens left after prefix reuse;
 3. the long prompts. With a request of the two groups above waiting,
    admission runs first, for the requests of those two groups only and inside
-   the step less `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens and their cost,
-   and the long prompts in progress then take whatever it left of the step:
+   the step less `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens (no more than the
+   next chunks of the long prompts in progress can take) and their cost, and
+   the long prompts in progress then take whatever it left of the step:
    what admission will take is not predicted. A long prompt still waiting is
    not admitted in such a step, so it gets its first chunk after the ones in
    progress, as in arrival order. With nobody of the two groups above

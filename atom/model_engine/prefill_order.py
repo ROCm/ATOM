@@ -41,6 +41,15 @@ if TYPE_CHECKING:
     from atom.model_engine.scheduler import Scheduler
 
 
+def chunk_rows(seq: Sequence, start: int, cap_from: int, cap: int) -> int:
+    """The rows a running prefill's next chunk from `start` can take: the rest of
+    the prompt, up to the long-prefill cap `cap` (0: none) counted from
+    `cap_from`."""
+    if 0 < cap < seq.num_tokens - cap_from:
+        return cap + cap_from - start
+    return seq.num_tokens - start
+
+
 class ArrivalOrder:
     """Partial prefills in the order they run in, then `waiting` as it stands."""
 
@@ -131,9 +140,10 @@ class ShortFirstOrder(ArrivalOrder):
     The long prompts in progress take what is left of the step, in tokens and
     in cost. Nothing of Phase 2 is foreseen: with a request waiting to go
     ahead of them, `resume` resumes the front tier and the short prompts only,
-    holds `long_rows` tokens and their cost out of Phase 2 and bounds it to
-    the waiting requests that go ahead (`phase2_heads`), and `after_admission`
-    gives the long prompts whatever is really left. The tokens are held back
+    holds `long_rows` tokens, or as many as the long prompts' next chunks can
+    take, and their cost out of Phase 2 and bounds it to the waiting requests
+    that go ahead (`phase2_heads`), and `after_admission` gives the long
+    prompts whatever is really left. The tokens are held back
     from admission, not from the prompts `resume` serves, so a step can still
     leave the long prompts nothing: the skip bound covers that. A long prompt
     still waiting is not admitted in such a step: it gets its first chunk
@@ -254,12 +264,12 @@ class ShortFirstOrder(ArrivalOrder):
         deferred = self._deferred
         if deferred:
             sched._tick_cost_limit = self._cost_limit
+            self.held = 0
             counts = sched._resume_partial_prefills(
                 deferred, scheduled_seqs, num_scheduled_tokens, *counts, budget
             )
             self._note(deferred, scheduled_seqs)
             self._deferred = []
-            self.held = 0
             self.phase2_heads = math.inf
         return counts
 
@@ -275,23 +285,31 @@ class ShortFirstOrder(ArrivalOrder):
     def _hold(self, sched: Scheduler, long: list[Sequence], ahead: int) -> None:
         """Leave the long prompts in progress for after Phase 2, which takes
         the `ahead` waiting requests that go before them and no other, with
-        `long_rows` tokens of the step, and their cost, held back. Without
-        those a rank with a standing queue of short requests would leave its
-        long prompts where they are. They come out of the step, never on top
-        of it: admission gets that much less. Without the bound on its heads
-        Phase 2 would go on to a long prompt still waiting, ahead of the ones
-        in progress."""
+        `long_rows` tokens of the step, or as many as they can take, and their
+        cost, held back. Without those a rank with a standing queue of short
+        requests would leave its long prompts where they are. They come out of
+        the step, never on top of it: admission gets that much less. Without
+        the bound on its heads Phase 2 would go on to a long prompt still
+        waiting, ahead of the ones in progress."""
         self._deferred = long
-        self.held = self.long_rows
+        replay_start = sched.block_manager.replay_start
+        starts = [replay_start(seq, seq.num_cached_tokens, hit=False) for seq in long]
+        # No more than their next chunks can take: the rest would be nobody's.
+        can_take = sum(
+            chunk_rows(
+                seq,
+                start,
+                max(seq.num_cached_tokens, seq.replay_until),
+                sched.long_prefill_token_threshold,
+            )
+            for seq, start in zip(long, starts)
+        )
+        self.held = min(self.long_rows, can_take)
         self.phase2_heads = ahead
         self._cost_limit = limit = sched._tick_cost_limit
         if limit < math.inf:
-            oldest = long[0]
-            start = sched.block_manager.replay_start(
-                oldest, oldest.num_cached_tokens, hit=False
-            )
             # One token more: `Scheduler._prefill_room` rounds the room down.
-            held_cost = sched._chunk_cost(start, self.long_rows + 1)
+            held_cost = sched._chunk_cost(starts[0], self.held + 1)
             sched._tick_cost_limit = limit - held_cost
 
     def _forget_finished(self, sched: Scheduler) -> None:

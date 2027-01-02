@@ -17,7 +17,7 @@ from conftest import MockConfig
 
 from atom.model_engine import block_manager as bm_module
 from atom.model_engine.prefill_delayer import PrefillDecision
-from atom.model_engine.scheduler import Scheduler
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 
 
 class _Delayer:
@@ -242,6 +242,105 @@ def test_shrinking_never_goes_below_the_floor(monkeypatch, seq_factory):
     sched.set_prefill_delayer(_Delayer(others=[0.5] * 7))
     sched.add(seq_factory(list(range(100, 164))))
     assert _prefill_tokens(sched) == 32
+
+
+@pytest.mark.parametrize("first_partial", [False, True])
+def test_floor_remains_available_across_ready_request_boundaries(
+    monkeypatch, seq_factory, first_partial
+):
+    sched = _sched(monkeypatch, weight=360000, min_tokens=32, dp_size=2)
+    peer_cost = sched._chunk_cost(0, 8)
+    delayer = _Delayer(others=[1e18])
+    sched.set_prefill_delayer(delayer)
+    first = seq_factory(list(range(100, 124 + 64 * first_partial)))
+    second = seq_factory(list(range(500, 508)))
+    sched.add(first)
+    if first_partial:
+        before, seqs = sched.schedule()  # a whole step of it
+        assert list(before.num_scheduled_tokens) == [64]
+        output = ScheduledBatchOutput(
+            list(seqs), [(999,)] * len(seqs), None, None, None
+        )
+        sched.postprocess(list(sched.running), output, batch=before)
+        assert first.is_partial_prefill and first.num_cached_tokens == 64
+    sched.add(second)
+    delayer.others, delayer.reported = [peer_cost], []
+
+    batch, selected = sched.schedule()
+
+    first_cost = sched._chunk_cost(64 if first_partial else 0, 24)
+    assert delayer.reported == [first_cost + peer_cost]
+    assert first_cost > sched._tick_cost_limit
+    assert int(batch.total_tokens_num) == 32
+    assert list(batch.num_scheduled_tokens) == [24, 8]
+    assert set(selected) == {first.id, second.id}
+    assert not sched.waiting
+    # The step holds the floor now: past the target it takes no more.
+    assert sched._cost_admits(31) and not sched._cost_admits(32)
+
+
+def test_default_floor_spans_two_cached_requests(monkeypatch, seq_factory):
+    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT", "360000")
+    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_SLACK", "0.1")
+    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", "4096")
+    sched = Scheduler(
+        MockConfig(
+            max_num_seqs=512,
+            num_kvcache_blocks=256,
+            kv_cache_block_size=128,
+            max_model_len=8192,
+            max_num_batched_tokens=16384,
+            enable_prefix_caching=True,
+            enable_dp_attention=True,
+            parallel_config=SimpleNamespace(data_parallel_size=2),
+        )
+    )
+    prefix = list(range(4096))
+    _cached_prefix(sched, lambda tokens: seq_factory(tokens, block_size=128), prefix)
+    first = seq_factory(prefix + list(range(10000, 13072)), block_size=128)
+    second = seq_factory(prefix + list(range(20000, 21024)), block_size=128)
+    delayer = _Delayer(others=[sched._chunk_cost(4096, 1024)])
+    sched.set_prefill_delayer(delayer)
+    sched.add(first)
+    sched.add(second)
+
+    batch, selected = sched.schedule()
+
+    assert delayer.reported == [1496580096]
+    assert sched._tick_cost_limit == pytest.approx(1028466278.4)
+    assert first.num_cached_tokens == second.num_cached_tokens == 4096
+    assert int(batch.total_tokens_num) == 4096
+    assert list(batch.num_scheduled_tokens) == [3072, 1024]
+    assert set(selected) == {first.id, second.id}
+    assert not sched.waiting
+
+
+@pytest.mark.parametrize(
+    "max_tokens,min_tokens,lengths,expected",
+    [
+        (16, 32, [24, 8], 16),
+        (64, 32, [24], 24),
+        (64, 32, [32, 8], 32),
+        (64, 32, [24, 4, 4], 32),
+        # The last request would be cut below chunk alignment. The floor
+        # preserves that separate constraint, so four tokens remain unused.
+        (64, 32, [24, 4, 8], 28),
+    ],
+)
+def test_cross_request_floor_respects_other_token_bounds(
+    monkeypatch, seq_factory, max_tokens, min_tokens, lengths, expected
+):
+    sched = _sched(
+        monkeypatch,
+        weight=360000,
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
+        dp_size=2,
+    )
+    sched.set_prefill_delayer(_Delayer(others=[sched._chunk_cost(0, 4)]))
+    for i, length in enumerate(lengths):
+        sched.add(seq_factory(list(range(100 * i, 100 * i + length))))
+    assert _prefill_tokens(sched) == expected
 
 
 def test_cheaper_rank_keeps_its_chunk_without_room_to_grow(monkeypatch, seq_factory):

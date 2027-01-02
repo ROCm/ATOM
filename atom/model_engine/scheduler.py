@@ -69,6 +69,7 @@ from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
     ArrivalOrder,
     choose_prefill_order,
+    chunk_rows,
 )
 from atom.model_engine.queue_retention import WaitingRetention
 from atom.model_engine.request import RequestOutput
@@ -2305,7 +2306,7 @@ class Scheduler:
         """New tokens a seq whose chunk starts at `start` may still add this
         tick: the batch budget, and under cost balancing the cost left to the
         step's target (largest k with `_chunk_cost(start, k)` <= what is left),
-        but never below the balancing floor of `_balance_min_tokens`.
+        but never below the balancing floor (`_balance_floor`).
 
         `atomic_prefill`: the seq prefills whole or not at all. Before any prefill has
         spent the step's cost, the target does not hold it back: a soft target
@@ -2324,8 +2325,21 @@ class Scheduler:
         if left > 0:
             a = self._balance_token_weight + start
             room = int(math.sqrt(a * a + 2.0 * left) - a)
-        room = max(room, self._balance_min_tokens - batched_tokens)
+        room = max(room, self._balance_floor() - batched_tokens)
         return max(min(room, cap_room), 0)
+
+    def _balance_floor(self) -> int:
+        """Tokens a step reaches past its target cost: `_balance_min_tokens`,
+        less those the prefill order keeps out of Phase 2 while it runs."""
+        return self._balance_min_tokens - self.prefill_order.held
+
+    def _cost_admits(self, batched_tokens: int) -> bool:
+        """Whether the step's target cost lets another waiting request in. Past
+        it, the step still fills to the balancing floor."""
+        return (
+            self._tick_cost < self._tick_cost_limit
+            or batched_tokens < self._balance_floor()
+        )
 
     def _decode_candidates(self):
         """Running rows eligible for decode in this step, in scheduling order."""
@@ -2485,12 +2499,13 @@ class Scheduler:
         `budget` is what prefill may spend this step: the whole
         `max_num_batched_tokens` unless decode-first reservation has held back
         the in-flight decodes' share."""
-        cap_from = resume if cap_from is None else cap_from
-        remaining = seq.num_tokens - start
-        if 0 < self.long_prefill_token_threshold < seq.num_tokens - cap_from:
-            remaining = self.long_prefill_token_threshold + cap_from - start
         chunk = self._chunked_prefill_size(
-            remaining,
+            chunk_rows(
+                seq,
+                start,
+                resume if cap_from is None else cap_from,
+                self.long_prefill_token_threshold,
+            ),
             self._prefill_room(batched_tokens, start, budget),
             batched_tokens,
             history_len=start,
@@ -3814,7 +3829,7 @@ class Scheduler:
             and heads_left > 0
             and num_seqs_prefill < self.max_num_seqs
             and num_batched_tokens < prefill_budget
-            and self._tick_cost < self._tick_cost_limit
+            and self._cost_admits(num_batched_tokens)
         ):
             admission.num_batched_tokens = num_batched_tokens
             admission.num_running = len(self.running)
