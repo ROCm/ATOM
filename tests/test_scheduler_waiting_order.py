@@ -25,6 +25,7 @@ from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
     ShortestFirstAdmission,
     choose_prefill_order,
+    choose_step_limit,
 )
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Replay, SequenceStatus
@@ -688,6 +689,10 @@ def test_context_cap_counts_a_prompt_in_progress_once(
     head = seq_factory(list(range(50_000, 50_120)))
     sched.add(head)
     assert set(_capped_step(sched)) == {long, head}
+
+
+def test_context_cap_looks_at_nothing_while_it_is_off():
+    assert choose_step_limit(MockConfig()).count_fitting(None, None, [1, 2]) == 2
 
 
 def test_context_cap_counts_a_replays_rows_too(monkeypatch, seq_factory):

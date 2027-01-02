@@ -1795,12 +1795,7 @@ class Scheduler:
         # Not those that the step limit leaves out beside the prompts in progress: the
         # initial ramp goes on while there are fresh ones. Their tokens count: a longer
         # wait fills no step more.
-        ends = [start + chunk for start, chunk in resumed]
-        ends += [start + chunk for _, start, chunk in walk.admitted]
-        fresh = len(walk.admitted)
-        while fresh and not self.step_limit.fits(self, {}, [], *ends):
-            ends.pop()
-            fresh -= 1
+        fresh = self.step_limit.count_fitting(self, resumed, walk.admitted)
         if pending >= budget:
             return True, budget, fresh, False
         return prefillable, pending, fresh, walk.is_budget_stopped

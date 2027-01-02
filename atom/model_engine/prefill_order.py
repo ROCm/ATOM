@@ -465,6 +465,7 @@ class ShortestFirstAdmission(ArrivalOrder):
         if cap <= 0 or slots <= 0 or not sched.waiting:
             return 0
         need = 0
+        limit = sched.step_limit if sched.step_limit.tokens else None
         contexts: list[int] = []
         bm = sched.block_manager
         bypass = sched._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
@@ -490,10 +491,11 @@ class ShortestFirstAdmission(ArrivalOrder):
                 if seq.offload_joint.kv_prefix_tokens > resume:
                     # Phase 2 loads it from the tier first, or the step limit ends
                     # Phase 2 there, for the chunk it would compute without the load.
-                    end = _next_chunk_end(sched, seq, resume, budget)
-                    if sched.step_limit.admits(sched, {}, [], *contexts, end):
-                        continue
-                    break
+                    if limit is not None:
+                        end = _next_chunk_end(sched, seq, resume, budget)
+                        if not limit.admits(sched, {}, [], *contexts, end):
+                            break
+                    continue
                 if (
                     sched._local_prefill_coalescing
                     and sched._waits_for_inflight_prefix(seq, resume)
@@ -504,11 +506,12 @@ class ShortestFirstAdmission(ArrivalOrder):
                     break
                 tokens = _hit_prefill_tokens(bm, seq, resume)
             # The whole prefill, not one long-prefill-capped chunk.
-            contexts.append(seq.num_tokens)
-            if need + tokens > cap or not sched.step_limit.admits(
-                sched, {}, [], *contexts
-            ):
+            if need + tokens > cap:
                 break
+            if limit is not None:
+                contexts.append(seq.num_tokens)
+                if not limit.admits(sched, {}, [], *contexts):
+                    break
             need += tokens
             slots -= 1
         reserve = need
@@ -578,6 +581,23 @@ class ContextCap:
             and seq.id not in sched._checkpoint_holds
         ]
         return self.fits(sched, scheduled_seqs, num_scheduled_tokens, *resumed, *ends)
+
+    def count_fitting(
+        self,
+        sched: Scheduler,
+        resumed: list[tuple[int, int]],
+        admitted: list[tuple[Sequence, int, int]],
+    ) -> int:
+        """How many `admitted` requests a step has room for beside the prompts it has
+        `resumed`, each given by its chunk's start and size."""
+        fresh = len(admitted)
+        if self.tokens:
+            ends = [start + chunk for start, chunk in resumed]
+            ends += [start + chunk for _, start, chunk in admitted]
+            while fresh and not self.fits(sched, {}, [], *ends):
+                ends.pop()
+                fresh -= 1
+        return fresh
 
 
 def choose_step_limit(config: Config) -> ContextCap:
