@@ -163,10 +163,11 @@ def test_a_backed_off_forward_places_checkpoints_from_where_it_resumed():
     """A forward recomputing rows below where it resumed must not be cut at or
     below that point: the state is there already, and a cut there hands the
     next pass the same resume, which backs off again, forever."""
-    calls = []
+    calls, hits = [], []
 
-    def checkpoint_cut(seq, start, end, record=True):
+    def checkpoint_cut(seq, start, end, record=True, hit=None):
         calls.append((start, end))
+        hits.append(hit)
         return 0
 
     scheduler = SimpleNamespace(
@@ -177,10 +178,20 @@ def test_a_backed_off_forward_places_checkpoints_from_where_it_resumed():
         ),
         _requires_atomic_prefill=lambda seq: False,
     )
-    seq = SimpleNamespace(replay_until=6784, replays_hit=False, state_fork_src=-1)
+    seq = SimpleNamespace(
+        replay_until=6784,
+        replays_hit=False,
+        state_fork_src=-1,
+        is_partial_prefill=True,
+    )
     assert Scheduler._finalize_prefill_chunk(scheduler, seq, 6528, 272) == 272
     assert Scheduler._preview_prefill_chunk(scheduler, seq, 6528, 6784, 272) == 272
     assert calls == [(6784, 6800), (6784, 6800)]
+    # Before admission the preview names the hit that admission will record.
+    seq.is_partial_prefill = False
+    for seq.replays_hit in (False, True):
+        Scheduler._preview_prefill_chunk(scheduler, seq, 6528, 6784, 272)
+    assert hits == [None, None, 6784, 6528]
 
 
 def test_a_batch_carries_only_the_forwards_starting_below_their_resume():

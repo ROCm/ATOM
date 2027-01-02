@@ -792,6 +792,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_END_MARGIN": lambda: max(
         0, int(os.getenv("ATOM_STATE_CHECKPOINT_END_MARGIN", "0"))
     ),
+    # Which images the interval ladder (--state-checkpoint-interval-tokens > 0)
+    # leaves. Only a prompt that computes at least this many tokens, past the
+    # cached or loaded prefix it resumes from, gets rungs. 0: every prompt.
+    "ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS": lambda: _nonnegative_int_env(
+        "ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS", 0
+    ),
+    # Most rungs a prompt keeps, the last ones. 0: no limit.
+    "ATOM_STATE_CHECKPOINT_LADDER_MAX_RUNGS": lambda: _nonnegative_int_env(
+        "ATOM_STATE_CHECKPOINT_LADDER_MAX_RUNGS", 0
+    ),
+    # Whether generation keeps an image an interval past the request's last one.
+    "ATOM_STATE_CHECKPOINT_LADDER_DECODE": lambda: _flag_env(
+        "ATOM_STATE_CHECKPOINT_LADDER_DECODE", "1"
+    ),
     # vLLM plugin, state checkpoints: overrides the native checkpoint interval
     # (tokens; 0 = publish no state checkpoint, -1 = no rungs, anchor and demand only).
     # Unset: the model's native default.

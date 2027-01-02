@@ -246,6 +246,17 @@ def test_a_prompt_ending_on_the_grid_keeps_the_anchor_cut():
         assert resumed == anchor, late
 
 
+def test_a_prompt_that_leaves_no_rung_at_its_end_takes_the_late_anchor(monkeypatch):
+    """ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS, asked with the hit that admission
+    will record: the anchor is cut at only where the grid point at the end is kept."""
+    monkeypatch.setenv("ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS", "100")
+    bm = _bm(16, interval=208)
+    seq = Sequence(list(range(100, 100 + 208)), BLOCK, has_per_req_cache=True)
+    bm.can_allocate(seq)
+    assert bm.checkpoint_cut(seq, 0, 208, hit=0) == seq.checkpoint_end_pos > 160
+    assert bm.checkpoint_cut(seq, 160, 208, hit=160) == 0
+
+
 def _covers(bm, tokens, anchor, *, max_tokens=None):
     seq = Sequence(tokens, BLOCK, has_per_req_cache=True)
     if max_tokens is not None:
