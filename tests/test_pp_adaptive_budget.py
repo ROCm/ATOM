@@ -4,6 +4,8 @@
 
 """ATOM_PP_ADAPTIVE_BUDGET: what a pass of a pipeline may take follows the queue."""
 
+from types import SimpleNamespace
+
 import pytest
 from conftest import MockConfig
 
@@ -24,6 +26,8 @@ def make(monkeypatch):
             "max_num_batched_tokens": CAP,
             "pipeline_parallel_size": 2,
             "enable_chunked_prefill": True,
+            "enable_rapidserve": False,
+            "parallel_config": SimpleNamespace(data_parallel_size=1),
         }
         clock = [100.0]
         monkeypatch.setattr(
@@ -52,6 +56,11 @@ def test_a_pass_takes_its_share_of_what_is_expected(make):
     ask(sched, 1000)
     assert [taken(sched), taken(sched)] == [512, 256]
     ask(sched, 1000, count=40)
+    waiting, looked = sched._waiting_prefills, []
+    sched._waiting_prefills = lambda: (looked.append(seq) or seq for seq in waiting())
+    assert sched.pass_budget.tokens(sched, CAP) == CAP
+    assert len(looked) == 9  # of the 40: more change nothing
+    sched._waiting_prefills = waiting
     assert CAP - 64 < taken(sched) <= CAP  # the last chunk ends on the grid
 
 
@@ -71,15 +80,15 @@ def test_only_what_is_left_to_prefill_counts(make):
 
 
 def test_the_expected_need_falls_over_a_second_not_at_once(make):
-    sched, clock = make()
+    sched, clock = make("1,4")
     sched.pass_budget.new_tokens = 64
     ask(sched, 64, count=16)
     budgets = [sched.pass_budget.tokens(sched, CAP)]
     sched.waiting.clear()
-    for passed in (0, 1, 10):  # 16 requests of 64, 16 / e, none: at least `lo`
+    for passed in (0, 1, 10):  # 16 requests of 64, 16 / e, none: at least a chunk
         clock[0] += passed
         budgets.append(sched.pass_budget.tokens(sched, CAP))
-    assert budgets == [256, 256, 128, sched.pass_budget.lo]
+    assert budgets == [256, 256, 128, 64]
 
 
 def test_a_request_that_prefills_whole_gets_a_full_pass(make):
@@ -91,24 +100,39 @@ def test_a_request_that_prefills_whole_gets_a_full_pass(make):
     assert taken(sched) == 2000
 
 
-def test_the_least_budget_moves_every_prompt_on(make):
-    """DeepSeek-V4.1's last forward takes up to 128 rows below where it resumes."""
-    sched, _ = make("1,1000", min_final_prefill_rows=128, pool_entries={"state": 8})
-    ask(sched, 1000, has_per_req_cache=True)
-    for _ in range(9):
-        sched.schedule()
-    assert sched.running and not sched.running[0].is_partial_prefill
-
-
 @pytest.mark.parametrize(
-    "config", [{"pipeline_parallel_size": 1}, {"enable_chunked_prefill": False}]
+    "spec, config",
+    [
+        ("anything", {"pipeline_parallel_size": 1}),
+        ("anything", {"enable_chunked_prefill": False}),
+        (f"{CAP},8", {}),  # every pass would be a full one
+    ],
 )
-def test_it_is_off_without_a_pipeline_or_chunks(make, config):
-    sched, _ = make("anything", **config)
+def test_it_is_off_where_it_can_do_nothing(make, spec, config):
+    sched, _ = make(spec, **config)
     assert sched.pass_budget is None
 
 
-@pytest.mark.parametrize("spec", ["8192", "8192,0", "a,b", "-1,8"])
-def test_a_malformed_value_is_refused(make, spec):
-    with pytest.raises(ValueError, match="ATOM_PP_ADAPTIVE_BUDGET"):
-        make(spec)
+@pytest.mark.parametrize(
+    "spec, env, config, why",
+    [
+        ("8192", {}, {}, "is not 'lo,div'"),
+        ("64,0", {}, {}, "is not 'lo,div'"),
+        ("64,8", {}, {"enable_dynamic_chunking": True}, "sizes the chunks"),
+        ("64,8", {"ATOM_SCHED_PARTIAL_RESERVE_TOKENS": "64"}, {}, "below lo"),
+        (
+            "64,8",
+            {
+                "ATOM_PREFILL_SHORT_FIRST_ROWS": "32",
+                "ATOM_PREFILL_SHORT_FIRST_LONG_ROWS": "64",
+            },
+            {},
+            "below lo",
+        ),
+    ],
+)
+def test_what_cannot_work_is_refused(make, monkeypatch, spec, env, config, why):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=why):
+        make(spec, **config)

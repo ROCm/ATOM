@@ -2317,7 +2317,8 @@ class Scheduler:
         ever running.
 
         `budget` replaces `max_num_batched_tokens` as the batch budget when
-        decode-first reservation has held back the in-flight decodes' share."""
+        decode-first reservation has held back the in-flight decodes' share, or
+        `pass_budget` a part of the pass."""
         cap_room = budget - batched_tokens
         if self._tick_cost_limit == math.inf or (
             atomic_prefill and self._tick_cost == 0
@@ -2488,7 +2489,7 @@ class Scheduler:
 
         `budget` is what prefill may spend this step: the whole
         `max_num_batched_tokens` unless decode-first reservation has held back
-        the in-flight decodes' share."""
+        the in-flight decodes' share, or `pass_budget` a part of the pass."""
         cap_from = resume if cap_from is None else cap_from
         remaining = seq.num_tokens - start
         if 0 < self.long_prefill_token_threshold < seq.num_tokens - cap_from:
@@ -2513,7 +2514,8 @@ class Scheduler:
     ) -> tuple[int, int]:
         """Phase 1 of `_schedule`: the next chunk of every partial prefill in
         `seqs` (`running`, or the part of it the prefill order names), until
-        one gets no room within `budget` (`_prefill_limits().tokens`)."""
+        one gets no room within `budget` (`_prefill_limits().tokens`, or what
+        `pass_budget` leaves of it)."""
         for seq in seqs:
             if num_seqs_prefill >= self.max_num_seqs:
                 break
