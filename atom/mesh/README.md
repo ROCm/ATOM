@@ -464,9 +464,14 @@ One that asks for prompt logprobs (`prompt_logprobs`, a chat's `echo`, or a
 completion's `echo` with `logprobs`): the engine reads no cached block for it, on its
 device or from a store. `cache_aware` and `agentic` credit it nothing a worker holds,
 place it by load and charge its whole prompt; the tree learns where its text went,
-behind its salt's digest where it has a salt too. Both keep their tokens, which size
-them. The router reads these fields from a request as it is sent over HTTP; over gRPC
-it sends an engine none of them.
+behind its salt's digest where it has a salt too. `dp_sticky` keeps its session on
+its worker and, in a prefill pool, charges it its whole prompt. Both keep their
+tokens, which size them. The router reads these fields from a request as it is sent
+over HTTP; over gRPC it sends an engine none of them. It reads neither kind of an
+SGLang backend's request: one with a `cache_salt` or an `extra_key`, which that
+engine keys its radix cache by, is matched across them, and a `/generate` request
+with `logprob_start_len`, for which the engine matches that many tokens at most, is
+credited its whole match.
 
 `--kv-events` follows each worker's DP ranks at the KV event sources the worker
 reports at `/kv_event_sources`. ATOM and vLLM serve it. Start vLLM with KV events

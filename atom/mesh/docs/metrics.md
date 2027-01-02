@@ -140,7 +140,8 @@ router prunes the tree on its own schedule (`--eviction-interval`,
 reuse rather than measuring it. `imbalanced` and `no_tree` skip the lookup, so
 neither records a ratio and the histogram count can be lower than the
 `cache_aware` decision count. Mass above the threshold corresponds to `affinity`;
-mass near 0 comes from first turns and unrelated prompts.
+mass near 0 comes from first turns, unrelated prompts and requests a vLLM engine
+reads no cached block for, whose match is not looked for and recorded as 0.
 
 ### Selected worker's active requests
 
@@ -176,7 +177,8 @@ the least-loaded worker (`no_session`). Its branches:
   `inherit`, `rebind`, `expired`, `rebalance`) or a request without a session
   its whole prompt, in tokens or its routing text at 4 bytes a token, and a
   `hit` only what its prompt grew by since the session's previous request (a
-  prompt that shrank is charged whole). The PD routers charge these tokens to
+  prompt that shrank is charged whole, and so is a request a vLLM engine reads no
+  cached block for). The PD routers charge these tokens to
   the prefill worker and release them when the prefill leg ends;
 - `inherit`: first request of a session whose `x-dynamo-parent-session-id`
   header names another session that is pinned, not idle for too long, has no

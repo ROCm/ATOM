@@ -567,7 +567,8 @@ pub(crate) struct SessionProfile {
     /// The load `moves` compares workers by. In a PD prefill pool
     /// ([`LoadSignal::PrefillTokens`]) the table also charges each request its
     /// prompt: a placement the whole prompt, a hit only what it grew by since
-    /// the session's last request.
+    /// the session's last request, or the whole prompt where its engine reads
+    /// no cached block for it.
     pub load: LoadSignal,
     /// When an established session leaves its worker; `None`: never.
     pub moves: Option<MoveRule>,
@@ -752,10 +753,22 @@ impl SessionAffinityPolicy {
         (counts[index] as f64 <= fewest as f64 + slack).then_some(index)
     }
 
-    /// A hit on `workers[index]`; in a prefill pool the decision carries
-    /// `charge`, the prompt's growth.
-    fn hit(&self, index: usize, charge: Option<usize>) -> (Option<usize>, RouteDecision) {
+    /// A hit on `workers[index]`; in a prefill pool the decision carries its
+    /// charge: `growth`, what the prompt grew by, or the whole prompt of a
+    /// request its engine reads no cached block for, which its worker computes
+    /// whatever its cache holds of the session.
+    fn hit(
+        &self,
+        index: usize,
+        growth: Option<usize>,
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
         let mut decision = RouteDecision::branch(AFFINITY_HIT);
+        let charge = if info.prefix_cache.is_read() {
+            growth
+        } else {
+            prompt_tokens(info)
+        };
         decision.prefill_tokens = self.charged(charge);
         (Some(index), decision)
     }
@@ -832,7 +845,7 @@ impl SessionAffinityPolicy {
         // A rebalance whose pick is the bound worker is no move: the session
         // stays, charged as a hit.
         if bound == Some(selected) {
-            return self.hit(selected, self.table.hit_charge(key, prompt));
+            return self.hit(selected, self.table.hit_charge(key, prompt), info);
         }
         self.table.bind(
             key,
@@ -921,7 +934,7 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         // The workers the session failed on since its last hit, which a hit
         // forgets: a move measures against, and moves away from, them.
         let avoided = match self.table.lookup(&key, workers, now, prompt, stays) {
-            Lookup::Hit { index, charge } => return self.hit(index, charge),
+            Lookup::Hit { index, charge } => return self.hit(index, charge, info),
             Lookup::Leave { avoid, .. } | Lookup::Miss { avoid, .. } => avoid,
         };
 
@@ -959,7 +972,7 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                 }
                 placed
             }
-            Lookup::Hit { index, charge } => self.hit(index, charge),
+            Lookup::Hit { index, charge } => self.hit(index, charge, info),
             Lookup::Miss { result, avoid } => {
                 if result == AFFINITY_NEW && self.profile.inherit_parent {
                     if let Some(index) = self.parent_index(info.headers, workers, now) {
