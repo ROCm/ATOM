@@ -49,6 +49,7 @@ from atom.kv_transfer.disaggregation.types import (
     StateStoreOperationId,
 )
 from atom.kv_transfer.offload import atom_lmcache_staging
+from atom.kv_transfer.offload._offload_common import OffloadExecutor
 from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES, chunk_digest
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
@@ -238,7 +239,15 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
         # checkpoint with `swa_tail_from_image`; the connector is built before the runner has sized the checkpoint, so registration decides
         self._swa_image = False
         self._swa_export = None
-        self._swa_store_ex = None
+        # Neither pool starts a thread before its first job. The first is for the tail stores,
+        # not the save executor: a tail waits for no chunk save, and a backlog of those (a minute under load) must not hold an image's units leased
+        self._swa_store_ex = OffloadExecutor(
+            max_workers=2, thread_name_prefix="swa-tail-store"
+        )
+        # for the tail loads the slot reaper hands over (a Store over tcp)
+        self._swa_tail_ex = OffloadExecutor(
+            max_workers=2, thread_name_prefix="swa-tail-load"
+        )
         if self._swa_on:
             inner = (
                 self._do_save_req
@@ -503,24 +512,13 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             super()._start_legs(metadata)
 
     def close(self) -> None:
-        ex, self._swa_store_ex = self._swa_store_ex, None
-        if ex is not None:
-            ex.shutdown(wait=True)
+        self._swa_store_ex.shutdown(wait=True)
         super().close()
 
-    def _swa_store_executor(self):
-        ex = self._swa_store_ex
-        if ex is None:
-            with _SWA_TAIL_LOCK:
-                ex = self._swa_store_ex
-                if ex is None:
-                    from concurrent.futures import ThreadPoolExecutor
-
-                    # not the save executor: a tail waits for no chunk save, and a backlog of those (a minute under load) must not hold an image's units leased
-                    ex = self._swa_store_ex = ThreadPoolExecutor(
-                        max_workers=2, thread_name_prefix="swa-tail-store"
-                    )
-        return ex
+    def _stop_client_users(self) -> bool:
+        # Closing the client under a tail load's get crashes the process. The pool refuses a tail handed over after this, and its load is reported failed.
+        self._swa_tail_ex.shutdown(wait=True)
+        return super()._stop_client_users()
 
     def _swa_tail_report(self, channel: str, operation, ok: bool) -> None:
         with self._lock:
@@ -553,8 +551,8 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             return
         for st in stores:
             try:
-                self._swa_store_executor().submit(self._swa_tail_job, st, fence)
-            except Exception:  # executor shut down: nothing was read
+                self._swa_store_ex.submit(self._swa_tail_job, st, fence)
+            except Exception:  # shut down, or no thread: nothing was or will be read
                 logger.exception("[SWA-HYBRID] tail job could not be scheduled")
                 self._swa_tail_fail_unread([st])
 
@@ -705,30 +703,17 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             # The unpack-ahead path reports from the reaper thread, which is also the only thread that returns the slots of the windows queued behind this
             # call: a tail load blocking here on `pool.acquire` while the load threads hold the slots would never wake (nor would the reaper).
             try:
-                self._swa_tail_executor().submit(self._tail_then_report, req, ok, sl)
+                self._swa_tail_ex.submit(self._tail_then_report, req, ok, sl)
                 return
             except (
                 Exception
-            ):  # executor unavailable (shutdown): report the load as failed, the request is prefilled
+            ):  # executor shut down, or no thread for it: report the load as failed, the request is prefilled
                 logger.exception(
                     "[SWA-HYBRID] tail load could not be scheduled req=%s", req.req_id
                 )
                 ok = False
                 sl = None
         self._tail_then_report(req, ok, sl)
-
-    def _swa_tail_executor(self):
-        ex = getattr(self, "_swa_tail_ex", None)
-        if ex is None:
-            with _SWA_TAIL_LOCK:
-                ex = getattr(self, "_swa_tail_ex", None)
-                if ex is None:
-                    from concurrent.futures import ThreadPoolExecutor
-
-                    ex = self._swa_tail_ex = ThreadPoolExecutor(
-                        max_workers=2, thread_name_prefix="swa-tail-load"
-                    )
-        return ex
 
     def _tail_then_report(self, req: LMCacheReqMeta, ok: bool, sl) -> None:
         if ok and sl is not None:

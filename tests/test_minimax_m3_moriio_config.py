@@ -38,7 +38,7 @@ def test_the_fp8_layout_over_moriio_is_admitted():
 @pytest.mark.parametrize(
     ("kw", "match"),
     [
-        ({"kv_cache_dtype": "bf16"}, "got --kv-cache-dtype bf16 and"),
+        ({"kv_cache_dtype": "bf16"}, "nvfp4 on gfx950, got --kv-cache-dtype bf16"),
         ({"index_cache_dtype": "bf16"}, "and --index-cache-dtype bf16"),
         ({"index_cache_dtype": "fp4"}, "and --index-cache-dtype fp4"),
         ({"index_cache_dtype": "nvfp4"}, "and --index-cache-dtype nvfp4"),
@@ -48,6 +48,12 @@ def test_the_fp8_layout_over_moriio_is_admitted():
 def test_other_layouts_over_moriio_are_refused(kw, match):
     with pytest.raises(ValueError, match=match):
         check(**kw)
+
+
+def test_the_fabric_refusal_offers_fp8_alone():
+    fabric = {"kv_connector": "moriio", "moriio_backend": "fabric"}
+    with pytest.raises(ValueError, match="--index-cache-dtype both fp8, got"):
+        check(kv_transfer_config=fabric, kv_cache_dtype="bf16")
 
 
 @pytest.mark.parametrize(

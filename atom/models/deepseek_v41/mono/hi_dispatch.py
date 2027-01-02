@@ -114,8 +114,8 @@ class HiDecodeModel(MonoDecodeModel):
         # (``lean_host``). The begin-step expands ATOM's embedding rows into layer 0's streams.
         hidden_in = model.embed(input_ids)
         model.begin_forward(hidden_in.view(1, rows, -1), None)
-        # Engram staging's side-stream all-gather spins on CUs until every rank joins it: beside a kernel that needs
-        # every CU resident it deadlocks, so it ends before the first one
+        # close Engram staging's side-stream fork (only the lookup runs there; the private all-gather is the compute
+        # stream's, at the first Engram layer's consume) before the first kernel that needs every CU resident
         rows_staged = metadata.engram_embeddings
         if getattr(rows_staged, "stage", None) is not None:
             rows_staged.join()

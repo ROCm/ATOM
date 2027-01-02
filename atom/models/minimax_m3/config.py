@@ -71,9 +71,13 @@ def _fp4_kv_refusal(config) -> str | None:
         if config.kv_cache_dtype == "nvfp4":
             from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
+            movers = KVConnectorFactory.nvfp4_page_connectors()
+            leaves = KVConnectorFactory.leaf_connectors(config) or ()
+            others = sorted({name for name, _ in leaves} - set(movers))
             return (
                 "it runs with KV offload or --kv-transfer-config only under "
-                + ", ".join(KVConnectorFactory.nvfp4_page_connectors())
+                + ", ".join(movers)
+                + (f", not under {', '.join(others)}" if others else "")
             )
         return "it does not run with KV offload or --kv-transfer-config"
     if config.sequence_parallel_size > 1:
@@ -100,24 +104,28 @@ def _fp4_kv_refusal(config) -> str | None:
 
 def _mha_page_region_refusal(config) -> str | None:
     """Why MiniMax-M3 cannot run over a transport declaring
-    ``restricts_mha_page_regions``, or None. Only fp8 KV with fp8 index keys is
-    admitted on that path, and no speculative draft but one whose window is
-    per-request state: the page regions are the target's, and a slot moves the
-    window where the transport can (`draft_window_refusal`)."""
+    ``restricts_mha_page_regions``, or None. Only KV and index keys both fp8, or over
+    RDMA both nvfp4, are admitted on that path, and no speculative draft but one
+    whose window is per-request state: the page regions are the target's, and a slot
+    moves the window where the transport can (`draft_window_refusal`)."""
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
     from atom.spec_decode.draft_window import draft_window
 
     if config.kv_cache_dtype in FP4_CACHE_DTYPES or not config.kv_transfer_config:
-        # an FP4 KV keeps its own transport rules (`_fp4_kv_refusal`)
+        # an FP4 KV keeps its own transport rules (`_fp4_kv_refusal`), and its draft
+        # is refused by its dtype (`draft_dtype_moves`)
         return None
     restrictors = KVConnectorFactory.topology_mha_page_region_restrictors(config)
     if not restrictors:
         return None
     who = ", ".join(restrictors)
     if config.kv_cache_dtype != "fp8" or config.index_cache_dtype != "fp8":
+        nvfp4_clause = ""
+        if KVConnectorFactory.topology_moves_nvfp4_pages(config):
+            nvfp4_clause = ", or both nvfp4 on gfx950"
         return (
             f"MiniMax-M3 over {who} (--kv-transfer-config): it runs with "
-            "--kv-cache-dtype fp8 and --index-cache-dtype fp8 only, got "
+            f"--kv-cache-dtype and --index-cache-dtype both fp8{nvfp4_clause}, got "
             f"--kv-cache-dtype {config.kv_cache_dtype} and "
             f"--index-cache-dtype {config.index_cache_dtype}"
         )
@@ -145,9 +153,10 @@ def validate_runtime_config(config):
       or ``--kv-transfer-config`` (an NVFP4 KV excepted where every transport, ``multi`` expanded, is
       registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV.
 
-    Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only fp8 KV
-    with fp8 index keys is admitted, and no speculative draft but one that keeps its
-    window as per-request state; any other layout is refused at startup.
+    Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only KV and
+    index keys both fp8, or over RDMA both nvfp4, are admitted, and no speculative
+    draft but one that keeps its window as per-request state; any other layout is
+    refused at startup.
     """
     why = _mha_page_region_refusal(config)
     if why is not None:
