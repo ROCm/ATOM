@@ -242,8 +242,9 @@ def test_mha_page_region_restrictors_names_moriio_only():
 
 
 def test_nvfp4_pages_move_only_where_every_transport_declares_it():
-    """`moves_nvfp4_pages` on the registration: LMCache offload, Mooncake P/D and
-    the Store, alone or in a `multi`; one other transport beside them says no."""
+    """`moves_nvfp4_pages` on the registration: LMCache offload, Mooncake P/D, the
+    Store and MoRIIO P/D over RDMA, alone or in a `multi`; one other transport beside
+    them, or MoRIIO's fabric backend, says no."""
     pd, store = {"kv_connector": "mooncake"}, {"kv_connector": "mooncake_store"}
     lmcache = {"kv_connector": "lmcache_offload"}
 
@@ -259,9 +260,12 @@ def test_nvfp4_pages_move_only_where_every_transport_declares_it():
         "lmcache_offload",
         "mooncake",
         "mooncake_store",
+        "moriio",
     )
+    moriio = {"kv_connector": "moriio"}
+    assert moves(moriio) and not moves({**moriio, "moriio_backend": "fabric"})
     assert moves(pd) and moves(store) and moves(lmcache)
     assert moves(multi(pd, store)) and moves(multi(pd, lmcache))
     assert not moves(multi(pd, {"kv_connector": "lmcache_mp"}))
-    assert not moves({"kv_connector": "moriio"}) and not moves({})
+    assert not moves({})
     assert not moves(multi())  # unparsable: `_build_subconnectors` raises on it

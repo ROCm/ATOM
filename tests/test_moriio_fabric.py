@@ -271,6 +271,18 @@ class FabricPrimitivesAndConfigTest(unittest.TestCase):
                     make_config(prod_kv, **{bad_field: 2})
                 )
 
+        # RDMA: pipeline stages alone are refused, for every model.
+        rdma = {"kv_connector": "moriio", "kv_role": "kv_producer"}
+        multi_rdma = {"kv_connector": "multi", "connectors": [rdma]}
+        KVConnectorFactory.validate_config(
+            make_config(rdma, prefill_context_parallel_size=2)
+        )
+        for cfg in (rdma, multi_rdma):
+            with self.assertRaisesRegex(ValueError, "pipeline_parallel_size=1, got 2"):
+                KVConnectorFactory.validate_config(
+                    make_config(cfg, pipeline_parallel_size=2)
+                )
+
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ATOM_MORIIO_MODE", None)
             for bad_kv in (
