@@ -624,8 +624,10 @@ def test_rdma_online_load_error_still_finalizes_and_preserves_original(
 
 def test_bf16_rdma_loads_views_without_staging(monkeypatch):
     calls = []
+    order = []
 
     def receive_weight_stream(*args, **kwargs):
+        order.append("load")
         calls.append(kwargs)
         return {"weights": 1.0}
 
@@ -633,6 +635,11 @@ def test_bf16_rdma_loads_views_without_staging(monkeypatch):
     fake_platforms.current_platform = SimpleNamespace(device_type="cpu")
     monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
     monkeypatch.setitem(sys.modules, "vllm.platforms", fake_platforms)
+    loader_utils = ModuleType("vllm.model_executor.model_loader.utils")
+    loader_utils.process_weights_after_loading = lambda *args: order.append(args)
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.model_loader.utils", loader_utils
+    )
     monkeypatch.setattr(rdma, "receive_weight_stream", receive_weight_stream)
     monkeypatch.setattr(fp8_utils, "is_online_quant_model", lambda config: False)
 
@@ -649,6 +656,24 @@ def test_bf16_rdma_loads_views_without_staging(monkeypatch):
 
     assert [c["staging"] for c in calls] == ["none"]
     assert calls[0]["streamed_scales"] is False
+    # The load writes checkpoint layout, so vLLM's post-load step runs after it.
+    model_runner = worker.model_runner
+    assert order == [
+        "load",
+        (model_runner.model, model_runner.vllm_config.model_config, worker.device),
+    ]
+
+
+def test_online_finalize_runs_the_model_level_step_after_the_layers(monkeypatch):
+    order = []
+    reload = ModuleType("vllm.model_executor.model_loader.reload")
+    reload.finalize_layerwise_reload = lambda *args: order.append("layers")
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload)
+    model = SimpleNamespace(process_weights_after_loading=lambda: order.append("model"))
+
+    fp8_utils.finalize_online_quantized_weights_loading(model, object())
+
+    assert order == ["layers", "model"]
 
 
 def test_online_rdma_stages_to_the_requested_device(monkeypatch):
