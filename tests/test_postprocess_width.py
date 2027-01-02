@@ -15,6 +15,7 @@ the wiring runs there too; nothing here touches a GPU.
 import sys
 import types
 from typing import NamedTuple
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -821,3 +822,42 @@ def test_a_ratio_verified_tp_step_hands_out_its_ids_without_a_broadcast(
     # the ids handed on are the verify's own unless rank 0's were broadcast
     assert (handed["ids"] is verified) is (not broadcasts)
     assert torch.equal(handed["ids"], verified)
+
+
+def test_the_verifys_next_ids_go_on_unless_rank_0s_ids_replace_its_own(monkeypatch):
+    """ATOM_VERIFY_NEXT_IDS: the ids a verify wrote seed the draft and the next step;
+    without them, or where rank 0's ids replace this rank's, they are gathered."""
+    i32 = {"dtype": torch.int32}
+    mine = torch.tensor([[1, 2, -1], [3, -1, -1]], **i32)
+    rank_0s = torch.tensor([[1, 7, -1], [8, -1, -1]], **i32)
+    status = torch.tensor([[1, 0], [1, 2], [1, 3]], **i32)
+    written = torch.tensor([20, 30, 99], **i32)  # the last is a pad row's
+    group = types.SimpleNamespace(world_size=2, broadcast=lambda ids, src: rank_0s)
+    context = types.SimpleNamespace(spec_decode_metadata=object())
+    monkeypatch.setattr(mod, "get_tp_group", lambda: group)
+    monkeypatch.setattr(mod, "get_pcp_group", lambda: group)
+    monkeypatch.setattr(mod, "get_forward_context", lambda: context)
+    runner, batch, drafted = _runner({}), _batch(2), []
+    batch.num_spec_step = 2
+    runner.drafter = types.SimpleNamespace(lossless=None)
+    runner._draft_or_commit = lambda batch, hidden, ids, *rest: drafted.append(ids)
+    runner.tokenID_processor = mock.MagicMock(
+        is_deferred_out=True, prepare_sampled_ids=lambda *a, **k: ({}, {})
+    )
+
+    def seeds(verified, ids_agree=True):
+        runner.verify_head = types.SimpleNamespace(ids_agree=ids_agree)
+        output = mod.LmHeadOutput(verified, None)
+        runner.postprocess(batch, _sampling(batch, True), output, None)
+        assert runner.tokenID_processor.prev_token_ids is drafted[-1]
+        return drafted[-1].tolist()
+
+    verify_output = sys.modules[mod.IdVerifiers.__module__].VerifyOutput
+    wrote = verify_output(mine, status, written)
+    assert seeds(wrote) == [20, 30]
+    assert seeds(wrote._replace(next_ids=None)) == [2, 3]
+    # Muse Spark's head has an output of its own, without the field
+    assert seeds(types.SimpleNamespace(token_ids=mine, spec_status=status)) == [2, 3]
+    assert seeds(wrote, ids_agree=False) == [7, 8]
+    monkeypatch.setattr(mod, "pcp_is_enabled", lambda: True)
+    assert seeds(wrote) == [7, 8]

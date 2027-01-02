@@ -152,7 +152,8 @@ is specific to one model, and a model that uses neither runs exactly as before.
   with a TP-sharded DSpark draft (`DSparkLossless.ratio_spec.ids_agree`; never under
   PCP/SP), and each request's next id (the next forward's
   ids, the drafter's anchor) is gathered from those ids (rank 0's where
-  broadcast).
+  broadcast). With `ATOM_VERIFY_NEXT_IDS` a verify from a head's ids writes it
+  itself (`VerifyOutput.next_ids`): no gather, unless the ids were broadcast.
 - **The deferrable status wait.** An attention builder may say a step consumes
   the previous verify's verdict on the device rather than its host-side status
   (`AttentionMetadataBuilder.consumes_device_verdict`, asked once a step in

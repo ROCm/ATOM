@@ -1082,6 +1082,7 @@ def test_forced_rates_reach_every_filter_and_change_the_compiled_key(plans):
 
 
 def test_triton_head_prepares_scheduled_widths_in_linear_storage(monkeypatch):
+    monkeypatch.setenv("ATOM_VERIFY_NEXT_IDS", "1")
     verifiers = verify_ids.IdVerifiers(6, "cpu", None, lambda: None, lambda: None)
     lm = SimpleNamespace(weight=torch.empty(1))
     verify = head_mod.ArgmaxVerifyHead(lm, verifiers, lambda: None, 43)
@@ -1097,10 +1098,11 @@ def test_triton_head_prepares_scheduled_widths_in_linear_storage(monkeypatch):
         assert current is verifiers.of(n)
         assert current.out.shape == (n // 6, 6)
         assert current.spec_status.shape == (3, n // 6)
+        assert current.next_ids.shape == (n // 6,)
         assert current.target.tolist() == [i for i in range(n) if i % 6 != 5]
         assert current.bonus.tolist() == list(range(5, n, 6))
         assert current.cu.tolist() == list(range(5, n // 6 * 5 + 1, 5))
-        for name in ("target", "bonus", "cu", "spec_status", "out"):
+        for name in ("target", "bonus", "cu", "spec_status", "out", "next_ids"):
             buf = getattr(current, name)
             assert buf.is_contiguous()
             assert buf.data_ptr() == getattr(full, name).data_ptr()

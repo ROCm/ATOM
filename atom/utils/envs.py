@@ -1725,6 +1725,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_RELAXED_MTP": lambda: (
         os.getenv("ATOM_ENABLE_RELAXED_MTP", "0").lower() == "1"
     ),
+    # The verify from a head's own ids (`verify_ids`) also writes each request's last
+    # emitted token, which the runner otherwise gathers from the emitted ids in a launch
+    # of its own. Same values. Read when the verify head is bound.
+    "ATOM_VERIFY_NEXT_IDS": lambda: _flag_env("ATOM_VERIFY_NEXT_IDS"),
     # --- API image input ---
     # Let image URLs in API requests reach any address, through the system
     # proxy if one is set. By default they must resolve to public addresses.
