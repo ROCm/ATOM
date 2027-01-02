@@ -4666,8 +4666,14 @@ class ModelRunner:
             self._pp_last_async_out
             and not need_logprobs
             and constraints is None
-            and not hasattr(self, "drafter")
+            and (
+                not hasattr(self, "drafter")
+                # One that proposes reports its drafts with the ids.
+                or (self.drafter.context_kv_only and envs.ATOM_PP_LAST_STAGE_AHEAD)
+            )
         ):
+            if hasattr(self, "drafter"):
+                self._commit_target_step(batch, anchors)
             return self._defer_pp_last_output(batch, sampled_tokens)
         # The ids about to leave must belong to a step the model still stands behind (a step that timed out raises here).
         if self._settle_outputs is not None:
