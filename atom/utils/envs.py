@@ -1372,6 +1372,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # WARNING, ...); applied by atom.utils.set_atom_log_level(), which turns
     # NOTSET and unknown names into INFO.
     "ATOM_LOG_LEVEL": lambda: os.getenv("ATOM_LOG_LEVEL", "INFO"),
+    # Write log lines on a thread of their own (`ThreadedConsoleHandler`), so that a line
+    # below a warning waits neither for a busy disk nor for the interpreter's lock; a
+    # warning or an error still waits until it is written, 5 s at most.
+    "ATOM_LOG_THREAD": lambda: _flag_env("ATOM_LOG_THREAD"),
     # RTL (rocm-trace-lite) GPU kernel tracing. No Python code outside tests
     # consumes this value: it names the output directory that
     # .github/scripts/atom_test.sh passes to `rtl trace -o` when
