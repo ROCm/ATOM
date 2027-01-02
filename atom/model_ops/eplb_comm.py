@@ -12,9 +12,11 @@ makes once for all of a manager's placements:
     EP ranks, apart from the EP group the forward's collectives run on);
     synchronous only.
   - ``mori_cco``: MoRI CCO symmetric window (``alloc_mem`` +
-    ``register_window`` + ``DevCommHandle`` flat LSA VA); senders copy rows
-    straight from the live weights into the peers' windows with one batched
-    Triton kernel. Needs every EP rank in one LSA domain
+    ``register_window`` + ``DevCommHandle`` flat LSA VA); for unplaced layers,
+    senders copy rows straight from the live weights into the peers' windows
+    with one batched Triton kernel (zero send-staging copy), whereas for
+    IOD-placed layers sent experts are copied into a send staging buffer
+    first. Needs every EP rank in one LSA domain
     (``lsa_size >= world_size``): intra-node XGMI, or one scale-up fabric.
   - ``mori_io_fabric``: MoRIIO ``BackendType.FABRIC`` sender push
     (``session.batch_write``) over a ``mori.io.fabric_alloc`` slab of
@@ -1444,10 +1446,12 @@ class MoriCcoSymmMemEplbCommunicator(_MoriEplbCommunicator):
         via ``cco_comm.alloc_mem`` + ``cco_comm.register_window``, resolves
         every peer's flat LSA VA via ``cco_comm.create_dev_comm()``, and wraps
         ONLY the local receive window into typed PyTorch tensor views on CUDA.
-      - Senders write directly from live PyTorch weights into peers' symmetric
-        receive windows via a single batched persistent Triton kernel targeting
-        raw int64 peer LSA VAs (zero send staging copy, zero RCCL, zero HIP
-        memcpy onto peer CCO windows, bounded CU footprint).
+      - For unplaced layers, senders write directly from live PyTorch weights
+        into peers' symmetric receive windows via a single batched persistent
+        Triton kernel targeting raw int64 peer LSA VAs (zero send staging copy);
+        IOD-placed layers first stage sent experts into a send buffer before
+        transfer (zero RCCL, zero HIP memcpy onto peer CCO windows, bounded CU
+        footprint).
       - Uses CPU-only Gloo barriers so cooperative MegaMoE kernels never
         deadlock.
     """
