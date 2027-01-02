@@ -22,6 +22,8 @@ def _config():
         index_cache_dtype="fp8",
         kv_cache_block_size=256,
         tensor_parallel_size=4,
+        pipeline_parallel_size=1,
+        parallel_config=None,
         decode_context_parallel_size=2,
         dcp_config=SimpleNamespace(interleave_size=1),
         speculative_config=SimpleNamespace(
