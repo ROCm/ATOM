@@ -127,6 +127,19 @@ def test_the_m3_tp1_prefill_switch_keys_the_compile_cache(monkeypatch):
     assert _hash(tensor_parallel_size=1, kv_transfer_config=producer) != on
 
 
+def test_the_pp_mlp_shift_keys_the_compile_cache(monkeypatch):
+    # It and the partition decide which halves of layers a stage's graph has.
+    monkeypatch.delenv("ATOM_PP_MLP_SHIFT", raising=False)
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "3,4,2")
+    assert "pp_mlp_shift" not in _hashed_factors(monkeypatch)
+    keys = {_hash()}
+    for shift, partition in (("1,0", "3,4,2"), ("0,1", "3,4,2"), ("1,0", "4,3,2")):
+        monkeypatch.setenv("ATOM_PP_MLP_SHIFT", shift)
+        monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+        keys.add(_hash())
+    assert len(keys) == 4
+
+
 # -- extensions ---------------------------------------------------------------------
 
 

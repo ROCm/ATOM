@@ -84,6 +84,11 @@ pp_speculative_methods = {
 }
 
 
+# Architectures whose decoder layers can be built in halves, so that a pipeline stage
+# border may lie between a layer's attention and its MLP (models.pp_mlp_shift).
+pp_mlp_shift_architectures = frozenset({"KimiK3ForConditionalGeneration"})
+
+
 def pp_speculative_method(atom_config) -> str | None:
     """The configured speculative method, or None when there is none."""
     spec = atom_config.speculative_config

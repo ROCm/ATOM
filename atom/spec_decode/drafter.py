@@ -177,9 +177,15 @@ def _resolve_embedding(target_model: nn.Module) -> nn.Module:
 def tap_is_resident(layers: nn.Module, lid: int) -> bool:
     """Whether aux tap ``lid`` runs on this PP stage: a layer owned by another
     stage is a ``PPMissingLayer``, and the embedding (``-1``) runs on the stage
-    that owns layer 0. Out-of-range ids are not resident."""
-    lid = 0 if lid == -1 else lid
-    return 0 <= lid < len(layers) and not isinstance(layers[lid], PPMissingLayer)
+    that owns layer 0. A stage border inside a layer (``ATOM_PP_MLP_SHIFT``)
+    leaves a half on either side: the layer's output comes from its MLP, and the
+    embedding goes with the attention. Out-of-range ids are not resident."""
+    lid, half = (0, "has_attention") if lid == -1 else (lid, "has_mlp")
+    return (
+        0 <= lid < len(layers)
+        and not isinstance(layers[lid], PPMissingLayer)
+        and getattr(layers[lid], half, True)
+    )
 
 
 def check_shared_embedding(draft: nn.Module) -> None:
