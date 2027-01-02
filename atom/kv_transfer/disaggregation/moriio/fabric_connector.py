@@ -304,12 +304,28 @@ class MoRIIOFabricConnector(MoRIIOConnector):
     ) -> None:
         self._verify_page_dst[req_id] = (dst, dst_slot)
 
+    def _block_rows(self, block_ids: list[int]) -> torch.Tensor:
+        device = self._page_views[0].device
+        return torch.as_tensor(block_ids, dtype=torch.int64, device=device)
+
+    def _page_sums(self, rows: torch.Tensor) -> list[torch.Tensor]:
+        """Position-weighted byte digest of the blocks ``rows`` in each PAGE region."""
+        return [_select_sum(view, rows) for view in self._page_views]
+
+    def _verify_digest(self, rows: torch.Tensor) -> dict[str, int]:
+        names = [r.name for r in self._page_regions if r.kind == "page"]
+        sums = torch.stack(self._page_sums(rows)).tolist()
+        return dict(zip(names, sums, strict=True))
+
     def _discard_write_verify(self, req_id: ReqId) -> None:
+        super()._discard_write_verify(req_id)
         self._verify_page_dst.pop(req_id, None)
 
     def _verify_completed_recv(self, req_id: ReqId) -> None:
         """Compare destination PAGE blocks and SLOT bytes with the producer's
-        source digests."""
+        source digests, and the prefix blocks the push skipped with themselves
+        before it."""
+        self._verify_kept_prefix(req_id)
         entry = self._verify_page_dst.pop(req_id, None)
         with self._write_reports_lock:
             source = self._write_page_digests.pop(req_id, None)
@@ -583,10 +599,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         """Bounded-memory weighted digest of ``block_ids`` in each PAGE region
         and ``slot_index`` in each SLOT region, in ``self._page_regions``
         order."""
-        idx = torch.as_tensor(
-            block_ids, dtype=torch.int64, device=self._page_views[0].device
-        )
-        sums = [_select_sum(view, idx) for view in self._page_views]
+        sums = self._page_sums(self._block_rows(block_ids))
         if self._has_fabric_slots:
             for view in self._slot_views:
                 sums.append(

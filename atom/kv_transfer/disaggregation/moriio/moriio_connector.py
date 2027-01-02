@@ -280,8 +280,9 @@ class MoRIIOConnector(KVConnectorBase):
         self._verify_before: dict[ReqId, dict[str, int]] = {}
         self._verify_rows: dict[ReqId, Any] = {}
         self._verify_state_before: dict[ReqId, tuple[int, dict[str, int]]] = {}
-        # The prefix rows a push skips, digested before it.
-        self._verify_kept: dict[ReqId, tuple[Any, dict[str, int]]] = {}
+        # The prefix blocks a push skips, digested before it.
+        # req_id -> (blocks, their rows in the cache, digest).
+        self._verify_kept: dict[ReqId, tuple[int, Any, dict[str, int]]] = {}
         self._write_state_digests: dict[ReqId, dict[str, int]] = {}
         self._logged_layout = False
 
@@ -962,9 +963,13 @@ class MoRIIOConnector(KVConnectorBase):
         """Under verify, digest the prefix blocks a push skips, so that a write
         into them is caught (`_verify_kept_prefix`)."""
         if kept_ids:
-            is_mla, _per_block_bytes = self._kv_layout()
-            rows = self._verify_rows_for(kept_ids, is_mla)
-            self._verify_kept[req_id] = (rows, self._verify_digest(rows))
+            rows = self._block_rows(kept_ids)
+            self._verify_kept[req_id] = len(kept_ids), rows, self._verify_digest(rows)
+
+    def _block_rows(self, block_ids: list[int]) -> Any:
+        """The rows of these blocks in the caches `_verify_digest` reads."""
+        is_mla, _per_block_bytes = self._kv_layout()
+        return self._verify_rows_for(block_ids, is_mla)
 
     def _discard_write_verify(self, req_id: ReqId) -> None:
         self._verify_rows.pop(req_id, None)
@@ -1369,25 +1374,25 @@ class MoRIIOConnector(KVConnectorBase):
         kept = self._verify_kept.pop(req_id, None)
         if kept is None:
             return
-        rows, before = kept
+        num_blocks, rows, before = kept
         after = self._verify_digest(rows)
         changed = [name for name, value in before.items() if after[name] != value]
         if changed:
             logger.error(
-                "[moriio-verify] req %s: %d of %d K/V planes changed in the %d "
-                "prefix rows the receive kept (first %s) -- it wrote into blocks "
+                "[moriio-verify] req %s: %d of %d cache buffers changed in the %d "
+                "prefix blocks the receive kept (first %s) -- it wrote into blocks "
                 "other requests may share",
                 req_id,
                 len(changed),
                 len(before),
-                rows.numel(),
+                num_blocks,
                 changed[0],
             )
         else:
             logger.info(
-                "[moriio-verify] req %s: %d kept prefix rows unchanged",
+                "[moriio-verify] req %s: %d kept prefix blocks unchanged",
                 req_id,
-                rows.numel(),
+                num_blocks,
             )
 
     def _state_digest(self, slot: int) -> dict[str, int]:
@@ -2407,14 +2412,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.dcp_size = config.decode_context_parallel_size
         # Tokens one block-table entry covers: the unit of a kept prefix.
         self.hash_block_size = hash_block_size_for(self.block_size, self.dcp_size)
-        # Whether a receive may skip the prefix this decode holds: an RDMA push
-        # does, in the layouts a GPU run of it has covered. A read and the
-        # fabric backend receive every block.
-        self._push_keeps_prefix = (
-            resolve_moriio_mode(kv_transfer_config) == "write"
-            and resolve_backend(kv_transfer_config) == "moriio"
-            and _layout_keeps_prefix(config)
-        )
+        # Whether a receive may skip the prefix this decode holds: a push does,
+        # in the layouts `_push_may_keep_prefix` names. A read receives every block.
+        pushed = resolve_moriio_mode(kv_transfer_config) == "write"
+        self._push_keeps_prefix = pushed and _push_may_keep_prefix(config)
 
         # Pending receive requests: req_id -> (Sequence, block_table, state slot)
         self._reqs_need_recv: dict[ReqId, tuple[Any, list[int], int]] = {}
@@ -2743,18 +2744,24 @@ class _PostFailed:
 _POST_FAILED = _PostFailed()
 
 
-def _layout_keeps_prefix(config: Config) -> bool:
-    """Whether a push may skip the prefix a decode holds, in this cache layout.
+def _push_may_keep_prefix(config: Config) -> bool:
+    """Whether a push may skip the prefix a decode holds, in this cache layout
+    and over this backend.
 
-    Only what a GPU run has covered, on a decode without DCP: MLA rows, moved
-    layer by layer (Kimi-K3's KDA state beside them goes whole), and
-    MiniMax-M3's pool, moved as regions. K and V pools, and other pools moved
-    as regions (`_moves_as_regions`: DeepSeek-V4's), receive every block.
+    On a decode without DCP: MiniMax-M3's pool, moved as regions, over RDMA and
+    the fabric, and over RDMA MLA rows, moved layer by layer (Kimi-K3's KDA state
+    beside them goes whole). Any other receives every block, for want of a GPU
+    run: K and V pools, other pools moved as regions (DeepSeek-V4's and V4.1's),
+    MLA rows over the fabric.
     """
-    covered = attn_family(
-        get_hf_text_config(config.hf_config)
-    ).is_mla or _is_minimax_m3_config(config.hf_config)
-    return covered and config.decode_context_parallel_size == 1
+    if config.decode_context_parallel_size != 1:
+        return False
+    if _is_minimax_m3_config(config.hf_config):
+        return True
+    return (
+        resolve_backend(config.kv_transfer_config) == "moriio"
+        and attn_family(get_hf_text_config(config.hf_config)).is_mla
+    )
 
 
 def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:

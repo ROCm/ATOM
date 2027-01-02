@@ -743,6 +743,42 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "equal TP"):
                 producer._write_blocks({**request, "decode_tp_size": bad_tp}, "engine")
 
+    def kept_prefix_receive(self):
+        """Under verify. The decode keeps blocks 11 and 4."""
+        producer, _, _ = self.make_conn(producer=True, with_slot=True)
+        consumer, _, _ = self.make_conn(producer=False, with_slot=True)
+        for conn in (producer, consumer):
+            conn._verify_kv = True
+            conn._page_views = [torch.randint(99, (16, n)).byte() for n in (16, 4)]
+            conn._slot_views = [torch.ones(8, 100, dtype=torch.uint8)]
+        slots = {"local_slot_index": 5, "remote_slot_index": 3}
+        meta = self.recv_meta([11, 4, 9], [3, 5, 6], num_computed_blocks=2, **slots)
+        consumer._request_write("r", meta)
+        return producer, consumer, msgpack.loads(consumer.sent[0][0][1])
+
+    def test_a_push_past_a_kept_prefix_and_its_verify(self):
+        for stray, message in (
+            (0, "INFO:atom:[moriio-verify] req r: 2 kept prefix blocks unchanged"),
+            (1, "1 of 2 cache buffers changed in the 2 prefix blocks"),
+        ):
+            producer, consumer, request = self.kept_prefix_receive()
+            producer._write_blocks(request, "engine")
+            # Block 6 into 9 in both PAGE regions, and the whole slot.
+            self.assertEqual(list(producer.writes[0][2]), [208, 5036, 9500])
+            consumer._page_views[1][4, 0] += stray
+            consumer._write_page_digests["r"] = request["page_digests"]
+            consumer._write_reports["r"] = True
+            with self.assertLogs("atom", "INFO") as logs:
+                consumer.get_finished()
+            self.assertIn(message, logs.output[0])
+
+    def test_a_failed_push_leaves_no_kept_prefix_digest(self):
+        _, consumer, _ = self.kept_prefix_receive()
+        self.assertEqual(list(consumer._verify_kept), ["r"])
+        consumer._held_failures["r"] = time.monotonic() - 1.0
+        self.assertEqual(consumer.get_finished().failed_recving, {"r"})
+        self.assertEqual(consumer._verify_kept, {})
+
     def test_region_digests_sensitivity(self):
         conn, _, _ = self.make_conn(producer=True, with_slot=True)
         p0 = torch.arange(320, dtype=torch.uint8).reshape(10, 32)
