@@ -5,6 +5,7 @@ pub mod golden_assert;
 pub mod grpc;
 pub mod http;
 pub mod kv_publisher;
+pub mod metrics;
 pub mod mock_case;
 pub mod pool;
 pub mod req_metrics;

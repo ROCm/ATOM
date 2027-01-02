@@ -17,3 +17,11 @@ This product includes vendored source from tool-parser 1.0.0
   Licensed under the Apache License, Version 2.0
   https://www.apache.org/licenses/LICENSE-2.0
 
+The mocker's AgentX import (mocker/agentx_chains.rs) restates in Rust the rules by
+which the Weka trace loader of aiperf (https://github.com/ai-dynamo/aiperf) splits a
+recording's requests into sessions, and is derived from it. aiperf is licensed under
+the Apache License, Version 2.0.
+
+  Copyright (c) NVIDIA CORPORATION & AFFILIATES
+  Licensed under the Apache License, Version 2.0
+  https://www.apache.org/licenses/LICENSE-2.0

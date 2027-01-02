@@ -1,0 +1,22 @@
+{
+  "scene": "churn",
+  "workers": {
+    "count": 4,
+    "kv_capacity_blocks": 4096,
+    "lower_capacity_blocks": 32768,
+    "service_calibration": "../fixtures/service_calibration.json"
+  },
+  "router": {
+    "args": [
+      "--disable-retries", "--disable-circuit-breaker",
+      "--queue-size", "16384", "--prepare-queue-capacity", "16384",
+      "--prepare-queue-timeout-ms", "1200000", "--prepare-timeout-ms", "1800000"
+    ],
+    "policies": [
+      {"name": "agentic", "args": ["--policy", "agentic", "--kv-events"]},
+      {"name": "round_robin", "args": ["--policy", "round_robin"]}
+    ]
+  },
+  "workload": {"preset": "churn", "set": {"seed": 1}},
+  "driver": {"lanes": 32, "speedup": 10}
+}
