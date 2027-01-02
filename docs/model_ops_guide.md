@@ -228,6 +228,22 @@ Anything else keeps 16, including a bf16 KV cache (not measured), decoding witho
 | `ATOM_USE_TRITON_GEMM=True` + FP8 weights | `fused_gemm_a8w8_blockscale_preshuffle_split_cat` |
 | Default | `kv_b_proj(kv_c_normed)` then manual split + cat |
 
+### Native QSA sparse decode (`qwen4_exp/ops/qsa.py`)
+
+`qsa_sparse_paged_gqa` applies MI308X (`aiter.jit.utils.chip_info.is_mi308x()`)
+tuning to BF16 KV decode/verify (`num_decode_requests` supplied) when
+`topk >= 1024` and `rows * kv_heads > 64`. Under that single condition it loads
+K/V through L1 (`cache_modifier=""`) for reuse across overlapping speculative
+selections and grouped query heads, and selects 8 automatic KV splits for
+`rows * kv_heads <= 512` (larger grids keep L1 with the generic 1 split and no
+partial-output buffer). Prefill, FP8 KV, smaller grids, narrower selections and
+other devices keep `.cg` K/V loads and the generic CU-occupancy heuristic; an
+explicit `kv_splits` still overrides automatic split
+selection. Importing `qsa.py` requires an AITER build with
+`aiter.jit.utils.chip_info.is_mi308x` (`ROCm/aiter#9537`, commit `991ed8b6bca8`
+or later). Host policy and public-entry launch gating are pinned in
+`tests/model_ops/test_qsa_mi308x_decode.py`.
+
 ### Backend abstraction (`attentions/backends.py`)
 
 The `AttentionBackend` abstract class defines three required methods:

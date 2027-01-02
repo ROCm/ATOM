@@ -27,7 +27,7 @@ import torch
 import triton
 import triton.language as tl
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, is_mi308x
 from aiter.ops.flydsl.kernels.mqa_logits import qsa_flydsl_layout
 from aiter.ops.topk import top_k_per_row_prefill
 from aiter.ops.triton.utils.fast_launch import fast_launch
@@ -359,13 +359,19 @@ def _kv_splits_heuristic(
     num_cu: int | None = None,
     target_wg_per_cu: float = 4.0,
     max_kv_splits: int = 64,
+    *,
+    use_mi308x_tuned_decode: bool = False,
 ) -> int:
     if topk < 512:
         return 1
+    base_ctas = max(1, T * kv_heads)
+    if use_mi308x_tuned_decode and base_ctas <= 512:
+        # MI308X (80 CU) BF16 decode/verify: 8 splits up to 512 base CTAs;
+        # larger grids keep the generic 1 split (L1 still applies, no partial buffer).
+        return 8
     if num_cu is None:
         num_cu = get_cu_num()
     target_wg = max(1, int(target_wg_per_cu * num_cu))
-    base_ctas = max(1, T * kv_heads)
     if base_ctas >= target_wg:
         return 1
     return _prev_pow2(min(target_wg // base_ctas, max_kv_splits))
@@ -2483,6 +2489,7 @@ def _qsa_sparse_paged_gqa_kernel(
     KV_SPLITS: tl.constexpr = 1,
     SUB_GROUP: tl.constexpr = 0,
     KV_FP8: tl.constexpr = False,
+    KV_CACHE_MODIFIER: tl.constexpr = ".cg",
 ) -> None:
     """Apply GQA over arbitrary logical tokens in separate paged BF16 K/V.
 
@@ -2562,7 +2569,7 @@ def _qsa_sparse_paged_gqa_kernel(
             + dim_offsets[:, None] * stride_k_dim,
             mask=(dim_offsets[:, None] < HEAD_DIM) & valid[None, :],
             other=0.0,
-            cache_modifier=".cg",
+            cache_modifier=KV_CACHE_MODIFIER,
         )
         values = tl.load(
             v_cache_ptr
@@ -2572,7 +2579,7 @@ def _qsa_sparse_paged_gqa_kernel(
             + dim_offsets[None, :] * stride_v_dim,
             mask=valid[:, None] & (dim_offsets[None, :] < HEAD_DIM),
             other=0.0,
-            cache_modifier=".cg",
+            cache_modifier=KV_CACHE_MODIFIER,
         )
 
         if KV_FP8:
@@ -2730,19 +2737,30 @@ def qsa_sparse_paged_gqa(
 
     group_size = q.shape[1] // k_cache.shape[2]
     block_d = max(16, triton.next_power_of_2(q.shape[2]))
+    is_decode = num_decode_requests is not None
+    use_mi308x_tuned_decode = (
+        is_decode
+        and not kv_fp8
+        and logical_indices.shape[1] >= 1024
+        and q.shape[0] * k_cache.shape[2] > 64
+        and is_mi308x()
+    )
     if kv_splits is None:
         split_rows = q.shape[0]
         if split_rows <= 0:
             raise ValueError("num_decode_requests must be positive")
         kv_splits = _kv_splits_heuristic(
-            split_rows, k_cache.shape[2], logical_indices.shape[1]
+            split_rows,
+            k_cache.shape[2],
+            logical_indices.shape[1],
+            use_mi308x_tuned_decode=use_mi308x_tuned_decode,
         )
     if kv_splits < 1 or kv_splits & (kv_splits - 1):
         raise ValueError("kv_splits must be a positive power of two")
     block_n, num_warps, num_stages, waves_per_eu, sub_group = _kernel_config(
         q.shape[0], k_cache.shape[2], kv_splits, group_size
     )
-    override = _GQA_TILES.get((kv_fp8, num_decode_requests is None))
+    override = _GQA_TILES.get((kv_fp8, not is_decode))
     if override is not None:
         block_n, num_warps, num_stages, waves_per_eu = override
     num_head_groups = (group_size + sub_group - 1) // sub_group
@@ -2752,6 +2770,7 @@ def qsa_sparse_paged_gqa(
         return out.zero_()
     target, partial_max, partial_sum, widths = split_k_buffers(out, kv_splits)
     grid_y = k_cache.shape[2] * num_head_groups
+    kv_cache_modifier = "" if use_mi308x_tuned_decode else ".cg"
     _sparse_paged_gqa[(q.shape[0], grid_y, kv_splits)](
         q,
         k_cache,
@@ -2800,6 +2819,7 @@ def qsa_sparse_paged_gqa(
         KV_SPLITS=kv_splits,
         SUB_GROUP=sub_group if sub_group < group_size else 0,
         KV_FP8=kv_fp8,
+        KV_CACHE_MODIFIER=kv_cache_modifier,
         num_warps=num_warps,
         num_stages=num_stages,
         waves_per_eu=waves_per_eu,
