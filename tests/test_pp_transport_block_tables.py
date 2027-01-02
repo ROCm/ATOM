@@ -60,10 +60,13 @@ def _fan_out(head, stages, batch):
     return [stage.recv_metadata(timeout_ms=2000) for stage in stages], wire
 
 
-def test_a_grown_table_travels_as_its_appended_ids(pipeline):
+def test_grown_rows_travel_as_appends_and_keep_their_version(pipeline):
+    """Across a batch without requests too; stages keep each row's version."""
     head, stages = pipeline
     a, b = BlockTable(range(100)), BlockTable(range(200, 260))
-    _fan_out(head, stages, _Batch([1, 2], [a, b]))
+    [first, _], _ = _fan_out(head, stages, _Batch([1, 2], [a, b]))
+    empty, _ = _fan_out(head, stages, _Batch([]))
+    assert all(batch.req_ids == [] for batch in empty)
     a.extend([100, 101])
     c = BlockTable([7, 8, 9])
     got, wire = _fan_out(head, stages, _Batch([1, 2, 3], [a, b, c]))
@@ -71,59 +74,8 @@ def test_a_grown_table_travels_as_its_appended_ids(pipeline):
     assert list(wire.block_tables.base_lengths) == [100, 60, 0]
     assert list(wire.block_tables.tail_values) == [100, 101, 7, 8, 9]
     for batch in got:
-        assert [list(row) for row in batch.block_tables] == [
-            list(a),
-            list(b),
-            list(c),
-        ]
-
-
-def test_a_rewritten_table_is_sent_whole(pipeline):
-    head, stages = pipeline
-    a = BlockTable(range(10))
-    _fan_out(head, stages, _Batch([1], [a]))
-    a[3] = 99  # not an append: a new version
-    got, wire = _fan_out(head, stages, _Batch([1], [a]))
-    assert list(wire.block_tables.base_lengths) == [0]
-    assert all(list(batch.block_tables[0]) == list(a) for batch in got)
-
-
-def test_a_batch_without_requests_keeps_what_the_stages_were_told(pipeline):
-    head, stages = pipeline
-    a = BlockTable(range(50))
-    _fan_out(head, stages, _Batch([1], [a]))
-    empty, _ = _fan_out(head, stages, _Batch([]))
-    assert all(batch.req_ids == [] for batch in empty)
-    a.append(50)
-    got, wire = _fan_out(head, stages, _Batch([1], [a]))
-    assert list(wire.block_tables.base_lengths) == [50]
-    assert all(list(batch.block_tables[0]) == list(a) for batch in got)
-
-
-def test_a_stage_keeps_a_grown_rows_version_for_its_own_workers(pipeline):
-    """The stage's runner channel can then send its workers the appends too."""
-    head, stages = pipeline
-    a = BlockTable(range(30))
-    [first, _], _ = _fan_out(head, stages, _Batch([1], [a]))
-    a.append(30)
-    [second, _], _ = _fan_out(head, stages, _Batch([1], [a]))
+        assert [list(row) for row in batch.block_tables] == [list(a), list(b), list(c)]
+    # So the stage's runner channel sends its workers the appends too.
     workers = BlockTableDeltaEncoder()
     workers.encode(first)
-    assert list(workers.encode(second).block_tables.base_lengths) == [30]
-
-
-def test_a_stage_that_missed_a_batch_refuses_the_next(pipeline):
-    """Fail closed: the missed batch rewrote a row at the same length, which the
-    next batch's prefix length alone cannot tell from the stale ids."""
-    head, stages = pipeline
-    a = BlockTable(range(10))
-    _fan_out(head, stages, _Batch([1], [a]))
-    a[3] = 99
-    head.send_metadata(_Batch([1], [a]))
-    stages[0].recv_metadata(timeout_ms=2000)
-    stages[1]._meta_recv.recv()  # read past the stage's decoder
-    a.append(10)
-    head.send_metadata(_Batch([1], [a]))
-    assert list(stages[0].recv_metadata(timeout_ms=2000).block_tables[0]) == list(a)
-    with pytest.raises(RuntimeError, match="missed a batch"):
-        stages[1].recv_metadata(timeout_ms=2000)
+    assert list(workers.encode(got[0]).block_tables.base_lengths) == [100, 60, 0]

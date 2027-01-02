@@ -47,7 +47,7 @@ _I32 = np.dtype(np.int32)
 # a request that skips batches still travels as appends. Pipeline parallelism
 # keeps up to `pp_max_inflight` batches in flight and a request decodes in at
 # most one of them, so consecutive batches hold different requests. Past this
-# many batches in flight a row is sent whole, which is still correct.
+# many batches in flight a row may be sent whole, which is still correct.
 NUM_KEPT_DELTAS = 16
 
 
