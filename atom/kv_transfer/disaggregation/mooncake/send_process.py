@@ -86,7 +86,7 @@ def head_push_addr(config) -> str:
     one_rank = config.tensor_parallel_size * pcp_group_size_of(config) == 1
     if pc.pipeline_parallel_rank != 0 or not one_rank:
         return ""
-    return getattr(pc, "pp_kv_status_addr", "")
+    return pc.pp_kv_status_addr
 
 
 @dataclass
@@ -261,10 +261,10 @@ class StageLink:
                 self._to_child.send((kind, payload))
                 if kind == STOP:
                     return
-        except BaseException as exc:  # noqa: BLE001 - raised by poll_done
+        except BaseException as exc:  # noqa: BLE001 - raised by the poll
             self._error = exc
 
-    def poll_done(self) -> tuple[set, dict]:
+    def poll_releases_and_unread(self) -> tuple[set, dict]:
         """Transfers released and unread source prefixes the child did not push to
         the PP head, since the last call; raises once the child or the relay is
         gone. The stage's main thread, once a step."""
@@ -375,7 +375,7 @@ def stage_class():
 
         def get_finished(self):
             # Raises once it is gone.
-            released, unread = self._send_process.poll_done()
+            released, unread = self._send_process.poll_releases_and_unread()
             if released or unread:
                 with self._completion_lock:
                     self.done_sending.update(released)

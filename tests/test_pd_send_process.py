@@ -87,7 +87,9 @@ def minimax_config(
         tensor_parallel_size=1,
         decode_context_parallel_size=1,
         pipeline_parallel_size=pp_size,
-        parallel_config=SimpleNamespace(pipeline_parallel_rank=pp_rank),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_rank=pp_rank, pp_kv_status_addr=""
+        ),
         kv_cache_block_size=block_size,
         dcp_config=SimpleNamespace(interleave_size=1),
         kv_transfer_config={
@@ -689,7 +691,7 @@ def test_stage_0s_releases_go_to_the_pp_head_and_a_refused_one_to_the_stage(
 
         def took():
             pushed.extend(transport.recv_kv_status(timeout_ms=10))
-            released, prefixes = link.poll_done()
+            released, prefixes = link.poll_releases_and_unread()
             done.update(released)
             unread.update(prefixes)
             return len(pushed) == 4 or len(done) == 2
@@ -708,7 +710,9 @@ def test_stage_0s_releases_go_to_the_pp_head_and_a_refused_one_to_the_stage(
             assert (done, unread) == ({"xfer-a", "xfer-b"}, {"xfer-a": 3, "xfer-b": 0})
         link.saved({})  # ends the listener
         with pytest.raises(RuntimeError, match="pd-send-pp0 failed: write listener"):
-            wait_until(lambda: link.poll_done() and False, "the child's fault")
+            wait_until(
+                lambda: link.poll_releases_and_unread() and False, "the child's fault"
+            )
     finally:
         link.proc.kill()
 
@@ -733,11 +737,11 @@ def test_a_pushing_send_process_that_dies_still_stops_the_stage(
             return len(pushed) == 2
 
         wait_until(took_both, "both pushes")
-        assert link.poll_done() == (set(), {})
+        assert link.poll_releases_and_unread() == (set(), {})
         link.proc.kill()
         link.proc.join(10)
         with pytest.raises(RuntimeError, match=r"pd-send-pp0 exited \(-9\)"):
-            link.poll_done()
+            link.poll_releases_and_unread()
     finally:
         link.proc.kill()
 

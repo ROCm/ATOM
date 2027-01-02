@@ -539,7 +539,7 @@ A checkpoint the seq resumed from is not released here — it went back to the f
 
 #### P/D producer: state transfer slots
 
-A P/D producer keeps a finished request's KV blocks until the decode takes them, which can be seconds when the decode is full. Without transfer slots it keeps the request's state slots for that time too, and those requests can fill the state pool (`max_num_seqs` x slots per request) and block new prefills.
+A P/D producer keeps a finished request's KV blocks until the decode takes them (with `ATOM_PD_FREE_UNREAD_PREFIX`, all but the leading blocks no decode rank reads), which can be seconds when the decode is full. Without transfer slots it keeps the request's state slots for that time too, and those requests can fill the state pool (`max_num_seqs` x slots per request) and block new prefills.
 
 `"state_transfer_slots": N` in a MoRIIO producer's `--kv-transfer-config` adds N slots at the top of the state pool, which admission never hands out:
 

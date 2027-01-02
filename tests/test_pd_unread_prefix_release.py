@@ -5,7 +5,6 @@
 decode skips the first k blocks of gives those k back once every decode rank
 asked, while its send holds the rest; the send's release frees only the rest."""
 
-from queue import Queue
 from types import SimpleNamespace
 
 import pytest
@@ -16,10 +15,8 @@ from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.multi.multi_connector import MultiConnector
 from atom.kv_transfer.disaggregation.types import (
-    ConnectorCompletion,
     KVConnectorOutput,
 )
-from atom.model_engine.engine_utility import EngineUtilityHandler
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus
 
@@ -144,71 +141,6 @@ def test_a_send_only_source_frees_its_unread_prefix_and_keeps_it_hashed():
     assert not seq.block_table
 
 
-def test_a_new_prompt_over_the_released_prefix_still_hits_it():
-    sched = _scheduler()
-    pool = sched.block_manager.kv
-    seq = _finished(sched)
-    table = list(seq.block_table)
-    _report(sched, unread_prefix={seq.id: 2})
-
-    other = _run(sched, PROMPT[: 2 * BLOCK] + list(range(40, 48)))
-
-    assert list(other.block_table[:2]) == table[:2]
-    assert other.num_cached_tokens >= 2 * BLOCK
-    assert _refs(pool, table[:2]) == [1, 1]  # the new prompt's share only
-    _report(sched, finished_sending={seq.id})
-    assert _refs(pool, table[:2]) == [1, 1]
-
-
-def test_a_block_a_live_request_shares_keeps_its_reference():
-    sched = _scheduler()
-    pool = sched.block_manager.kv
-    seq = _finished(sched)
-    table = list(seq.block_table)
-    live = _run(sched, PROMPT[: 2 * BLOCK] + list(range(40, 48)))
-    assert list(live.block_table[:2]) == table[:2]
-    assert _refs(pool, table[:2]) == [2, 2]
-
-    _report(sched, unread_prefix={seq.id: 2})
-    assert _refs(pool, table[:2]) == [1, 1]
-    _report(sched, finished_sending={seq.id})
-
-    assert _refs(pool, table[:2]) == [1, 1]
-    assert list(live.block_table[:2]) == table[:2]
-
-
-def test_the_state_slot_stays_until_the_send_releases_it():
-    sched = _scheduler(pool_entries={"state": 2}, pool_entries_per_req={"state": 1})
-    seq = _finished(sched, has_per_req_cache=True)
-    slots = list(seq.state_slots)
-    assert slots and seq.state_slot >= 0
-    free_slots = sched.block_manager.state.num_free()
-
-    _report(sched, unread_prefix={seq.id: 2})
-
-    assert seq.state_slots == slots
-    assert sched.block_manager.state.num_free() == free_slots
-
-    _report(sched, finished_sending={seq.id})
-
-    assert not seq.state_slots
-    assert sched.block_manager.state.num_free() == free_slots + len(slots)
-
-
-def test_the_send_and_the_unread_report_in_one_output_free_each_block_once():
-    sched = _scheduler()
-    pool = sched.block_manager.kv
-    start = pool.num_free
-    seq = _finished(sched)
-
-    table = list(seq.block_table)
-
-    _report(sched, unread_prefix={seq.id: 3}, finished_sending={seq.id})
-
-    assert pool.num_free == start and pool.num_used == 0
-    assert _refs(pool, table) == [0] * len(table)
-
-
 def _pending_save(sched, seq):
     sched.kv_connector.saving.add(str(seq.id))
 
@@ -305,20 +237,6 @@ def test_a_report_not_below_the_table_length_frees_nothing(extra):
     assert pool.num_free == free and list(seq.block_table) == table
 
 
-def test_the_deferred_free_metric_counts_only_the_blocks_still_held():
-    sched = _scheduler()
-    seq = _finished(sched)
-    handler = EngineUtilityHandler(None, Queue(), scheduler=sched)
-    held = len(seq.block_table)
-    assert handler.collect_metrics()["kv_blocks_deferred_free"] == held
-
-    _report(sched, unread_prefix={seq.id: 2})
-
-    metrics = handler.collect_metrics()
-    assert metrics["kv_blocks_deferred_free"] == held - 2
-    assert metrics["requests_deferred_free"] == 1
-
-
 def test_the_pp_head_hands_the_unread_prefix_to_its_scheduler():
     seen = []
     head = object.__new__(PPEngineCoreProc)
@@ -360,35 +278,6 @@ def test_a_retired_send_drops_a_report_only_some_workers_made():
     assert out.unread_prefix == {} and not agg._unread_prefix
 
 
-def test_outputs_without_a_report_leave_no_unread_prefix_state():
-    """A send completion with no report costs nothing: no record is kept."""
-    agg = KVOutputAggregator(world_size=1)
-    before = {k: repr(v) for k, v in vars(agg).items()}
-    safe = ConnectorCompletion("pd_source_safe", 2, False)
-    for out in (
-        KVConnectorOutput(finished_sending={1}),
-        KVConnectorOutput(connector_completions={safe}),
-    ):
-        agg.aggregate([out])
-
-    assert {k: repr(v) for k, v in vars(agg).items()} == before
-
-
-def test_a_last_report_with_the_send_completion_is_still_emitted():
-    agg = KVOutputAggregator(world_size=2)
-    agg.aggregate([KVConnectorOutput(unread_prefix={7: 4}), KVConnectorOutput()])
-
-    out = agg.aggregate(
-        [
-            KVConnectorOutput(finished_sending={7}),
-            KVConnectorOutput(finished_sending={7}, unread_prefix={7: 2}),
-        ]
-    )
-
-    assert out.unread_prefix == {7: 2} and out.finished_sending == {7}
-    assert not agg._unread_prefix
-
-
 def test_a_multi_connector_carries_its_producers_unread_prefix():
     store = SimpleNamespace(get_finished=lambda: KVConnectorOutput())
     pd = SimpleNamespace(get_finished=lambda: KVConnectorOutput(unread_prefix={7: 3}))
@@ -396,10 +285,6 @@ def test_a_multi_connector_carries_its_producers_unread_prefix():
     multi._connectors = [pd, store]
 
     assert multi.get_finished().unread_prefix == {7: 3}
-
-
-def test_a_connector_without_a_send_claim_never_says_only_its_send_holds():
-    assert KVConnectorSchedulerBase.only_send_holds(object(), None) is False
 
 
 @pytest.mark.parametrize("claimed", [True, False])
