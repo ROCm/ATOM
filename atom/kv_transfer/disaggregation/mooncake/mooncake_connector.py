@@ -1777,8 +1777,10 @@ class MooncakeConnector(KVConnectorBase):
             # them, in issue order, once the GPU work queued ahead of each
             # one's fence finished (`_post_queued_write_requests`). A post it fails is
             # raised on the engine thread at the next `get_finished`, as it was
-            # when sent inline, and is fatal to this consumer.
-            self._write_queue: list[tuple[str, list[bytes]]] = []
+            # when sent inline, and is fatal to this consumer. An entry is the
+            # producer's address and the message, and, if it takes a turn, the turn's
+            # key and whether the receive is chunked (`_StageTurns`).
+            self._write_queue: list[tuple] = []
             # (number of write requests of one receive, the compute-stream
             # event recorded once its destination memory was assigned, or
             # None), in queue order; see
@@ -1787,8 +1789,10 @@ class MooncakeConnector(KVConnectorBase):
             self._write_cv = threading.Condition()
             limit = envs.ATOM_PD_RECV_STAGE_LIMIT
             if limit > 0:
-                chunked_turn_ms = envs.ATOM_PD_RECV_CHUNKED_TURN_MS
-                self._stage_turns = _StageTurns(limit, chunked_turn_ms / 1000)
+                self._stage_turns = _StageTurns(
+                    limit, envs.ATOM_PD_RECV_CHUNKED_TURN_MS / 1000
+                )
+                chunked_turn_ms = self._stage_turns.chunked_turn_s * 1000
                 logger.info(
                     "Mooncake receives without a staging row: at most %d producer "
                     "rank(s) have their turn to write into this decode rank at once%s",
@@ -1920,8 +1924,8 @@ class MooncakeConnector(KVConnectorBase):
         # Producer ranks that acknowledged a request, and when each one's write
         # window ends (time.monotonic()).
         self._pending_recv_acks: dict[ReqId, dict[tuple[int, int], float]] = {}
-        # When each request not yet logged as stalled went out
-        # (time.monotonic()), in dispatch order (see _expire_pending_recvs).
+        # When each request not yet logged as stalled was registered
+        # (time.monotonic()), in that order (see _expire_pending_recvs).
         self._pending_recv_stall_watch: dict[ReqId, float] = {}
         # Failed receives not reported yet, and when they may be
         # (time.monotonic()): a write Mooncake gave up on may still land in
@@ -3056,7 +3060,7 @@ class MooncakeConnector(KVConnectorBase):
         )
 
         for req_id, meta in metadata.reqs_to_recv.items():
-            write_requests: list[tuple[str, list[bytes]]] = []
+            write_requests: list[tuple] = []
             remote_tp_size = meta.tp_size
             if meta.chunked_transfer and not chunked_topology_supported(
                 remote_tp_size, self.tp_size, self.pp_size
@@ -3272,8 +3276,8 @@ class MooncakeConnector(KVConnectorBase):
             stage_order = list(stage_addrs.items())
             if turns is not None and remote_pp_size > 1 and not meta.chunked_transfer:
                 # Decode ranks that receive together from one rank of each stage
-                # start on different stages, so they do not queue on one prefill
-                # GPU's NIC.
+                # are spread over the stages they start on, so they do not all queue
+                # on one prefill GPU's NIC.
                 rank = self.dp_rank * self.tp_size + self.tp_rank
                 first = rank // min(remote_tp_size, self.tp_size) % remote_pp_size
                 stage_order = stage_order[first:] + stage_order[:first]
@@ -6057,8 +6061,8 @@ class MooncakeConnector(KVConnectorBase):
         write-done nor acknowledged is never expired: that rank may still get
         the request and write, unless it was never asked (``_drop_unasked``).
         Checks the requests that have an ack. A request still waiting
-        ``PD_RECV_STALL_LOG_S`` after it went out is logged once, as an error
-        when a rank never acknowledged it.
+        ``PD_RECV_STALL_LOG_S`` after it was registered is logged once, as an
+        error when a rank has not acknowledged it.
         """
         now = time.monotonic()
         expired: list[tuple[ReqId, list[tuple[int, int]]]] = []
@@ -6067,7 +6071,7 @@ class MooncakeConnector(KVConnectorBase):
             watch = self._pending_recv_stall_watch
             for req_id, since in watch.items():
                 if now - since <= PD_RECV_STALL_LOG_S:
-                    break  # dispatch order: the rest went out later
+                    break  # the rest was registered later
                 expected = self._pending_recv_expected.get(req_id, 0)
                 done = self._pending_recv_stages.get(req_id, set())
                 heard = done | set(self._pending_recv_acks.get(req_id, ()))
@@ -6106,8 +6110,9 @@ class MooncakeConnector(KVConnectorBase):
                 expected,
                 (
                     f"; {unacked} have not started sending it (the producer may "
-                    "still be queueing it), so it waits for them without a deadline "
-                    "and its pages stay held"
+                    "still be queueing it, or this decode has not asked them yet, "
+                    "under ATOM_PD_RECV_STAGE_LIMIT), so it waits for them without a "
+                    "deadline and its pages stay held"
                     if unacked > 0
                     else ""
                 ),

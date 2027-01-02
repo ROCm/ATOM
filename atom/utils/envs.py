@@ -335,9 +335,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_RECV_STAGE_LIMIT": lambda: _nonnegative_int_env(
         "ATOM_PD_RECV_STAGE_LIMIT", 0
     ),
-    # Under that limit, the milliseconds after which a stage of a chunked receive lets
-    # the next one be asked, if it has not reported by then; 0: a chunked receive asks
-    # every stage at once, whatever the limit.
+    # Under that limit, the milliseconds (at most 1000) after which a stage of a chunked
+    # receive lets the next one be asked, if it has not reported by then; 0: a chunked
+    # receive asks every stage at once, whatever the limit.
     "ATOM_PD_RECV_CHUNKED_TURN_MS": lambda: _finite_float_env(
         "ATOM_PD_RECV_CHUNKED_TURN_MS", 0.0, allow_zero=True
     ),

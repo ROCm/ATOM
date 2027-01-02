@@ -6,6 +6,7 @@ write requests of its receives wait for a turn, which the stage's write-done end
 that runs out first ends too, though the write may go on, and the rest of that receive
 waits for the stage."""
 
+import logging
 import threading
 import time
 from math import inf
@@ -195,10 +196,14 @@ def test_the_stages_of_a_chunked_receive_may_take_short_turns(consumer, monkeypa
     assert sent[-1][:2] == ("r2", 3)
 
 
-def test_a_chunked_turn_ends_after_a_second_or_with_a_report(consumer, monkeypatch):
+def test_a_chunked_turn_ends_after_a_second_or_with_a_report(
+    consumer, monkeypatch, caplog
+):
     """A prefill that is over sends all it has and reports at once: nobody waits."""
     monkeypatch.setenv("ATOM_PD_RECV_CHUNKED_TURN_MS", "5000")
-    conn, sent = consumer(1)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        conn, sent = consumer(1)
+    assert "counts for 1000 ms" in caplog.text
     receive(conn, "r0", chunked=True)
     conn._write_thread.start()
     settled(sent, 1)
