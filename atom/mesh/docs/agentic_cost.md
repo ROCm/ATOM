@@ -21,6 +21,14 @@ at `--kv-storage-weight`, from 0 to 1, against 1 for a token on the device: at
 and the cost is that of the device alone. `cached_tokens` is rounded to a whole
 token, and a hit that counts for anything is credited one token at least.
 
+`stored` is the router's count, by one rule for every engine: the run of chunks
+the store holds past the device's tokens. An engine that resumes from a store
+only at a boundary of its own loads less than that, or nothing: Muse Spark's
+hybrid KV resumes at a chunk boundary whose sliding-window tail is stored, and a
+layout with per-request state where its state can resume. Such a worker is
+credited, and charged below, for tokens it computes: keep `--kv-storage-weight`
+at 0 for those engines.
+
 | Input | Source |
 | --- | --- |
 | `prompt_tokens` | The request's tokens (`--model-path` or `--tokenizer-path`, prompts up to `--prepare-max-tokenize-bytes`); without them, its text bytes / 4. |
@@ -29,10 +37,9 @@ token, and a hit that counts for anything is credited one token at least.
 | `inflight_requests` | `mesh_worker_requests_active{worker}`. |
 | `request_token_equivalent` | `--agentic-request-token-equivalent` (512). Keep it equal to the engine's `ATOM_DP_LB_REQ_EQUIV`. |
 
-The selected worker is charged what it computes: the prompt less its `device`
-tokens and less every token its engine loads from its store, whatever the
-store's weight, since a load waits on a store while the GPU serves other
-requests. At a weight of 0 that is its `uncached_tokens`. The charge is released
+The selected worker is charged what it computes by that count: the prompt less
+its `device` tokens and less its `stored` tokens, whatever the store's weight,
+since a load waits on a store while the GPU serves other requests. At a weight of 0 that is its `uncached_tokens`. The charge is released
 when its P/D prefill response completes or at a streaming response's first frame.
 Non-streaming regular, gRPC and ext-proc single-worker requests are not
 charged, so their prefills weigh only through `inflight_requests`. Under
@@ -64,8 +71,8 @@ store is not known, the decision carries no estimate.
 - Token routing wants `--prepare-max-tokenize-bytes` around 4 MiB and
   `--tokenizer-cache-enable-l1`; longer prompts use the text tree.
 - Not covered: an LMCache tier (of the stores an engine offloads to, only a
-  Mooncake Store is asked), atomic selection and charge, and a session-owner
-  layer.
+  Mooncake Store is asked), an engine's own rule for what it loads from a store
+  (`stored` above), atomic selection and charge, and a session-owner layer.
 
 ```sh
 atomesh launch --pd-disaggregation --prefill http://p:8000 --decode http://d:8000 \

@@ -347,11 +347,14 @@ the policy chose, because DP ranks keep separate KV caches; under
 between planning and reservation.
 `kind="actual"` repeats the engine count for exactly those requests, so
 `estimated` and `actual` compare like for like.
-`agentic` estimates what the selected worker holds on its device and loads
-from its store, at one token each whatever the store's weight: the weight
-ranks the workers, and an engine reports a token it loaded cached like any
-other. Its decision has no estimate where `cache_aware`'s has none: what the
-engine loads from its store is not known.
+With `--kv-storage-weight` above 0, `agentic` estimates what the selected
+worker holds on its device and what the router counts as loaded from its
+store, at one token each whatever that weight: the weight ranks the workers,
+and an engine reports a token it loaded cached like any other. At 0 it asks no
+store and estimates the device alone. An engine that loads less than the router
+counts ([agentic_cost.md](agentic_cost.md)) reports less than the estimate. Its
+decision has no estimate where `cache_aware`'s has none: what the engine loads
+from its store is not known.
 
 On the tree's branches, the two differ because the ratio counts characters
 while the engine counts tokens in blocks, and the tree does not see engine

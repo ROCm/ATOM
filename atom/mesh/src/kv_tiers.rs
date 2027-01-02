@@ -15,8 +15,9 @@
 //!   `--kv-storage-weight`.
 //! - `agentic` credits a worker the score in its cost, to the nearest token, with its
 //!   share group counting for nothing: `--kv-share-weight` does not change where it
-//!   places a request. It charges the worker it selects what that one computes: the
-//!   prompt less the tokens of the tiers it counts (`TieredHit::cached`).
+//!   places a request. It charges the worker it selects what that one computes by the
+//!   router's count: the prompt less the tokens of the tiers it counts
+//!   (`TieredHit::cached`).
 
 /// What the router knows of a prompt's leading tokens at one worker, by the tier its
 /// engine will take them from. Each tier holds the tokens past those of the tiers before
@@ -31,7 +32,9 @@ pub(crate) struct TieredHit {
     /// pools of its share group: the blocks the other pools hold in a row past its own,
     /// and the blocks of its own that follow them.
     pub shared: u32,
-    /// The tokens its engine will load from the store it reads. A store that counts for
+    /// The tokens its engine will load from the store it reads, by the router's one rule
+    /// over the chunks the store holds: an engine that resumes only at a boundary of its
+    /// own (a sliding-window tail, a per-request state) loads less. A store that counts for
     /// nothing is not asked, and this is `Some(0)` whatever it holds; None when the store
     /// was asked and did not answer.
     pub stored: Option<u32>,

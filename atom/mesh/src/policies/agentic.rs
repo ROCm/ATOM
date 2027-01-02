@@ -162,10 +162,11 @@ enum Hits {
 /// worker's device cache holds, and, where a store counts (`--kv-storage-weight`), what
 /// its engine will load from the store it reads, counted at that weight; what it would
 /// copy in from its share group is not counted. The worker selected is charged what it
-/// computes, the prompt less both. Others (without tokens, with media, or with no
-/// candidate's events indexed) take their hits from a text tree of the requests this
-/// policy placed, which only credits the healthy candidate holding the longest text
-/// match.
+/// computes by that count, the prompt less both; an engine that loads less than the
+/// router counts (`TieredHit::stored`) computes more. Others (without tokens, with
+/// media, or with no candidate's events indexed) take their hits from a text tree of
+/// the requests this policy placed, which only credits the healthy candidate holding
+/// the longest text match.
 #[derive(Debug)]
 pub struct AgenticPolicy {
     cost: AgenticCost,
