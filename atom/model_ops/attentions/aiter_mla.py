@@ -90,7 +90,7 @@ from atom.model_ops.indexer import (
     fp8_rows,
     packed_concat_rows,
 )
-from atom.model_ops.indexer.layout import MFMA, PRESHUFFLE, fp4_scale_byte
+from atom.model_ops.indexer.layout import MFMA, fp4_scale_byte
 from atom.model_ops.indexer.schedule import any_layer_skips_index_topk
 from atom.model_ops.indexer.workspace import (
     ConcatKeyWorkspace,
@@ -2157,11 +2157,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             return None
         from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
-        if self._indexer_fp4 and not (
-            KVConnectorFactory.topology_region_readers_copy_whole_blocks(runner.config)
-            or (
-                KVConnectorFactory.topology_region_readers_move_fp4_index(runner.config)
-                and runner.config.index_cache_layout == PRESHUFFLE
+        if (
+            self._indexer_fp4
+            and not KVConnectorFactory.topology_region_readers_move_fp4_index(
+                runner.config
             )
         ):
             # A P/D connector is handed one `INDEX_CACHE_ROLE` region per layer
@@ -2173,8 +2172,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # scale plane travel as two regions per layer (see below). So is
             # one registered with `moves_fp4_index_planes` (Mooncake P/D), which
             # places the scale plane by its `INDEX_SCALE_ROLE` and stages both
-            # planes onto a DCP shard -- for the PRESHUFFLE layout only, the
-            # one whose row byte tables the staging gather knows.
+            # planes onto a DCP shard. (The MFMA layout never gets here with a
+            # P/D transport: `Indexer.__init__` refuses it.)
             #
             # That is a statement about the REGION MAP, so it only binds the
             # transports that read one. Dense offload does not: it never looks
@@ -2194,8 +2193,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     "KV transfer that addresses the cache through the PAGE "
                     "region map is unsupported with the FP4 sparse indexer "
                     "unless every transport reading the map carries both index "
-                    "planes (lmcache_mp; mooncake P/D with the preshuffle "
-                    "index_cache_layout): the other "
+                    "planes (lmcache_mp, mooncake P/D): the other "
                     "P/D backends and the hybrid/m3/kimi_k3 offload layouts "
                     "parse one index region per layer and cannot place its "
                     "separate e8m0 scale plane. Pass --index_cache_dtype fp8 to "
@@ -2207,9 +2205,14 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         # hybrid caches for fewer layers than the model has, and the consumer
         # indices below are positions in the allocated rows.
         num_layers = self.kv_pool.layers
-        index_tensors: list[torch.Tensor] = []
-        # FP4 only: the e8m0 planes, published after every data plane.
-        index_scale_tensors: list[torch.Tensor] = []
+        # The index planes a DCP shard stages, in published order: the data
+        # planes, then FP4's e8m0 scale planes.
+        staged_index: list[tuple[torch.Tensor, str]] = []
+        roles = {
+            "kv": MLA_KV_ROLE,
+            "index": INDEX_CACHE_ROLE,
+            "index_scale": INDEX_SCALE_ROLE,
+        }
 
         # A row of each is one scheduler block, so `stride(0)` is already the
         # bytes a transfer moves per block -- no `block_ratio` after the fact,
@@ -2218,23 +2221,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         # `dsa.index_cache`, and FP4's `dsa.index_scale`) rather than the
         # pool's per-layer names.
         pages: list[PageRegion] = []
-        for role, t in self.kv_pool.region_tensors():
-            if role.startswith("index."):
-                pages.append(page_region(t, semantic_role=INDEX_CACHE_ROLE))
-                index_tensors.append(t)
-                continue
-            if role.startswith("index_scale."):
-                pages.append(page_region(t, semantic_role=INDEX_SCALE_ROLE))
-                index_scale_tensors.append(t)
-                continue
-            pages.append(
-                page_region(
-                    t,
-                    semantic_role=(
-                        MLA_KV_ROLE if role.startswith("kv.") else f"mla.{role}"
-                    ),
-                )
-            )
+        for name, t in self.kv_pool.region_tensors():
+            role = roles[name.split(".layer_")[0]]
+            pages.append(page_region(t, semantic_role=role))
+            if role != MLA_KV_ROLE:
+                staged_index.append((t, role))
 
         block_region_consumer_indices = None
         index_cache_layer_ids = getattr(runner, "index_cache_layer_ids", ())
@@ -2345,7 +2336,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         prepare_sharded_index = None
         gather_sharded_index = None
         if (
-            index_tensors
+            staged_index
             and getattr(self, "dcp_world_size", None) == 1
             and mooncake_pd_producer_configured(runner.config)
             and self._supports_dcp_index_staging()
@@ -2363,15 +2354,22 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 )
             index_staging_pool_size = _index_staging_pool_size(runner.config)
             index_staging_chunk_pages = 256
-            first_index_page = index_tensors[0]
-            index_head_dim = getattr(runner.config.hf_config, "index_head_dim", None)
             # The data plane is the wider of FP4's two, so it sizes the slot.
-            staged_index_tensors = index_tensors + index_scale_tensors
+            first_index_page = staged_index[0][0]
+            index_head_dim = getattr(runner.config.hf_config, "index_head_dim", None)
+            # Each staged plane with its FP4 row byte table (None: FP8).
+            tables = {}
             if self._indexer_fp4:
-                fp4_row_byte_offsets = [
-                    table.to(first_index_page.device)
-                    for table in fp4_index_row_byte_offsets(index_head_dim)
-                ]
+                tables = dict(
+                    zip(
+                        (INDEX_CACHE_ROLE, INDEX_SCALE_ROLE),
+                        (
+                            table.to(first_index_page.device)
+                            for table in fp4_index_row_byte_offsets(index_head_dim)
+                        ),
+                    )
+                )
+            staged = [(t, tables.get(role)) for t, role in staged_index]
             page_bytes = first_index_page.stride(0) * first_index_page.element_size()
             staging = torch.empty(
                 (
@@ -2398,24 +2396,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 pool_idx,
             ):
                 index_region_idx = region_idx - num_layers
-                if not 0 <= index_region_idx < len(staged_index_tensors):
+                if not 0 <= index_region_idx < len(staged):
                     raise IndexError(
                         f"Index region {region_idx} maps to invalid cache row "
                         f"{index_region_idx}"
                     )
                 slot = staging[pool_idx]
-                if self._indexer_fp4:
-                    # Data planes first, then their scale planes, as published.
-                    is_scale = index_region_idx >= len(index_tensors)
-                    pages = gather_dcp_fp4_index_pages(
-                        staged_index_tensors[index_region_idx],
-                        slot,
-                        indices,
-                        fp4_row_byte_offsets[is_scale],
-                    )
+                plane, table = staged[index_region_idx]
+                if table is not None:
+                    pages = gather_dcp_fp4_index_pages(plane, slot, indices, table)
                     return slot.data_ptr(), pages
                 pages = gather_dcp_preshuffled_index_pages(
-                    index_tensors[index_region_idx],
+                    plane,
                     slot,
                     indices,
                     index_head_dim,

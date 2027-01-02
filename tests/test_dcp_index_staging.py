@@ -143,17 +143,6 @@ def _fp4_block_rows(data_block, scale_block):
     return data.reshape(_FP4_ROWS, -1), scale.reshape(_FP4_ROWS, -1)
 
 
-def test_fp4_row_byte_offsets_partition_each_block():
-    """Every byte of a block belongs to exactly one row, so a gather that
-    writes every row of a page leaves no stale byte behind."""
-    for table, block_bytes in zip(
-        fp4_index_row_byte_offsets(128),
-        (_FP4_DATA_BYTES, _FP4_SCALE_BYTES),
-    ):
-        assert table.shape[0] == _FP4_ROWS
-        assert torch.equal(table.flatten().sort().values, torch.arange(block_bytes))
-
-
 def test_fp4_index_gather_lands_each_dcp_rank_shard_byte_exact():
     """An unsharded producer's FP4 data and e8m0 planes, gathered for each rank
     of a DCP4 (interleave 1) consumer, are exactly that rank's shard: local

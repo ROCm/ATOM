@@ -736,18 +736,13 @@ class KVConnectorFactory:
         without the transport knowing their role; a P/D backend places that
         plane only if it declares `moves_fp4_index_planes`
         (`topology_region_readers_move_fp4_index`). Declared as
-        `copies_whole_block_regions` on the registration. False when nothing reads the map -- there is no reader
-        to publish to -- or when the topology cannot be parsed.
+        `copies_whole_block_regions` on the registration. False when nothing
+        reads the map -- there is no reader to publish to -- or when the
+        topology cannot be parsed.
         """
 
-        leaves = cls.leaf_connectors(config)
-        if not leaves:
-            return False
-        readers = [
-            name for name, cfg in leaves if cls._leaf_reads_block_regions(name, cfg)
-        ]
-        return bool(readers) and all(
-            cls._copies_whole_block_regions.get(name, False) for name in readers
+        return cls._every_region_reader_declares(
+            config, cls._copies_whole_block_regions
         )
 
     @classmethod
@@ -758,6 +753,17 @@ class KVConnectorFactory:
         topology cannot be parsed, as `topology_region_readers_copy_whole_blocks`.
         """
 
+        return cls._every_region_reader_declares(
+            config, cls._copies_whole_block_regions, cls._moves_fp4_index_planes
+        )
+
+    @classmethod
+    def _every_region_reader_declares(
+        cls, config: Any, *flags: dict[str, bool]
+    ) -> bool:
+        """Does every transport `config` runs that reads the PAGE region map
+        declare one of `flags`? False when none reads it or the topology
+        cannot be parsed."""
         leaves = cls.leaf_connectors(config)
         if not leaves:
             return False
@@ -765,9 +771,7 @@ class KVConnectorFactory:
             name for name, cfg in leaves if cls._leaf_reads_block_regions(name, cfg)
         ]
         return bool(readers) and all(
-            cls._copies_whole_block_regions.get(name, False)
-            or cls._moves_fp4_index_planes.get(name, False)
-            for name in readers
+            any(flag.get(name, False) for flag in flags) for name in readers
         )
 
     @classmethod

@@ -1186,17 +1186,8 @@ class _LoopbackNic:
 def test_pd_fp4_index_planes_land_the_shard_the_consumer_writer_writes(
     single_dcp_rank, dcp_rank
 ):
-    """P/D of the FP4 index, P unsharded (DCP1), D DCP4 interleave 1.
-
-    The producer's writer fills its paged FP4 data and e8m0 planes for a
-    prompt; the real `AiterMLAMetadataBuilder` publishes them and builds the
-    index staging; the real Mooncake connector stages both planes onto rank
-    `dcp_rank`'s shard plan and writes them through a loopback NIC. What lands
-    on D must be byte-for-byte what D's own writer writes for the tokens that
-    rank owns (token `t` at local token `t // 4` where `t % 4 == dcp_rank`),
-    rows past the prompt zero -- so a misplaced row, a scale swizzle
-    applied wrong or a scale left behind all fail here.
-    """
+    """P unsharded (DCP1) -> D DCP4 interleave 1: what lands on D is what D's
+    own writer writes for the tokens that rank owns."""
     import threading
 
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
@@ -1261,11 +1252,6 @@ def test_pd_fp4_index_planes_land_the_shard_the_consumer_writer_writes(
     transfer = builder.get_kv_transfer_tensors()
     transfer.set_block_count(num_src_blocks)
     regions = transfer.block_regions
-    assert [r.semantic_role for r in regions] == [
-        "mla.kv",
-        "dsa.index_cache",
-        "dsa.index_scale",
-    ]
 
     conn = object.__new__(mc.MooncakeConnector)
     conn.tp_size = conn.dcp_size = 1

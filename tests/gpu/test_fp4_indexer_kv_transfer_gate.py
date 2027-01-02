@@ -8,9 +8,9 @@
 and a separate e8m0 exponent plane. The P/D backends and the non-dense offload
 layouts parse a single `INDEX_CACHE_ROLE` region per layer, so they cannot place
 the second plane and are refused -- except Mooncake, which places it by its
-`INDEX_SCALE_ROLE` (`moves_fp4_index_planes`). `lmcache_mp` is served: it groups regions by
-per-block shape and copies whole blocks, so the scale plane is one more region
-(`test_lmcache_mp_builder_views` pins what it publishes).
+`INDEX_SCALE_ROLE` (`moves_fp4_index_planes`). `lmcache_mp` is served: it
+groups regions by per-block shape and copies whole blocks, so the scale plane
+is one more region (`test_lmcache_mp_builder_views` pins what it publishes).
 
 Dense offload does not read the region map at all: `DenseOffloadConnector
 .register_kv_caches` takes `transfer_tensors` and ignores it, building its codec
@@ -39,7 +39,7 @@ from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
 from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 
-def _fp4_builder(kv_transfer_config, *, hf_config=None, layout="preshuffle"):
+def _fp4_builder(kv_transfer_config, *, hf_config=None):
     """A stub carrying only what `get_kv_transfer_tensors` reads before the gate.
 
     `kv_pool` is a sentinel rather than a pool: reaching it would mean the gate
@@ -54,7 +54,6 @@ def _fp4_builder(kv_transfer_config, *, hf_config=None, layout="preshuffle"):
             config=SimpleNamespace(
                 kv_transfer_config=kv_transfer_config,
                 hf_config=hf_config,
-                index_cache_layout=layout,
             )
         ),
         kv_pool=object(),
@@ -414,9 +413,5 @@ def test_fp4_indexer_serves_whole_block_offload_and_multi(connector):
 )
 def test_fp4_indexer_serves_mooncake_pd(kv_transfer_config):
     """Mooncake declares `moves_fp4_index_planes`: it stages the data and the
-    `INDEX_SCALE_ROLE` planes onto a DCP shard, so P/D is served -- for the
-    PRESHUFFLE layout only; the MFMA one stays refused."""
+    `INDEX_SCALE_ROLE` planes onto a DCP shard, so P/D is served."""
     assert _passes_the_gate(_fp4_builder(kv_transfer_config))
-    mfma = _fp4_builder(kv_transfer_config, layout="mfma")
-    with pytest.raises(NotImplementedError, match="region map"):
-        AiterMLAMetadataBuilder.get_kv_transfer_tensors(mfma)

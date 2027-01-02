@@ -101,6 +101,7 @@ from atom.kv_transfer.disaggregation.transfer_plan import (
 from atom.kv_transfer.disaggregation.types import (
     INDEX_CACHE_FP4_PREFIX,
     INDEX_CACHE_ROLE,
+    INDEX_SCALE_ROLE,
     MLA_KV_ROLE,
     STAGED_INDEX_ROLES,
     ConnectorCompletion,
@@ -2095,8 +2096,11 @@ class MooncakeConnector(KVConnectorBase):
             page.unit_spec for page in tt.pages
         )
         self._unit_plans = {}
+        # Either FP4 index layout: the per-layer planes or the sparse
+        # indexer's e8m0 scale role.
         self._fp4_index_layout = any(
-            role is not None and role.startswith(INDEX_CACHE_FP4_PREFIX)
+            role is not None
+            and (role.startswith(INDEX_CACHE_FP4_PREFIX) or role == INDEX_SCALE_ROLE)
             for role in self._block_region_roles
         )
         if (
