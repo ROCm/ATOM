@@ -5879,6 +5879,12 @@ def test_a_state_only_repark_after_a_restore_is_not_woken_past_its_rung():
     assert seq.num_cached_tokens == r, "rows r..44 were never filled"
 
 
+def test_a_null_hit_in_a_requests_parameters_is_none():
+    sent = {"prefix_cache_hit_tokens": None}
+    seq = Sequence(PROMPT, BLOCK, kv_transfer_params=sent)
+    assert seq.prefix_cache_hit_tokens == 0
+
+
 @pytest.mark.parametrize("min_tokens, end", [("24", 36), ("25", 38)])
 def test_a_tier_resume_counts_its_new_tokens_from_the_load(
     monkeypatch, min_tokens, end

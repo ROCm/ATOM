@@ -2552,12 +2552,11 @@ class Scheduler:
         # finalizes that decision after the delayer releases the batch.
         if self._requires_atomic_prefill(seq):
             return chunk
+        hit = None
+        if not seq.is_partial_prefill:  # admission has yet to record it
+            hit = start if seq.replays_hit else resume
         target = self.block_manager.checkpoint_cut(
-            seq,
-            _cut_floor(seq, start, resume),
-            start + chunk,
-            record=False,
-            hit=None if seq.is_partial_prefill else resume,
+            seq, _cut_floor(seq, start, resume), start + chunk, record=False, hit=hit
         )
         if target:
             return target - start
