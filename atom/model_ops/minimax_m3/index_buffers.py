@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2026 ATOM Project Contributors
-"""The FP4 (MXFP4 / NVFP4) index scorer's persistent state as one record, and its
-allocation, in a module that imports no aiter or triton at the top: the kernels' modules
-(`sparse_attn`, `index_topk`) import aiter, and `aiter_attention`, which the CPU unit suite
-imports, allocates the record through this module."""
+"""The index scorers' persistent state (the FP4 (MXFP4 / NVFP4) record, the bf16 / FP8
+prefill scores) and its allocation, in a module that imports no aiter or triton at the
+top: the kernels' modules (`sparse_attn`, `index_topk`) import aiter, and
+`aiter_attention`, which the CPU unit suite imports, allocates both through this
+module."""
 
 from dataclasses import dataclass, replace
 
@@ -49,6 +50,29 @@ def _shard(cp_world: int, cp_rank: int) -> dict:
     if cp_world == 1:
         return {}
     return {"cp_world": cp_world, "cp_rank": cp_rank}
+
+
+def allocate_prefill_scores(
+    config, device, *, index_scorers: dict[str, IndexScoreBuffers], num_idx_heads: int
+) -> LogitsWorkspace | None:
+    """The workspace a prefill's block scores of a bf16 / FP8 index cache are written
+    to; None when an FP4 record (``"" in index_scorers``) holds its own, and in
+    RapidServe's decode process, which runs no prefill.
+
+    As large as the widest prefill step: ``num_idx_heads * max_num_batched_tokens`` rows
+    over the model length's blocks. A tensor per layer call would follow the longest
+    context of the step, and each new longest one would add a segment to the caching
+    allocator that no later, longer one fits in. The memory profile does not show such
+    tensors: its warmup is a dummy run, which skips the attention. Shared by every layer,
+    as the FP4 record's workspace, and allocated in the builder's constructor, so the
+    memory profile counts it.
+    """
+    if "" in index_scorers or config.disagg_is_decode:
+        return None
+    max_block = -(-config.max_model_len // SPARSE_BLOCK_SIZE)
+    return LogitsWorkspace(
+        num_idx_heads * config.max_num_batched_tokens * max_block, device
+    )
 
 
 def allocate_index_scorers(

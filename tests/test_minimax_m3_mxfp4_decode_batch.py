@@ -56,6 +56,7 @@ def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
     def topk(idx_q, cache, block_table, *a, **kw):
         seq_lens = a[0] if phase == "decode" else a[1]
         seen["scorer"] = (idx_q.shape[0], seq_lens.shape[0], block_table.shape[0])
+        seen["score_workspace"] = kw.get("score_workspace")
         n = idx_q.shape[0] * heads
         return (
             torch.zeros(heads, idx_q.shape[0], 2, dtype=torch.int32),
@@ -105,7 +106,7 @@ def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
         prefill=types.SimpleNamespace(
             cu_seqlens_q=torch.arange(batch + 1, dtype=torch.int32) * mq,
             seq_lens=seq, context_lens=seq, block_table=table, max_query_len=mq,
-            max_seq_len=100, qo_indptr=cover,
+            max_seq_len=100, qo_indptr=cover, score_workspace=object(),
         ),
     )  # fmt: skip
     ctx = types.SimpleNamespace(
@@ -124,6 +125,8 @@ def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
         assert out.data_ptr() == fp8["quantized_output"].data_ptr()
         assert seen["fp8 rows"] == q_rows
     assert seen["scorer"] == (rows, batch, batch) and seen["attend"] == rows
+    if phase == "prefill":  # a bf16 / FP8 index is scored into the step's workspace
+        assert seen["score_workspace"] is md.prefill.score_workspace
     assert (out[:rows] == 1).all() and (out[rows:] == 0).all()
 
 

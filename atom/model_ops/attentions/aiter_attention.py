@@ -24,7 +24,10 @@ from atom.model_engine.swa_window import (
     swa_window_of,
 )
 from atom.model_ops.attention_mha import PagedAttentionImpl, use_pa_decode_bf16_asm
-from atom.model_ops.minimax_m3.index_buffers import allocate_index_scorers
+from atom.model_ops.minimax_m3.index_buffers import (
+    allocate_index_scorers,
+    allocate_prefill_scores,
+)
 from atom.model_ops.minimax_m3.sparse_attn import (
     ASM_PAGE_SIZE,
     make_sparse_decode_metadata,
@@ -472,6 +475,19 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             )
             if self._has_sparse_attention
             else {}
+        )
+        # bf16 / FP8 index caches only: an FP4 record scores into its own workspace.
+        # A pipeline stage can hold dense layers only.
+        self._prefill_score_workspace = (
+            allocate_prefill_scores(
+                self.model_runner.config,
+                self.device,
+                index_scorers=self._index_scorers,
+                num_idx_heads=self._num_idx_heads,
+            )
+            if self._has_sparse_attention
+            and any(map(_is_indexed_sparse_attention, model_runner.model.modules()))
+            else None
         )
         self._pa_decode_bf16_asm_enabled = (
             use_pa_decode_bf16_asm() and model_runner.block_size == 256
@@ -1534,6 +1550,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 num_idx_heads=self._num_idx_heads,
                 index_scorer=self._index_scorers.get(""),
                 nvfp4_kv=self.model_runner.config.kv_cache_dtype == "nvfp4",
+                score_workspace=self._prefill_score_workspace,
             )
 
     def _refuse_ragged_on_rectangular_layers(

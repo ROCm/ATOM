@@ -45,6 +45,7 @@ PREFILL_TOPK_NUM_WARPS = _prefill_policy.PREFILL_TOPK_NUM_WARPS
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
 from atom.model_ops.minimax_m3.mxfp4_pages import page_views
 from atom.model_ops.minimax_m3.nvfp4_pages import index_page_views as nvfp4_page_views
+from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace
 
 
 @functools.cache
@@ -1626,6 +1627,7 @@ def minimax_m3_index_topk(
     n_valid_column_per_row: torch.Tensor | None = None,
     pages_per_block: int = PAGES_PER_SPARSE_BLOCK,
     index_scorer=None,
+    score_workspace: LogitsWorkspace | None = None,
 ):
     """Index block-score + top-k selection. block_size_q == 1 (per-token).
 
@@ -1634,7 +1636,8 @@ def minimax_m3_index_topk(
     ``[num_blocks, 9216]`` NVFP4 as ``index_scorer.nvfp4`` says) and aiter's FlyDSL
     prefill scorer writes the scores into ``index_scorer.scores`` (shared by
     every layer, never filled: the selection reads a row only up to its valid
-    blocks). Without one the Triton scorer runs. ``pages_per_block`` /
+    blocks). Without one the Triton scorer runs, into ``score_workspace`` (a
+    `LogitsWorkspace`, the same way) or else a fresh buffer. ``pages_per_block`` /
     ``block_page_stride`` describe the emitted block table: 8 / 8 page-16 SHUFFLE,
     1 / 1 MXFP4 KV (the NVFP4 KV takes the logical block ids, no emitted table).
 
@@ -1697,6 +1700,7 @@ def minimax_m3_index_topk(
             max_query_len,
             max_block,
             sm_scale,
+            score_workspace,
         )
 
     topk_idx = torch.empty(
@@ -1745,14 +1749,20 @@ def _triton_prefill_score(
     max_query_len,
     max_block,
     sm_scale,
+    score_workspace: LogitsWorkspace | None = None,
 ):
     total_q, num_idx_heads, head_dim = idx_q.shape
     batch = cu_seqlens_q.shape[0] - 1
-    score = torch.empty(
-        (num_idx_heads, total_q, max_block),
-        dtype=torch.float32,
-        device=idx_q.device,
-    )
+    if score_workspace is None:
+        score = torch.empty(
+            (num_idx_heads, total_q, max_block),
+            dtype=torch.float32,
+            device=idx_q.device,
+        )
+    else:  # fails if the step outgrows the workspace
+        score = score_workspace.logits(num_idx_heads * total_q, max_block).view(
+            num_idx_heads, total_q, max_block
+        )
     arch = get_gfx_runtime()
     is_fp8 = index_kv_cache.dtype in _FP8_DTYPES
     score_config = _prefill_score_config(
