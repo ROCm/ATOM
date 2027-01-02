@@ -2092,7 +2092,8 @@ def build_atom_v4_verify_graph_metadata_from_sglang(
     q_np = np.zeros(bs + 1, dtype=np.int32)
     q_np[1:] = np.cumsum(lens, dtype=np.int32)
     batch_np = np.repeat(np.arange(bs, dtype=np.int32), tokens_per_req)
-    batch_np[num_scheduled_tokens:] = -1  # padding, which every kernel skips
+    # Padding: no window write, no CSA row. The index writers below leave it out.
+    batch_np[num_scheduled_tokens:] = -1
     cu_q = bufs.stage(bufs.cu_q, q_np, bs + 1)
 
     block_tables_live = _build_block_tables(
