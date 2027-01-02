@@ -286,7 +286,7 @@ def test_v4_sleep_releases_or_resets_bound_views(
         )
         runner._carve_paged_pool = lambda blocks, buf: (
             torch.empty(0),
-            [None],
+            [None, torch.empty(0)],
             [builder],
         )
 
@@ -582,7 +582,7 @@ def test_a_wake_that_fails_after_publishing_frees_what_it_built():
 
     def carve(blocks, buf):
         pool = torch.zeros(blocks)
-        return pool, [pool], [builder]
+        return pool, [pool, pool[:0]], [builder]
 
     builder.allocate_kv_cache_tensors = bind
     runner._carve_paged_pool = carve

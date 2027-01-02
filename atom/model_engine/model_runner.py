@@ -3049,7 +3049,8 @@ class ModelRunner:
         # Make the pool visible to wake rollback from the first binding.
         if pool.numel():
             self.kv_cache = pool
-        for builder, region in zip(builders, regions):
+        *builder_regions, state_region = regions
+        for builder, region in zip(builders, builder_regions, strict=True):
             for name, value in builder.allocate_kv_cache_tensors(
                 blocks=blocks, buf=region
             ).items():
@@ -3062,7 +3063,7 @@ class ModelRunner:
                 )
                 or "nothing",
             )
-        return pool, regions[-1]
+        return pool, state_region
 
     def _allocate_per_req_state(self, buf=None) -> None:
         """Per-request cache allocation (model-agnostic, delegated to the
@@ -3115,12 +3116,12 @@ class ModelRunner:
         # What comes back is only what a region cannot carry: scalars like
         # `aligned_index_dim` and the compact layer maps, setattr'd here so
         # their readers find them where they always have.
-        pool, per_req = self._back_paged_pools(num_kvcache_blocks)
+        pool, state_region = self._back_paged_pools(num_kvcache_blocks)
         # `_back_paged_pools` already bound it as `self.kv_cache`.
         if pool.numel():
             self._recapture.owns_shared_kv_pool = True
 
-        self._allocate_per_req_state(per_req if per_req.numel() else None)
+        self._allocate_per_req_state(state_region if state_region.numel() else None)
 
         # Build KVCacheConfig
         # lirong TODO: This is a simple solution to build KVCacheConfig,
