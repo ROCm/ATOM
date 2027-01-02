@@ -305,7 +305,7 @@ class ShortFirstOrder(ArrivalOrder):
 
     def _order_waiting(self, sched: Scheduler) -> int:
         """Put the head of `waiting` in this step's order: front tier, short,
-        long. Up to the first request that cannot be admitted now, which
+        long. Up to the first request that waits for KV or for a load, which
         nothing overtakes, as in arrival order.
 
         Returns how many of them are of the front tier or short, now the

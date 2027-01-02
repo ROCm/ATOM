@@ -153,7 +153,7 @@ DP > 1, mixed prefill-decode and P/D with it.) `ShortFirstOrder`'s order is:
    step's token budget and cost target, never on top.
 
 Arrival order holds inside each group and nothing overtakes a request that
-cannot be admitted now. A step overtakes a request when it gives prefill to a
+waits for KV or for a load. A step overtakes a request when it gives prefill to a
 later arrival and none to the request, so a queue of short requests alone
 never reaches the bound, and a long prompt that reaches it goes ahead of the
 short ones until its prefill is done. A server with a KV connector, with
