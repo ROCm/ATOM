@@ -67,11 +67,20 @@ def probed(probe, bm, seq):
 
 
 def pool_state(bm):
-    kv = bm.kv
-    blocks = [(b.ref_count, b.hash, list(b.token_ids)) for b in kv.blocks]
-    sets = [sorted(kv._used), sorted(kv._free), sorted(kv._reused)]
-    order = [list(kv._cached), list(kv._protected), bm.total_evicted_blocks]
-    return [blocks, dict(kv._hash_to_block_id), sets, order]
+    kv, store = bm.kv, getattr(bm.paged_state_checkpoints, "store", None)
+    blocks = [kv.block(i) for i in range(kv.num_blocks)]
+    order = [list(getattr(kv, half, ())) for half in ("_cached", "_protected")]
+    # What `take_fresh` and `_take_free` rely on.
+    assert all(i in kv._free and blocks[i].hash != -1 for half in order for i in half)
+    return [
+        [(b.ref_count, b.hash, list(b.token_ids)) for b in blocks],
+        [kv.lookup(b.hash) for b in blocks if b.hash != -1],
+        [sorted(getattr(kv, name, ())) for name in ("_used", "_free", "_reused")],
+        [order, kv.index_version, kv.eviction_stats(), bm.total_evicted_blocks],
+        getattr(kv, "blocks_allocated", None),
+        [bm._index_changes, list(bm._recent_index_changes), bm.take_events()],
+        [bm.state_checkpoint_fates(), store and list(store._changes)],
+    ]
 
 
 def admit(bm, seq, chunk=None):
@@ -86,6 +95,7 @@ def admit(bm, seq, chunk=None):
     replay = seq.replays_hit, seq.replay_kv_load
     todo = seq.num_tokens - seq.num_cached_tokens
     bm.hash_blocks(seq, todo if chunk is None else min(chunk, todo))
+    bm.take_state_maintenance_ops()
     bm.complete_previous_state_batch()
     claim = list(seq.block_table), list(seq.state_slots), seq.num_cached_tokens
     return hit, hashes, claim, seq.num_compressed_hit_blocks, replay
@@ -100,13 +110,16 @@ def published(tokens, bm=None):
 
 def churn(make, make_seq, seed, steps=150, ship=False, preempted=False):
     """The same admissions, frees and filler against the fast and the per-block
-    walk; after each step the memoised probe of three waiting heads must equal
-    the exact probe. Returns the managers and their logs."""
+    walk, the latter over a pool that hands fresh blocks out one by one; after
+    each step the memoised probe of three waiting heads must equal the exact
+    probe. Returns the managers and their logs."""
     logs, managers = [], []
     for fast in (True, False):
         rng = random.Random(seed)
         bm = make()
         bm.fast_prefix_walk = fast
+        if not fast:
+            bm.kv.take_fresh = lambda count: None
         base = [rng.randrange(1, 40) for _ in range(120)]
         heads = [
             make_seq(base[: rng.randrange(8, 40)] + [41, 42 + k]) for k in range(3)
