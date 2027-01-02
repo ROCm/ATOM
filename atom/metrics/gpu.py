@@ -119,9 +119,7 @@ class GPUForwardMetrics:
         self.max_requests = max_requests
         self.requests = OrderedDict()
         self.launch_log = (
-            ForwardLaunchLog(**labels)
-            if envs.ATOM_FORWARD_LAUNCH_LOG
-            else None
+            ForwardLaunchLog(**labels) if envs.ATOM_FORWARD_LAUNCH_LOG else None
         )
 
     def _discard_request(self, req_id):
