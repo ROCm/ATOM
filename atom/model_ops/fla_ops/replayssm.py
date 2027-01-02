@@ -36,10 +36,12 @@ Reference: https://tridao.me/blog/2026/replayssm/
 
 from __future__ import annotations
 
+from collections.abc import Collection
+
 import torch
 import triton
 import triton.language as tl
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime, is_mi308x
 
 from .op import exp, zero_pad_output
 
@@ -58,8 +60,8 @@ __all__ = [
 
 PAD_SLOT_ID = -1
 
-#: `route` values of `replayssm_gated_delta_rule`; "mm" is the gfx950
-#: matrix-product verify, which `resolve_replayssm_route` picks for "auto".
+#: `route` values of `replayssm_gated_delta_rule`; "mm" is the matrix-product
+#: verify, which `resolve_replayssm_route` picks for "auto" on measured shapes.
 REPLAYSSM_ROUTES = ("auto", "serial", "ut", "mm")
 
 #: `route="auto"` switches to the UT-transform kernel at or above this verify
@@ -1449,7 +1451,7 @@ def _replayssm_ut_fwd_kernel(
 
 
 # --------------------------------------------------------------------------- #
-# Multi-token verify as matrix products (gfx950)                               #
+# Multi-token verify as matrix products                                       #
 # --------------------------------------------------------------------------- #
 #
 # The serial kernel rebuilds S_h over a [K, BV] tile and walks the T verify
@@ -1474,22 +1476,30 @@ def _replayssm_ut_fwd_kernel(
 # (sequence, v-head) state, so no cross-program record ownership is needed.
 #
 # Route "mm", which `resolve_replayssm_route` picks for "auto" on the measured
-# shape only (`_mm_verify_fits`): gfx950, GDN H=16 HV=48 per rank K=V=128, T=4,
-# fp32 or BF16 checkpoint, BF16 records, 16-record ring; native ATOM serving (the
-# SGLang plugin takes it only when asked for).  Deployments with that shape, MTP 3
-# TP1: Qwen3.8-Flash-Next (fp32 state, or BF16 by --hf-overrides) and the
-# Qwen3.5-architecture 27B models (Qwen3.5 / 3.6 / 3.8-27B: BF16 state, the model
-# dtype of the base GDN builder).  Timed on Qwen3.8: MI355X, 36 layers of distinct
-# cold state, a third of the slots flushing, CUDA graph, us per call, serial route
-# (`_serial_launch_config`) -> this: N=3 14.1 -> 12.9, N=4 17.9 -> 14.1, N=8
-# 22.4 -> 19.7, N=16 35.5 -> 30.0, N=34 75.0 -> 49.4, N=48 91.5 -> 62.5, N=80
-# 134.3 -> 99.3; a BF16 checkpoint (36 layers in one CUDA graph): N=4 16.4 ->
-# 10.3, N=16 33.5 -> 21.2, N=34 57.6 -> 35.1, N=80 105.0 -> 70.9.  N=2 is 12.0 ->
-# 12.4 and N=1 even, so fewer than 3 sequences run the serial kernel
-# (`MM_MIN_SEQS`).
+# shapes only (`_mm_verify_fits`):
+# - gfx950: GDN H=16 HV=48 per rank, K=V=128, T=4, fp32 or BF16 checkpoint,
+#   BF16 records, 16-record ring; native ATOM serving (SGLang takes it only
+#   when asked for).  Deployments with that shape, MTP 3 TP1:
+#   Qwen3.8-Flash-Next (fp32 state, or BF16 by --hf-overrides) and the
+#   Qwen3.5-architecture 27B models (Qwen3.5 / 3.6 / 3.8-27B: BF16 state, the
+#   model dtype of the base GDN builder).  Timed on Qwen3.8: MI355X, 36 layers
+#   of distinct cold state, a third of the slots flushing, CUDA graph, us per
+#   call, serial route (`_serial_launch_config`) -> this: N=3 14.1 -> 12.9,
+#   N=4 17.9 -> 14.1, N=8 22.4 -> 19.7, N=16 35.5 -> 30.0, N=34 75.0 -> 49.4,
+#   N=48 91.5 -> 62.5, N=80 134.3 -> 99.3; a BF16 checkpoint (36 layers in one
+#   CUDA graph): N=4 16.4 -> 10.3, N=16 33.5 -> 21.2, N=34 57.6 -> 35.1,
+#   N=80 105.0 -> 70.9.  N=2 is 12.0 -> 12.4 and N=1 even, so fewer than 3
+#   sequences run the serial kernel (`MM_MIN_SEQS`).
+# - MI308X (`is_mi308x()`): GDN HV in (8, 16, 32) per rank, K=V=128, T=4, fp32
+#   or BF16 checkpoint, BF16 records, 32-record ring; SGLang plugin serving
+#   (native ATOM takes it only when asked for).  Below `MM_MIN_CTAS`
+#   (sequence, v-head) programs, serial is faster.
 
-#: Fewest sequences the "mm" route runs `_replayssm_mm3_fwd_kernel` for.
+#: Fewest sequences and fewest (sequence, v-head) CTAs the "mm" route runs
+#: `_replayssm_mm3_fwd_kernel` for.  On gfx950 (HV=48), N >= 3 already gives
+#: >= 144 CTAs; on MI308X (HV=8), N*HV >= 48 keeps N <= 5 on serial.
 MM_MIN_SEQS = 3
+MM_MIN_CTAS = 48
 
 
 @triton.jit(do_not_specialize=["N", "T_TOT", "T_MAX", "CAP"])
@@ -1707,16 +1717,20 @@ def _mm_verify_fits(
     record_dtype: torch.dtype,
     cache_len: int,
     is_kda: bool,
-) -> bool:
-    """Whether the "mm" verify (`_replayssm_mm3_fwd_kernel`) takes this layer.
+) -> str | None:
+    """Which measured "mm" verify (`_replayssm_mm3_fwd_kernel`) entry matches
+    this layer (``"gfx950"`` or ``"mi308x"``), or ``None`` if unmeasured.
 
-    Only the shape it was measured on: gfx950, a scalar gate (GDN) with
-    per-head beta, a 4-token window (MTP 3), 48 v-heads per rank (TP1 of
-    Qwen3.8-Flash-Next and of the Qwen3.5 / 3.6 / 3.8-27B models), K = V =
-    128, an fp32 or BF16 checkpoint, BF16 k / u records (the
-    record products split only the fp32 side) and the default 16-record ring (the
-    kernel's record tile is sized from it).  (I + A)^-1 = (I - A)(I + A^2) is
-    exact only up to 4 tokens.
+    Measured shapes only, all scalar-gate GDN with per-head beta, a 4-token
+    window (MTP 3), K = V = 128, fp32 or BF16 checkpoint, and BF16 k / u
+    records ((I + A)^-1 = (I - A)(I + A^2) is exact only up to 4 tokens):
+
+    - ``"gfx950"``: 48 v-heads per rank, 16-record ring (TP1 of
+      Qwen3.8-Flash-Next and Qwen3.5 / 3.6 / 3.8-27B).
+    - ``"mi308x"`` (gfx942, 80 CUs via `is_mi308x()`): 8, 16 or 32 v-heads per
+      rank and a 32-record ring (BH=32 compiles to 65,536 B / 36,864 B LDS
+      with 0 spills for fp32 / BF16 checkpoints on gfx942's 64 KiB LDS,
+      whereas BH=16 with an fp32 checkpoint exceeds 64 KiB LDS).
 
     Precondition, not checked here: ``beta`` is one scalar per head, shape
     ``[T, HV]`` (``beta.ndim != v.ndim``); the kernel has no per-channel
@@ -1725,17 +1739,20 @@ def _mm_verify_fits(
     from the conv launch (`causal_conv1d_update(gating=...)`), which yields
     the same ``[T, HV]`` beta; the route is fixed before any beta is seen.
     """
-    return (
-        not is_kda
-        and max_query_len == 4
-        and num_v_heads == 48
-        and head_k_dim == 128
-        and head_v_dim == 128
-        and cache_len == 16
-        and ckpt_dtype in (torch.float32, torch.bfloat16)
-        and record_dtype == torch.bfloat16
-        and get_gfx_runtime() == "gfx950"
-    )
+    if (
+        is_kda
+        or max_query_len != 4
+        or head_k_dim != 128
+        or head_v_dim != 128
+        or ckpt_dtype not in (torch.float32, torch.bfloat16)
+        or record_dtype != torch.bfloat16
+    ):
+        return None
+    if get_gfx_runtime() == "gfx950":
+        return "gfx950" if num_v_heads == 48 and cache_len == 16 else None
+    if is_mi308x():
+        return "mi308x" if num_v_heads in (8, 16, 32) and cache_len == 32 else None
+    return None
 
 
 def resolve_replayssm_route(
@@ -1749,16 +1766,17 @@ def resolve_replayssm_route(
     record_dtype: torch.dtype,
     cache_len: int,
     is_kda: bool = False,
-    auto_mm: bool = True,
+    auto_mm: Collection[str] = ("gfx950",),
 ) -> str:
     """The ``route`` a layer passes to `replayssm_gated_delta_rule`, decided
     once when its record pool is laid out (fixed verify window, pool dtypes,
     record ring length, per-rank head geometry), not per call.
 
-    ``"auto"`` becomes ``"mm"`` where `_mm_verify_fits` and ``auto_mm`` (a
-    serving path measured on "mm"), and stays ``"auto"`` elsewhere (serial,
-    or UT at long windows, per call).  An explicit ``"mm"`` must fit;
-    ``"serial"`` and ``"ut"`` pass through.
+    ``"auto"`` becomes ``"mm"`` when `_mm_verify_fits` matches an entry in the
+    caller's ``auto_mm`` opt-in (default ``("gfx950",)`` for native ATOM;
+    SGLang passes ``("mi308x",)``), and stays ``"auto"`` elsewhere (serial, or
+    UT at long windows, per call).  An explicit ``"mm"`` must match a measured
+    entry; ``"serial"`` and ``"ut"`` pass through.
     """
     if route not in REPLAYSSM_ROUTES:
         raise ValueError(
@@ -1766,7 +1784,7 @@ def resolve_replayssm_route(
         )
     if route not in ("auto", "mm"):
         return route
-    fits = _mm_verify_fits(
+    entry = _mm_verify_fits(
         max_query_len,
         num_v_heads,
         head_k_dim,
@@ -1777,14 +1795,15 @@ def resolve_replayssm_route(
         is_kda,
     )
     if route == "mm":
-        if not fits:
+        if entry is None:
             raise ValueError(
-                "replayssm route='mm' needs gfx950, GDN with per-head beta, a "
-                "4-token window, 48 v-heads per rank, K = V = 128, an fp32 or "
-                "BF16 checkpoint, BF16 records and a 16-record ring"
+                "replayssm route='mm' needs GDN with per-head beta, a 4-token "
+                "window, K = V = 128, fp32 or BF16 checkpoint, BF16 records, "
+                "and either gfx950 (48 v-heads, 16-record ring) or MI308X "
+                "(8/16/32 v-heads, 32-record ring)"
             )
         return "mm"
-    return "mm" if fits and auto_mm else "auto"
+    return "mm" if entry in auto_mm else "auto"
 
 
 def _serial_launch_config(
@@ -1888,10 +1907,11 @@ def replayssm_gated_delta_rule(
         route: ``"serial"`` walks tokens one at a time; ``"ut"`` uses the
             chunked delta-rule UT transform (scalar gate, non-headwise beta,
             multi-token steps only); ``"auto"`` picks ``"ut"`` when eligible;
-            ``"mm"`` runs the gfx950 matrix-product verify for at least
-            ``MM_MIN_SEQS`` sequences (fewer: serial).  Pass ``"mm"`` only as
-            returned by :func:`resolve_replayssm_route`, which checks the
-            layer's shape once; nothing is checked per call.
+            ``"mm"`` runs the matrix-product verify (see :func:`_mm_verify_fits`)
+            for at least ``MM_MIN_SEQS`` sequences and ``MM_MIN_CTAS``
+            ``(sequence, v-head)`` programs (fewer: serial).  Pass ``"mm"``
+            only as returned by :func:`resolve_replayssm_route`, which checks
+            the layer's shape once; nothing is checked per call.
         o: optional contiguous ``[T_tot, HV, V]`` destination (e.g. a slice of
             the layer's output buffer); the kernel writes into it directly
             instead of a fresh tensor, saving the caller a device copy.
@@ -1931,7 +1951,7 @@ def replayssm_gated_delta_rule(
         o = o.unsqueeze(0)
 
     if route == "mm":
-        if N >= MM_MIN_SEQS:
+        if N >= MM_MIN_SEQS and N * HV >= MM_MIN_CTAS:
             _replayssm_mm3_fwd_kernel[(N * HV,)](
                 q,
                 k,
@@ -1973,7 +1993,7 @@ def replayssm_gated_delta_rule(
                 num_stages=1,
             )
             return o
-        route = "serial"  # 1-2 sequences: the tuned serial kernel is as fast
+        route = "serial"  # below MM_MIN_SEQS / MM_MIN_CTAS: serial is faster
     elif route not in REPLAYSSM_ROUTES:
         raise ValueError(
             f"unknown replayssm route {route!r}; expected " + "|".join(REPLAYSSM_ROUTES)

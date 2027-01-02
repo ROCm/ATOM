@@ -46,8 +46,8 @@ class ReplaySSMRuntime:
         ] = {}
         self.flush_wait: str | None = None
         # `resolve_replayssm_route`, fixed with the ring like the window, for
-        # the checkpoint dtype it was resolved with ("mm" only when
-        # ATOM_REPLAYSSM_ROUTE asks for it).
+        # the checkpoint dtype it was resolved with ("mm" automatically on
+        # measured MI308X cache-32 pools, or explicitly via ATOM_REPLAYSSM_ROUTE).
         self.route: str | None = None
         self.ckpt_dtype: torch.dtype | None = None
         self.cache_len = 0
@@ -182,9 +182,9 @@ def prepare_layer(
                 ckpt_dtype=temporal.dtype,
                 record_dtype=dtype,
                 cache_len=cache_len,
-                # No SGLang serving run has been measured on "mm" yet: `auto`
-                # keeps the per-step choice; ATOM_REPLAYSSM_ROUTE=mm opts in.
-                auto_mm=False,
+                # Only MI308X cache-32 SGLang serving is measured on "mm"
+                # (gfx950 SGLang stays on "auto" unless explicitly requested).
+                auto_mm=("mi308x",),
             )
             _RUNTIME.write_pos = torch.zeros(slots, dtype=torch.int32, device=device)
             _RUNTIME.layer_major_bufs = (

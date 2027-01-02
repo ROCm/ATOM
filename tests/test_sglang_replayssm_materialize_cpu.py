@@ -215,22 +215,40 @@ def test_replacement_checkpoint_dtype_is_revalidated(routing, plugin):
 
 
 @pytest.mark.parametrize(
-    ("requested", "gfx", "heads", "ckpt_dtype", "cache_len", "expected"),
+    ("requested", "gfx", "mi308x", "heads", "ckpt_dtype", "cache_len", "expected"),
     [
-        # No SGLang serving run on "mm" yet: "auto" does not take it.
-        ("auto", "gfx950", 48, torch.float32, 16, "auto"),
-        ("mm", "gfx950", 48, torch.float32, 16, "mm"),
-        ("mm", "gfx950", 48, torch.bfloat16, 16, "mm"),
-        ("serial", "gfx950", 48, torch.float32, 16, "serial"),
-        # An explicit "mm" off the measured shape fails at allocation.
-        ("mm", "gfx942", 48, torch.float32, 16, ValueError),
-        ("mm", "gfx950", 24, torch.float32, 16, ValueError),
-        ("mm", "gfx950", 48, torch.float16, 16, ValueError),
-        ("mm", "gfx950", 48, torch.float32, 32, ValueError),
+        # gfx950 SGLang serving is unmeasured on "mm": "auto" does not take it.
+        ("auto", "gfx950", False, 48, torch.float32, 16, "auto"),
+        ("mm", "gfx950", False, 48, torch.float32, 16, "mm"),
+        ("mm", "gfx950", False, 48, torch.bfloat16, 16, "mm"),
+        ("serial", "gfx950", False, 48, torch.float32, 16, "serial"),
+        # MI308X SGLang opts into "mm" on measured cache-32 pools (HV=8/16/32).
+        ("auto", "gfx942", True, 32, torch.float32, 32, "mm"),
+        ("auto", "gfx942", True, 16, torch.bfloat16, 32, "mm"),
+        ("auto", "gfx942", True, 8, torch.float32, 32, "mm"),
+        ("auto", "gfx942", True, 32, torch.float32, 16, "auto"),
+        ("auto", "gfx942", False, 32, torch.float32, 32, "auto"),
+        ("serial", "gfx942", True, 32, torch.float32, 32, "serial"),
+        # An explicit "mm" off the measured shapes fails at allocation.
+        ("mm", "gfx942", True, 48, torch.float32, 16, ValueError),
+        ("mm", "gfx942", True, 32, torch.float32, 16, ValueError),
+        ("mm", "gfx942", False, 32, torch.float32, 32, ValueError),
+        ("mm", "gfx950", False, 24, torch.float32, 16, ValueError),
+        ("mm", "gfx950", False, 48, torch.float16, 16, ValueError),
+        ("mm", "gfx950", False, 48, torch.float32, 32, ValueError),
     ],
 )
 def test_ring_allocation_resolves_the_route(
-    routing, monkeypatch, plugin, requested, gfx, heads, ckpt_dtype, cache_len, expected
+    routing,
+    monkeypatch,
+    plugin,
+    requested,
+    gfx,
+    mi308x,
+    heads,
+    ckpt_dtype,
+    cache_len,
+    expected,
 ):
     # The ring resolves ATOM_REPLAYSSM_ROUTE once, from the real resolver,
     # the ring's head geometry and length and the checkpoint / activation dtypes.
@@ -238,6 +256,7 @@ def test_ring_allocation_resolves_the_route(
     monkeypatch.setenv("ATOM_REPLAYSSM_CACHE_LEN", str(cache_len))
     replay = sys.modules[plugin.resolve_replayssm_route.__module__]
     monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
+    monkeypatch.setattr(replay, "is_mi308x", lambda: mi308x)
     pool = Pool()
     pool.mamba_pool.mamba_cache.temporal = torch.zeros(
         1, 2, heads, 128, 128, dtype=ckpt_dtype
