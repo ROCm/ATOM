@@ -1,20 +1,23 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM_PD_RECV_STAGE_LIMIT: a decode rank lets only so many prefill stages write
-into its NIC at once. The write requests of its receives wait for a turn, which
-a stage's write-done ends."""
+"""ATOM_PD_RECV_STAGE_LIMIT: prefill stages take turns writing into a decode rank. The
+write requests of its receives wait for a turn, which the stage's write-done ends; one
+that runs out first ends too, though the write may go on, and the rest of that receive
+waits for the stage."""
 
 import threading
 import time
+from math import inf
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 from aiter_stub import stubbed_aiter
+from pd_mla_helpers import _Dest
+from test_pd_pp import _one_row_staging_consumer
 
+from atom.kv_transfer.disaggregation.mooncake import landing as landing_module
 from atom.kv_transfer.disaggregation.types import ConnectorMetadata
-from atom.utils import mooncake_hca
 
 STAGES = 8
 
@@ -27,90 +30,76 @@ def _aiter_stand_ins():
 
 @pytest.fixture
 def consumer(monkeypatch):
-    """A decode rank's real connector (TP1, DP16) without RDMA, sockets or its
-    threads; `sent` lists the stages whose write request went out."""
+    """A decode rank's real connector without RDMA or sockets, on a clock that only
+    `conn.later` moves. The test starts its write-request thread; `sent` lists the
+    stages whose write request went out."""
     made = []
 
-    def make(limit, dp_rank=0):
+    def make(limit, dp_rank=0, landing=False):
         from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
+        clock = SimpleNamespace(now=1000.0, sleep=time.sleep)
+        clock.monotonic = lambda: clock.now
+        monkeypatch.setattr(mc, "time", clock)
+        monkeypatch.setattr(landing_module, "time", clock)
         monkeypatch.setenv("ATOM_PD_RECV_STAGE_LIMIT", str(limit))
-        # The test answers for the stages, as late as a busy machine makes it.
-        monkeypatch.setattr(mc, "STAGE_ACK_MAX_S", 30.0)
-        monkeypatch.setenv("ATOM_PD_WRITE_EVENT_FENCE", "0")
         monkeypatch.setenv("ATOM_PD_FAILED_WRITE_HOLD_S", "0")
-        monkeypatch.setenv("ATOM_HOST_IP", "192.0.2.2")
-        monkeypatch.setattr(mc.torch.cuda, "current_device", lambda: 0)
-        monkeypatch.setattr(mc.torch.cuda, "synchronize", lambda *a: None)
-        monkeypatch.setattr(mc, "gpu_pci_bdf", lambda i: "0000:65:00.0")
-        monkeypatch.setattr(mooncake_hca, "rail_rdma_device", lambda bdf: "rdma2")
-        monkeypatch.setattr(mooncake_hca, "ib_device_exists", lambda name: True)
-        group = SimpleNamespace(rank_in_group=0, world_size=1)
-        monkeypatch.setattr(mc, "get_tp_group", lambda: group)
-        monkeypatch.setattr(
-            mc,
-            "get_dp_group",
-            lambda: SimpleNamespace(rank_in_group=dp_rank, world_size=16),
-        )
-        engine = MagicMock()
-        engine.initialize.return_value = 0
-        engine.get_rpc_port.return_value = 16578
-        monkeypatch.setattr(mc, "_MOONCAKE_AVAILABLE", True)
-        monkeypatch.setattr(mc, "TransferEngine", lambda: engine, raising=False)
-        monkeypatch.setattr(mc, "get_open_port", lambda: 41000)
-        monkeypatch.setattr(mc.zmq, "Context", MagicMock())
-        conn = mc.MooncakeConnector(
-            SimpleNamespace(
-                parallel_config=SimpleNamespace(pipeline_parallel_rank=0),
-                pipeline_parallel_size=1,
-                hf_config=SimpleNamespace(num_hidden_layers=2, model_type="llama"),
-                kv_cache_block_size=16,
-                decode_context_parallel_size=1,
-                dcp_config=SimpleNamespace(interleave_size=1),
-                kv_transfer_config={"kv_role": "kv_consumer", "protocol": "rdma"},
-            )
-        )
-        conn._notification_port = 42000
-        conn._write_thread = object()  # driven by the test
+        conn = _one_row_staging_consumer(monkeypatch, send=None)
+        conn._has_slot_regions = False  # so its receives take no staging row
+        conn.dp_rank = dp_rank
         conn._send_release = lambda req_id: None
-        sent = []
+        if landing:  # a slot for every stage of one prefill and one of the next
+            conn._landing = _Dest(pool_slots=STAGES + 1).recv
+            conn._landing._finish = conn._complete_recv
+        sent, wait, wakes = [], conn._write_cv.wait, [inf]
 
         def send(addr, parts):
             body = mc.msgpack.loads(parts[1])
             stage = int(addr.rsplit(":", 1)[1]) - 6301
             sent.append((body["request_id"], stage, body["write_nonce"]))
 
-        conn._send_on_socket = send
+        def wait_on_clock(timeout):
+            wakes[0] = clock.now + (inf if timeout is None else timeout)
+            return wait()
+
+        def later(seconds):
+            with conn._write_cv:
+                clock.now += seconds
+                if clock.now >= wakes[0]:
+                    conn._write_cv.notify_all()
+
+        conn._send_on_socket, conn.later = send, later
+        conn._write_cv.wait = wait_on_clock
+        conn._write_thread = threading.Thread(
+            target=conn._write_request_loop, daemon=True
+        )
         made.append(conn)
-        return mc, conn, sent
+        return conn, sent
 
     yield make
     for conn in made:
-        conn.close()  # no thread waits on for a turn
+        conn.close()  # wakes its thread, whatever that waits for
+        if conn._write_thread.ident:
+            conn._write_thread.join(5)
+            assert not conn._write_thread.is_alive()
 
 
-def receive(conn, *req_ids, chunked=False, host="192.0.2.1", dp_rank=0, tp=1):
-    metas = {
-        rid: ConnectorMetadata._build_req_meta(
-            req_id=rid,
-            local_block_ids=[0],
-            kv_transfer_params={
-                "remote_block_ids": [1],
-                "remote_host": host,
-                "remote_dp_rank": dp_rank,
-                "remote_handshake_port": 6301,
-                "tp_size": tp,
-                "remote_pp_size": STAGES,
-                "transfer_id": 9,
-                "chunked_transfer": chunked,
-            },
-        )
-        for rid in req_ids
-    }
+def receive(conn, rid, chunked=False, host="192.0.2.1", tp=1, stages=STAGES):
+    meta = ConnectorMetadata._build_req_meta(
+        req_id=rid,
+        local_block_ids=[0],
+        kv_transfer_params={
+            "remote_block_ids": [1],
+            "remote_host": host,
+            "remote_handshake_port": 6301,
+            "tp_size": tp,
+            "remote_pp_size": stages,
+            "transfer_id": 9,
+            "chunked_transfer": chunked,
+        },
+    )
     conn.start_load_kv(
-        SimpleNamespace(
-            request_id_to_transfer_id=dict.fromkeys(req_ids, 9), reqs_to_recv=metas
-        )
+        SimpleNamespace(request_id_to_transfer_id={rid: 9}, reqs_to_recv={rid: meta})
     )
 
 
@@ -119,10 +108,10 @@ def write_done(conn, entry, *, success=True, nonce=None):
     rid, stage, sent_nonce = entry
     nonce = sent_nonce if nonce is None else nonce
     conn._end_stage_turn(rid, nonce, stage)
-    conn._record_write_done(rid, stage, 0, nonce, success=success)
+    conn._record_write_done(rid, stage, 0, nonce, success=success, landed_slots=[])
 
 
-def ack(conn, entry, window_s=210.0):
+def ack(conn, entry):
     """What it does with one MSG_WRITE_ACK."""
     rid, stage, nonce = entry
     conn._record_write_ack(
@@ -130,144 +119,93 @@ def ack(conn, entry, window_s=210.0):
             "request_id": rid,
             "pp_rank": stage,
             "write_nonce": nonce,
-            "write_window_s": window_s,
+            "write_window_s": 210.0,
         }
     )
 
 
-class Posting:
-    """The write-request thread, run for one queued batch."""
-
-    def __init__(self, conn):
-        self.result = None
-        self.thread = threading.Thread(target=self._run, args=(conn,), daemon=True)
-        self.thread.start()
-
-    def _run(self, conn):
-        self.result = conn._post_queued_write_requests()
-
-    def join(self):
-        self.thread.join(5)
-        assert not self.thread.is_alive()
-        return self.result
-
-
-def wait_for(cond):
-    deadline = time.monotonic() + 5
-    while not cond():
-        assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.001)
-
-
 def settled(sent, n):
     """`sent` holds n entries and stays there."""
-    wait_for(lambda: len(sent) >= n)
+    deadline = time.monotonic() + 5
+    while len(sent) < n:
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.001)
     time.sleep(0.02)
     assert len(sent) == n
 
 
 def test_off_sends_every_stage_at_once_with_the_old_entries(consumer):
-    _, conn, sent = consumer(0, dp_rank=3)
+    conn, sent = consumer(0, dp_rank=3)
     receive(conn, "r0")
     assert conn._stage_turns is None
     assert all(len(entry) == 2 for entry in conn._write_queue)
-    assert Posting(conn).join() is True
+    conn._write_thread.start()
+    settled(sent, STAGES)
     assert [stage for _, stage, _ in sent] == list(range(STAGES))
 
 
 @pytest.mark.parametrize("limit", [1, 3])
-def test_no_more_than_the_limit_write_at_once(consumer, limit):
-    _, conn, sent = consumer(limit)
-    receive(conn, "r0", "r1")
-    posting = Posting(conn)
+def test_no_more_than_the_limit_have_their_turn(consumer, limit):
+    """A stage that fails passes its turn on, and fails only its receive."""
+    conn, sent = consumer(limit)
+    receive(conn, "r0")
+    receive(conn, "r1")
+    conn._write_thread.start()
     for done in range(2 * STAGES):
         # `done` turns ended: that many plus the limit went out, no more.
         settled(sent, min(done + limit, 2 * STAGES))
-        write_done(conn, sent[done])
-    assert posting.join() is True
+        write_done(conn, sent[done], success=done != 2)
     # Both receives, in order, every stage once.
     assert [rid for rid, _, _ in sent] == ["r0"] * STAGES + ["r1"] * STAGES
     assert sorted(s for _, s, _ in sent[:STAGES]) == list(range(STAGES))
-    assert conn.get_finished().finished_recving == {"r0", "r1"}
+    out = conn.get_finished()
+    assert out.failed_recving == {"r0"} and out.finished_recving == {"r1"}
 
 
 def test_a_chunked_receive_takes_no_turn(consumer):
-    """Its stages report only when its prefill ends: a turn would make every
-    other receive of this rank wait for that."""
-    _, conn, sent = consumer(1, dp_rank=3)
-    receive(conn, "r0", chunked=True)
-    receive(conn, "r1")
-    posting = Posting(conn)
-    # All of r0 without a write-done, then one stage of r1.
-    settled(sent, STAGES + 1)
-    assert [entry[:2] for entry in sent[:STAGES]] == [("r0", s) for s in range(STAGES)]
-    assert sent[STAGES][:2] == ("r1", 3)
-    conn.close()
-    assert posting.join() is False
+    """Its stages report only when its prefill ends: a turn would make every other
+    receive of this rank wait for that. Nor does it wait for one."""
+    conn, sent = consumer(1)
+    receive(conn, "r0", stages=1)  # has the only turn
+    receive(conn, "r1", chunked=True)
+    receive(conn, "r2")
+    conn._write_thread.start()
+    settled(sent, 1 + STAGES)
+    assert [entry[:2] for entry in sent[1:]] == [("r1", s) for s in range(STAGES)]
 
 
 def test_the_stages_of_a_chunked_receive_may_take_short_turns(consumer, monkeypatch):
-    """None of them reports before its prefill ends: each lets the next one go after
-    the turn's length. First stage first, on every decode rank: the pipeline has the
-    pages of a stage ready in that order."""
-    turn_s = 0.04
-    monkeypatch.setenv("ATOM_PD_RECV_CHUNKED_TURN_MS", str(turn_s * 1000))
-    _, conn, sent = consumer(2, dp_rank=3)
-    began, begin = [], conn._stage_turns.begin
-    conn._stage_turns.begin = lambda key, now, *args: (
-        began.append(now),
-        begin(key, now, *args),
-    )
-    receive(conn, "r0", chunked=True)
-    receive(conn, "r1")
-    posting = Posting(conn)
-    settled(sent, STAGES + 2)  # then r1's first two stages, whose turns are full ones
-    assert [entry[:2] for entry in sent[:STAGES]] == [("r0", s) for s in range(STAGES)]
-    assert [entry[:2] for entry in sent[STAGES:]] == [("r1", 3), ("r1", 4)]
-    for first, third in zip(began[:STAGES], began[2:]):
-        assert third - first >= turn_s - 1e-6
-    conn.close()
-    assert posting.join() is False
-
-
-def test_a_chunked_stage_that_reports_ends_its_turn(consumer, monkeypatch):
-    """A prefill that is over sends all it has and reports at once: nobody waits."""
-    monkeypatch.setenv("ATOM_PD_RECV_CHUNKED_TURN_MS", "1e9")
-    _, conn, sent = consumer(1)
-    assert conn._stage_turns.chunked_turn_s == 1.0
-    conn._stage_turns.chunked_turn_s = 30.0  # however slow this machine is
-    receive(conn, "r0", chunked=True)
-    posting = Posting(conn)
-    for i in range(STAGES):
-        settled(sent, i + 1)
-        rid, stage, nonce = sent[i]
-        conn._end_stage_turn(rid, nonce, stage)
-    assert posting.join() is True
-
-
-@pytest.mark.parametrize("limit, turn_ms", [(1, "0"), (2, "10")])
-def test_a_chunked_receive_does_not_wait_for_a_silent_stage_before_it(
-    consumer, monkeypatch, limit, turn_ms
-):
-    """The full turn of another receive stays open: nothing to one without turns, and
-    with them only its own short ones count."""
-    monkeypatch.setenv("ATOM_PD_RECV_CHUNKED_TURN_MS", turn_ms)
-    _, conn, sent = consumer(limit)
-    receive(conn, "r0")
+    """Each lets the next one go after the turn's length, and holds nothing back. First
+    stage first, on every decode rank: the pipeline has their pages ready in that order.
+    The full turn of another receive goes on beside them."""
+    monkeypatch.setenv("ATOM_PD_RECV_CHUNKED_TURN_MS", "500")
+    conn, sent = consumer(2, dp_rank=11)
+    receive(conn, "r0", stages=1)
     receive(conn, "r1", chunked=True)
-    posting = Posting(conn)
-    for i in range(STAGES - 1):
-        wait_for(lambda i=i: len(sent) > i)
+    receive(conn, "r2")
+    conn._write_thread.start()
+    settled(sent, 2)
+    ack(conn, sent[0])
+    for i in range(STAGES):
+        conn.later(0.25)
+        settled(sent, 2 + i)
+        conn.later(0.25)
+        settled(sent, 3 + i)
+    assert [e[:2] for e in sent[1:-1]] == [("r1", s) for s in range(STAGES)]
+    assert sent[-1][:2] == ("r2", 3)
+
+
+def test_a_chunked_turn_ends_after_a_second_or_with_a_report(consumer, monkeypatch):
+    """A prefill that is over sends all it has and reports at once: nobody waits."""
+    monkeypatch.setenv("ATOM_PD_RECV_CHUNKED_TURN_MS", "5000")
+    conn, sent = consumer(1)
+    receive(conn, "r0", chunked=True)
+    conn._write_thread.start()
+    settled(sent, 1)
+    conn.later(1)
+    for i in range(1, STAGES):
+        settled(sent, i + 1)
         write_done(conn, sent[i])
-    assert posting.join() is True  # the last stage of r0 never reported
-    assert [rid for rid, _, _ in sent[STAGES:]] == ["r1"] * STAGES
-
-
-def test_decode_ranks_start_on_different_stages(consumer):
-    _, conn, sent = consumer(8, dp_rank=11)
-    receive(conn, "r0")
-    assert Posting(conn).join() is True
-    assert [stage for _, stage, _ in sent] == [3, 4, 5, 6, 7, 0, 1, 2]
 
 
 @pytest.mark.parametrize(
@@ -278,123 +216,131 @@ def test_decode_ranks_start_on_different_stages(consumer):
         (1, 4, [0, 1, 2, 3, 4, 5, 6, 7]),  # DP ranks, all from its first one
     ],
 )
-def test_ranks_that_read_one_prefill_gpu_start_on_different_stages(
+def test_ranks_that_read_one_prefill_gpu_are_spread_over_the_stages(
     consumer, tp, remote_tp, want
 ):
     first = []
     for rank in range(8):
-        _, conn, _ = consumer(8, dp_rank=rank // tp)
+        conn, _ = consumer(8, dp_rank=rank // tp)
         conn.tp_rank, conn.tp_size = rank % tp, tp
         receive(conn, "r0", tp=remote_tp)
-        addr = conn._write_queue[0][0]
-        first.append((int(addr.rsplit(":", 1)[1]) - 6301) // remote_tp)
+        ports = [int(addr.rsplit(":", 1)[1]) for addr, *_ in conn._write_queue]
+        stages = [(port - 6301) // remote_tp for port in ports]
+        first.append(stages[0])
+        assert stages == [(stages[0] + i) % STAGES for i in range(STAGES)]
     assert first == want
 
 
 def test_a_receive_with_a_staging_row_takes_no_turn(consumer):
     """The runner thread waits for a row when all are taken, so it would wait for the
     turns of the receives that hold them."""
-    mc, conn, sent = consumer(1)
+    conn, sent = consumer(1)
     conn._has_slot_regions = True
-    conn._staging_slots, conn._staging_pool_size = mc.SlotPool(2), 2
-    conn._staging_base_addr, conn._staging_slot_bytes = 0, 64
-    conn._verify_producer = lambda addr: None
-    receive(conn, "r0", "r1")
-    assert Posting(conn).join() is True
-    assert len(sent) == 2 * STAGES  # none has answered
+    conn._staging_slots, conn._staging_pool_size = type(conn._staging_slots)(2), 2
+    receive(conn, "r0")
+    receive(conn, "r1")
+    conn._write_thread.start()
+    settled(sent, 2 * STAGES)  # none has answered
 
 
 def test_a_repeated_or_foreign_write_done_ends_no_other_turn(consumer):
-    _, conn, sent = consumer(1)
+    conn, sent = consumer(1)
     receive(conn, "r0")
-    posting = Posting(conn)
+    conn._write_thread.start()
     settled(sent, 1)
     write_done(conn, sent[0], nonce=sent[0][2] ^ 1)  # another attempt's
     settled(sent, 1)
-    write_done(conn, sent[0])
+    for _ in range(3):  # the producer sends each one three times
+        write_done(conn, sent[0])
     settled(sent, 2)
-    write_done(conn, sent[0])  # the producer sends each one three times
-    write_done(conn, sent[0])
-    settled(sent, 2)
-    for i in range(1, STAGES):
-        wait_for(lambda i=i: len(sent) > i)
-        write_done(conn, sent[i])
-    assert posting.join() is True
 
 
-def test_a_failed_stage_passes_the_turn_on_and_fails_only_its_receive(consumer):
-    _, conn, sent = consumer(1)
-    receive(conn, "r0", "r1")
-    posting = Posting(conn)
-    for i in range(2 * STAGES):
-        wait_for(lambda i=i: len(sent) > i)
-        write_done(conn, sent[i], success=i != 2)
-    assert posting.join() is True
-    out = conn.get_finished()
-    assert out.failed_recving == {"r0"} and out.finished_recving == {"r1"}
-
-
-def test_a_prefill_that_is_gone_holds_the_others_up_for_a_moment(consumer, monkeypatch):
-    """None of its stages answers: each loses its turn."""
-    mc, conn, sent = consumer(1)
-    monkeypatch.setattr(mc, "STAGE_ACK_MAX_S", 0.005)
-    receive(conn, "gone")
-    receive(conn, "alive", host="192.0.2.9")
-    assert Posting(conn).join() is True
-    assert [rid for rid, _, _ in sent[:STAGES]] == ["gone"] * STAGES
-    assert conn._pending_recv_expected["gone"] == STAGES  # still awaited
-
-
-def test_how_long_a_turn_lasts_by_itself(consumer, monkeypatch):
-    """A while, and 30 s once its rank has acknowledged; a chunked one as long as set."""
-    mc, conn, sent = consumer(1)
-    monkeypatch.setattr(mc, "STAGE_ACK_MAX_S", 20.0)
+@pytest.mark.parametrize("landing", [False, True])
+def test_a_receive_whose_prefill_died_costs_one_turn_and_fails(consumer, landing):
+    """Its first stage acknowledged and went silent. The others were never asked, so
+    they wait behind it and write nothing, and it fails once the write window is over.
+    """
+    conn, sent = consumer(1, landing=landing)
     receive(conn, "r0")
-    posting = Posting(conn)
+    receive(conn, "r1", host="192.0.2.9")
+    conn._write_thread.start()
     settled(sent, 1)
-    turns = conn._stage_turns
-    ((end, _),) = turns._open.values()
-    began = end - 20.0
     ack(conn, sent[0])
-    assert turns.free_in(began + 29.0) == pytest.approx(1.0)
-    conn.close()
-    assert posting.join() is False
-    assert turns.free_in(began + 31.0) == 0.0
-    conn._landing = SimpleNamespace(stage_acked=lambda *_: True)  # settles there
-    turns.begin(("r2", 7, 0), 50.0, chunked=False)
-    ack(conn, ("r2", 0, 7))
-    assert turns.free_in(75.0) == 5.0 and turns.free_in(80.0) == 0.0
-    turns.chunked_turn_s = 25.0  # acknowledged only once its prefill admits it
-    turns.begin(("r1", 7, 0), 100.0, chunked=True)
-    turns.acknowledged(("r1", 7, 0))
-    turns.acknowledged(("r1", 7, 1))  # one whose turn is over, or never was
-    assert turns.free_in(100.0) == 25.0 and turns.free_in(125.0) == 0.0
-
-
-def test_an_expired_receive_gives_its_turn_back(consumer):
-    """Its last stage acknowledged and went silent: it fails once that stage's write
-    window is over, and the next receive has the turn."""
-    _, conn, sent = consumer(1)
-    receive(conn, "r0", "r1")
-    posting = Posting(conn)
-    for i in range(STAGES - 1):
-        wait_for(lambda i=i: len(sent) > i)
-        write_done(conn, sent[i])
-    settled(sent, STAGES)
-    ack(conn, sent[-1], window_s=0.01)
-    time.sleep(0.02)
-    assert conn.get_finished().failed_recving == {"r0"}
-    settled(sent, STAGES + 1)
-    assert sent[-1][0] == "r1"
-    conn.close()
-    assert posting.join() is False
-
-
-def test_close_wakes_a_thread_waiting_for_a_turn(consumer):
-    _, conn, sent = consumer(1)
-    receive(conn, "r0")
-    posting = Posting(conn)
+    conn.later(29.5)
     settled(sent, 1)
-    conn.close()
-    assert posting.join() is False
-    assert len(sent) == 1
+    assert conn.get_finished().failed_recving == set()
+    conn.later(0.5)
+    for i in range(1, 1 + STAGES):
+        settled(sent, i + 1)
+        write_done(conn, sent[i])
+    assert [rid for rid, _, _ in sent[1:]] == ["r1"] * STAGES
+    conn.later(180)
+    out = conn.get_finished()
+    assert out.finished_recving == {"r1"} and out.failed_recving == set()
+    conn.later(0.5)
+    # Dropped under the lock that decides: a late report gets no stage asked.
+    turns = conn._stage_turns
+    drop, lock = turns.drop, conn._landing._lock if landing else conn._completion_lock
+    turns.drop = lambda *args: lock.locked() and drop(*args)
+    assert conn.get_finished().failed_recving == {"r0"}
+    assert not (turns.queue or turns._open or turns._overdue)
+    write_done(conn, sent[0])
+    settled(sent, 1 + STAGES)
+    assert not (landing and conn._landing._requests)
+
+
+@pytest.mark.parametrize("landing", [False, True])
+def test_a_stage_that_was_asked_and_never_acknowledged_keeps_the_pages(
+    consumer, landing
+):
+    """It may still get the request and write, however long ago its turn ended."""
+    conn, sent = consumer(2, landing=landing)
+    receive(conn, "r0")
+    conn._write_thread.start()
+    settled(sent, 2)
+    ack(conn, sent[0])
+    conn.later(1000)
+    assert conn.get_finished().failed_recving == set()
+    settled(sent, 2)
+    ack(conn, sent[1])
+    conn.later(211)
+    assert conn.get_finished().failed_recving == {"r0"}
+
+
+def test_a_late_acknowledgment_puts_the_rest_of_its_receive_back_in_front(consumer):
+    conn, sent = consumer(1)
+    receive(conn, "r0")
+    receive(conn, "r1")
+    conn._write_thread.start()
+    settled(sent, 1)
+    conn.later(0.5)
+    settled(sent, 1)
+    conn.later(0.5)  # a live stage acknowledges within 1 s
+    settled(sent, 2)
+    ack(conn, sent[0])
+    settled(sent, 2)  # r1 has the turn
+    for i in range(1, 2 * STAGES):
+        settled(sent, i + 1)
+        write_done(conn, sent[i])
+    assert [rid for rid, _, _ in sent] == ["r0", "r1"] + ["r0"] * 7 + ["r1"] * 7
+    write_done(conn, sent[0])
+    assert conn.get_finished().finished_recving == {"r0", "r1"}
+
+
+@pytest.mark.parametrize("answer", [ack, write_done])
+def test_a_late_answer_lets_its_receive_go_on(consumer, answer):
+    """With nothing else to ask, it wakes the thread."""
+    conn, sent = consumer(1)
+    receive(conn, "r0")
+    conn._write_thread.start()
+    settled(sent, 1)
+    if answer is write_done:  # a write that outlasts its turn
+        ack(conn, sent[0])
+    conn.later(30)
+    settled(sent, 1)
+    answer(conn, sent[0])
+    for i in range(1, STAGES):
+        settled(sent, i + 1)
+        write_done(conn, sent[i])
+    write_done(conn, sent[0])
+    assert conn.get_finished().finished_recving == {"r0"}
