@@ -22,7 +22,8 @@
 #
 # The objects moved here (ScheduledBatch, ScheduledBatchOutput, KVConnectorOutput)
 # are the same ones already pickled to broadcast to workers, so no bespoke wire
-# format is needed — pickle round-trips them verbatim.
+# format is needed — pickle round-trips them verbatim. The head pickles a batch
+# with its tracepoint number: (ScheduledBatch, int), 0 for a batch without one.
 #
 # Bind/connect convention: the RECEIVER binds, the SENDER connects (PUSH/PULL,
 # so connect-before-bind is fine; ZMQ queues at the sender).
@@ -33,6 +34,8 @@ import threading
 from typing import Any
 
 import zmq
+
+from atom.utils import tracepoints
 
 logger = logging.getLogger("atom")
 
@@ -73,6 +76,9 @@ class PPStageTransport:
         self.is_last = pp_rank == pp_size - 1
         self._ctx = ctx or zmq.Context.instance()
         self._owns_ctx = ctx is None
+        # Tracepoints: on the head, the number of the last batch it numbered;
+        # downstream, that of the last batch received, 0 if it has none.
+        self.batch_seq = 0
 
         self._meta_send: list[zmq.Socket] = []
         self._meta_recv: zmq.Socket | None = None
@@ -109,7 +115,13 @@ class PPStageTransport:
     # ---- head side ----------------------------------------------------------
     def send_metadata(self, batch: Any) -> None:
         """Head: broadcast the scheduled batch to every downstream stage."""
-        payload = pickle.dumps(batch)
+        batch_seq = 0
+        if tracepoints.ON and batch.req_ids:
+            self.batch_seq += 1
+            batch_seq = self.batch_seq
+            # Before the first send, so no stage's receive precedes it.
+            tracepoints.note(tracepoints.PP_BATCH, batch_seq, len(batch.req_ids))
+        payload = pickle.dumps((batch, batch_seq))
         for sock in self._meta_send:
             sock.send(payload, copy=False)
 
@@ -143,7 +155,10 @@ class PPStageTransport:
         """Downstream: block for the head's scheduled batch."""
         if timeout_ms is not None and not self._meta_recv.poll(timeout_ms):
             return None
-        return pickle.loads(self._meta_recv.recv())
+        batch, self.batch_seq = pickle.loads(self._meta_recv.recv())
+        if tracepoints.ON and batch.req_ids:
+            tracepoints.note(tracepoints.PP_STAGE_RECV, self.batch_seq, self.pp_rank)
+        return batch
 
     def send_kv_status(self, output: Any) -> None:
         """Downstream: send KV offload completion status to the head."""

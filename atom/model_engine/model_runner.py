@@ -67,6 +67,7 @@ from atom.kv_transfer.disaggregation import (
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+from atom.kv_transfer.disaggregation.types import note_worker_loads
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
@@ -184,6 +185,7 @@ from atom.utils import (
     init_exit_handler,
     resolve_obj_by_qualname,
     torch_reserved_cap,
+    tracepoints,
     worker_process_name,
 )
 from atom.utils.distributed.utils import kv_blocks_differ_across_ranks
@@ -5140,6 +5142,8 @@ class ModelRunner:
         # request for local recompute, and finished_saving to release blocks
         # whose free was deferred while a background save read their KV.
         if isinstance(finished, KVConnectorOutput):
+            if tracepoints.ON:
+                note_worker_loads(finished)
             return finished
 
         # Legacy P/D connectors still return the old

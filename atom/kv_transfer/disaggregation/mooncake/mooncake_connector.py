@@ -116,7 +116,14 @@ from atom.kv_transfer.disaggregation.write_fence import record_stream_fence
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
-from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
+from atom.utils import (
+    envs,
+    get_open_port,
+    make_zmq_path,
+    mooncake_hca,
+    tracepoints,
+    zmq_socket_ctx,
+)
 from atom.utils.network import get_ip
 from atom.utils.omp_threads import one_omp_thread
 from atom.utils.pci_topology import gpu_pci_bdf
@@ -834,6 +841,13 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             )
             self._reqs_need_recv[seq.id] = (seq, list(seq.block_table), slot_index)
             params["do_remote_prefill"] = False
+            if tracepoints.ON:
+                transfer_key = tracepoints.key(
+                    params.get("remote_host"),
+                    params.get("remote_handshake_port"),
+                    transfer_id,
+                )
+                tracepoints.note(tracepoints.D_RECV, transfer_key, seq.id)
             params["local_slot_index"] = slot_index
             # PD incremental: skip leading blocks already in the decode node's
             # prefix cache. Per-request state moves whole, as a slot.
@@ -930,9 +944,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # Claim iff we will send: the same `do_remote_decode` gate that fills
         # `_reqs_need_save`.
         source_transfer_id = seq.id
-        if self.is_producer and (getattr(seq, "kv_transfer_params", None) or {}).get(
-            "do_remote_decode"
-        ):
+        do_remote_decode = self.is_producer and params.get("do_remote_decode")
+        if do_remote_decode:
             self._awaiting_send.add(str(seq.id))
             if self.pp_size > 1:
                 # Its own transfer id: a PP stage keys the source by it, and
@@ -983,6 +996,11 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "remote_slot_index": final_state_slot,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
+        if tracepoints.ON and do_remote_decode:
+            transfer_key = tracepoints.key(
+                self.host_ip, self.base_handshake_port, source_transfer_id
+            )
+            tracepoints.note(tracepoints.PD_HANDOFF, seq.id, transfer_key)
         logger.debug(
             "[PD-STATE-SLOT] producer-finished transfer_id=%s final_src_slot=%d",
             seq.id,
@@ -3546,6 +3564,8 @@ class MooncakeConnector(KVConnectorBase):
 
                     elif msg_type == MSG_WRITE_REQUEST:
                         request_data = msgpack.loads(parts[2])
+                        if tracepoints.ON:
+                            self._write_note(tracepoints.PD_SUBMIT, request_data)
                         if not request_data.get("chunked_transfer"):
                             request_data["_deadline"] = (
                                 time.monotonic() + PD_TRANSFER_DEADLINE_S
@@ -3686,7 +3706,9 @@ class MooncakeConnector(KVConnectorBase):
         later PP stage, for its answer to stage 0), from before it looks the
         source up until it exits, on any outcome.
         """
-        transfer_id = request_data.get("transfer_id", request_data.get("request_id"))
+        if tracepoints.ON:
+            self._write_note(tracepoints.PD_EXEC, request_data)
+        transfer_id = self._write_transfer_id(request_data)
         if not self._begin_send(transfer_id):
             logger.warning(
                 "[PRODUCER] Refusing write request for req %s: transfer_id=%s "
@@ -3705,6 +3727,8 @@ class MooncakeConnector(KVConnectorBase):
                     "refused failed",
                     request_data.get("request_id"),
                 )
+            if tracepoints.ON:
+                self._write_note(tracepoints.PD_DONE, request_data, False)
             return
         try:
             self._serve_transfer(request_data, transfer_id)
@@ -3714,6 +3738,7 @@ class MooncakeConnector(KVConnectorBase):
     def _serve_transfer(self, request_data: dict, transfer_id: TransferId) -> None:
         """Compute offsets and perform RDMA write for a single request."""
         self._send_transfer.posted = False
+        notified = False
         try:
             req_id = request_data["request_id"]
             consumer_host = request_data["consumer_host"]
@@ -3907,6 +3932,7 @@ class MooncakeConnector(KVConnectorBase):
 
             # Notify consumer — all data (blocks + slot state) is written.
             self._notify_transfer_result(request_data, success=True)
+            notified = True
 
             if all_done:
                 if self.pp_size > 1:
@@ -3948,6 +3974,33 @@ class MooncakeConnector(KVConnectorBase):
                 )
         finally:
             self._send_transfer.posted = True
+            if tracepoints.ON:
+                self._write_note(tracepoints.PD_DONE, request_data, notified)
+
+    @staticmethod
+    def _write_transfer_id(request_data: dict) -> TransferId:
+        """The transfer a write request asks for; an older consumer names its
+        request alone."""
+        return request_data.get("transfer_id", request_data.get("request_id"))
+
+    def _transfer_key(self, request_data: dict) -> int:
+        """The tracepoint key of a write request's P->D transfer."""
+        transfer_id = self._write_transfer_id(request_data)
+        return tracepoints.key(self.local_ip, self.base_handshake_port, transfer_id)
+
+    def _write_note(
+        self, kind: int, request_data: dict, value: int | None = None
+    ) -> None:
+        """A write request's note: its transfer key, consumer TP rank << 32 | value,
+        by default the number of its destination blocks (the consumer TP ranks
+        writing one transfer each send their own). Never raises: a field of the
+        wrong type counts as 0."""
+        if value is None:
+            blocks = request_data.get("dst_block_ids")
+            value = len(blocks) if isinstance(blocks, list) else 0
+        rank = request_data.get("consumer_tp_rank")
+        rank = rank if isinstance(rank, int) else 0
+        tracepoints.note(kind, self._transfer_key(request_data), rank << 32 | value)
 
     def _acquire_chunked_reader(
         self, state: ChunkedPrefill, request_data: dict

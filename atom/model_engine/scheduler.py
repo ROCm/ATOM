@@ -88,7 +88,7 @@ from atom.model_engine.state_runtime import (
 from atom.observability import tracing
 from atom.sampling_params import RequiredChannel
 from atom.structured_output import StructuredRequest, is_structured
-from atom.utils import envs, get_hf_text_config
+from atom.utils import envs, get_hf_text_config, tracepoints
 from atom.utils.selector import attn_family
 
 if TYPE_CHECKING:
@@ -2973,6 +2973,13 @@ class Scheduler:
         for seq in seqs:
             if self.caps_handoff_output:
                 self._cap_handoff_output(seq)
+            if tracepoints.ON:
+                request_id = seq.external_request_id or seq.parent_request_id
+                tracepoints.note(
+                    tracepoints.REQ_ARRIVE,
+                    seq.id,
+                    tracepoints.key(request_id) if request_id else 0,
+                )
             self.metrics.enqueue(seq)
             self._warn_if_unschedulable(seq)
             self._register_connector_admission(seq)
@@ -4725,6 +4732,16 @@ class Scheduler:
             ended += 1
         return ended
 
+    def _waiting_receive(self, req_id) -> Sequence | None:
+        """The request parked for the P/D KV receive the connector calls `req_id`."""
+        for seq in self.waiting:
+            if (
+                seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+                and self._has_req_id([seq.id], req_id)
+            ):
+                return seq
+        return None
+
     def _abort_failed_remote_receive(self, req_id) -> None:
         """End a request whose P/D KV receive failed, as aborted.
 
@@ -4736,15 +4753,7 @@ class Scheduler:
         reported it never started writing (Mooncake), so the reservation can now be freed.
         Offload load failures (``failed_loading``) still resume local prefill.
         """
-        seq = next(
-            (
-                s
-                for s in self.waiting
-                if s.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
-                and self._has_req_id([s.id], req_id)
-            ),
-            None,
-        )
+        seq = self._waiting_receive(req_id)
         if seq is None:
             logger.error(
                 "KV receive failed for request %s, which is not waiting for it; "
@@ -5479,6 +5488,10 @@ class Scheduler:
         """After `_allocate_admitted_prefill`: record the prefix hit, commit the
         P/D admission plan (if any) and tell the connector about the
         allocation."""
+        if tracepoints.ON:
+            tracepoints.note(
+                tracepoints.REQ_ADMIT, seq.id, seq.num_tokens - seq.num_cached_tokens
+            )
         # The hit the request kept, not the one `can_allocate` offered:
         # `allocate` may disown the boundary, and the probe's block count is the
         # pre-disown count. `seq.num_cached_tokens` also gets the unit right
@@ -7006,6 +7019,8 @@ class Scheduler:
             if num_tokens - seq.num_prompt_tokens >= 1 and seq.first_token_time == 0.0:
                 seq.first_token_time = time.time()
                 tracing.first_token(seq)
+                if tracepoints.ON:
+                    tracepoints.note(tracepoints.D_FIRST, seq.id)
 
             # Counted here, not from `len(token_ids)` above: `new_tokens` is
             # what reaches RequestOutput, and it differs from the forward's
@@ -7552,6 +7567,16 @@ class Scheduler:
             for offset, seq in enumerate(parked):
                 self.waiting.insert(pos + offset, seq)
 
+    def _note_landed(self, req_id) -> None:
+        """Note a finished receive now: its first decode may wait for a seat."""
+        seq = self._waiting_receive(req_id)
+        if seq is not None:
+            tracepoints.note(
+                tracepoints.D_LANDED,
+                seq.id,
+                seq.num_cached_tokens << 32 | seq.num_prompt_tokens,
+            )
+
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         """Reconcile scheduler state with completed KV transfers.
 
@@ -7581,6 +7606,8 @@ class Scheduler:
                 self.pd_admission.received(req_id)
             if metrics := getattr(self, "metrics", None):
                 metrics.finish_kv_wait(req_id, succeeded=True)
+            if tracepoints.ON:
+                self._note_landed(req_id)
             self.finished_recving_kv_req_ids.append(req_id)
 
         for req_id in kv_connector_output.failed_recving or ():
