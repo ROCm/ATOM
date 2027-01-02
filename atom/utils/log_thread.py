@@ -20,6 +20,9 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
     the last exit hooks, the caller writes, as without the switch.
     """
 
+    # How long a warning or an error waits to be written: a disk may hang.
+    WAIT_S = 5
+
     def __init__(self, console: logging.Handler) -> None:
         super().__init__(queue.SimpleQueue())
         self._console = console
@@ -55,10 +58,14 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
         self._writer.join()
         with self.lock:  # what was logged meanwhile goes ahead of any further line
             self._writer = threading.current_thread()
-            while not self.queue.empty():  # a `__del__` may log while it is written
-                self.queue.put(None)
-                self._write()
+            self._drain()
             self._stopped = True
+            self._drain()  # a `__del__` may have logged in between
+
+    def _drain(self) -> None:
+        while not self.queue.empty():  # a `__del__` may log while it is written
+            self.queue.put(None)
+            self._write()
 
     def emit(self, record: logging.LogRecord) -> None:
         if self._stopped:
@@ -73,7 +80,7 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
         return handled
 
     def flush(self) -> None:
-        """Wait until what was logged so far is written, 5 s at most: a disk may hang."""
+        """Wait until what was logged so far is written, `WAIT_S` at most."""
         # Not on the writer: a garbage collection there can run a `__del__` that logs.
         if threading.current_thread() is self._writer:
             return
@@ -82,4 +89,4 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
                 return
             written = threading.Event()
             self.queue.put(written)
-        written.wait(5)
+        written.wait(self.WAIT_S)

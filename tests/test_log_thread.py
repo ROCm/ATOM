@@ -58,6 +58,15 @@ def test_a_warning_is_written_when_its_call_returns(log):
     assert stream.text == "os._exit() may follow\n"
 
 
+def test_a_warning_waits_for_a_hung_disk_only_so_long(log):
+    logger, handler, stream = log
+    assert handler.WAIT_S == 5
+    handler.WAIT_S = 0.1
+    start = time.monotonic()
+    logger.warning("nobody reads the pipe")
+    assert time.monotonic() - start < 4 and not stream.text
+
+
 def test_a_warning_logged_on_the_writer_does_not_wait_for_it(log):
     logger, handler, stream = log
     stream.flush = lambda: stream.text == "line\n" and logger.warning("from __del__")
