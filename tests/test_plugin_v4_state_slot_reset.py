@@ -175,23 +175,21 @@ def test_graph_padding_has_no_kv(bridges, sglang_bound, kind, live_bs, monkeypat
     view = SimpleNamespace(batch_size=4, forward_mode=mode, num_padding=int(not extend))
     view.req_pool_indices, view.seq_lens = torch.arange(4), torch.full((4,), 384)
     view.actual_forward_mode = SimpleNamespace(is_idle=lambda: not live_bs)
+    view.out_cache_loc = torch.zeros(live_bs * 2)
     if extend:
-        view.out_cache_loc = torch.zeros(live_bs * 2)
         pad = sgl.ATOMDeepseekV4BackendForSgl._build_draft_extend_replay_metadata_view
         view = pad(None, view, SimpleNamespace(buffers=view, num_tokens_per_bs=2))
     build = getattr(bridges.sglang, f"build_atom_v4_{kind}_graph_metadata_from_sglang")
-    positions = torch.tensor([382, 383] * 4)  # 383 closes a CSA and an HCA group
+    positions = view.positions = torch.tensor([382, 383] * 4)  # 383 closes CSA and HCA
     blocks = SimpleNamespace(req_to_token=torch.arange(4 * 384).view(4, 384))
     md = build(view, positions, proxy_pool=pool, req_to_token_pool=blocks)
     if kind == "verify" and not extend:  # SGLang's plan stream has it built again
-        again = object.__new__(sgl.ATOMDeepseekV4BackendForSgl)
-        again.model_runner = SimpleNamespace(graph_runner=SimpleNamespace(buffers=view))
-        again.token_to_kv_pool, again.req_to_token_pool = pool, blocks
-        again.forward_metadata, view.num_tokens_per_req = view, 2
-        view.positions = view.out_cache_loc = positions
-        mode.is_target_verify = lambda: True
-        again.update_verify_buffers_to_fill_after_draft(view, 4)
-        md = again.atom_v4_graph_metadata
+        b = object.__new__(sgl.ATOMDeepseekV4BackendForSgl)
+        b.model_runner = SimpleNamespace(graph_runner=SimpleNamespace(buffers=view))
+        b.forward_metadata, b.token_to_kv_pool, b.req_to_token_pool = view, pool, blocks
+        view.num_tokens_per_req, mode.is_target_verify = 2, lambda: True
+        b.update_verify_buffers_to_fill_after_draft(view, 4)
+        md = b.atom_v4_graph_metadata
     assert torch.equal(md.batch_id_per_q_token >= 0, live)
     kv = [v.diff() for name, v in vars(md).items() if name.startswith("kv_indptr_")]
     assert not torch.stack([md.csa_n_committed_per_token, *kv])[:, ~live].any()
