@@ -124,8 +124,16 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self.num_blocks = blocks
         return {}
 
-    def allocate_per_req_cache(self, entries: dict[str, int]) -> dict:
-        """The rings: entry 0 is the null page, then `ring_blocks` a slot."""
+    def per_req_pool_bytes(self, entries: dict[str, int]) -> int:
+        """The rings and the null entry ahead of them; 0 without the draft."""
+        if not self.has_pool:
+            return 0
+        num_state_slots = int(entries.get(STATE_SLOT_CLASS, 0))
+        return self.kv_pool.pool_bytes(self.window.first_entry(num_state_slots))
+
+    def allocate_per_req_cache(self, entries: dict[str, int], buf=None) -> dict:
+        """The rings: entry 0 is the null page, then `ring_blocks` a slot. In
+        `buf`, or in memory of their own."""
         self.num_state_slots = int(entries.get(STATE_SLOT_CLASS, 0))
         if not self.has_pool:
             return {}
@@ -145,7 +153,9 @@ class DraftWindowStateBuilder(DraftKvBuilder):
                 f"scheduler's blocks {runner.block_size}; a ring entry is one block"
             )
         # The null entry and every slot's ring: up to the first entry past them.
-        pool.allocate(self.window.first_entry(self.num_state_slots), runner.device)
+        pool.allocate(
+            self.window.first_entry(self.num_state_slots), runner.device, buf=buf
+        )
         logger.info(
             "Allocated draft window rings: %d slots x %d entries of %d B "
             "(window %d)",

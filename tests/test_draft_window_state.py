@@ -127,6 +127,7 @@ def test_a_stage_without_the_draft_declares_the_same_state_at_no_bytes():
     builder = _builder(pool=False)
     [spec] = builder.sub_pool_specs()
     assert spec.pool is Pool.STATE and spec.entry_bytes == 0
+    assert builder.per_req_pool_bytes({STATE_SLOT_CLASS: 3}) == 0
     assert builder.allocate_per_req_cache({STATE_SLOT_CLASS: 3}) == {}
     assert builder.num_state_slots == 3
     assert builder.slot_regions() == [] and builder.state_entry_views(1) == []
@@ -925,8 +926,8 @@ def test_an_offload_tier_with_no_window_state_is_refused(kv_transfer_config):
     ids=["moriio", "default-backend", "multi-moriio-store"],
 )
 def test_a_pd_transport_that_does_not_move_the_ring_is_refused(kv_transfer_config):
-    """Only Mooncake moves the ring, as a slot region; MoRIIO, the default P/D
-    backend, would register the ring's views as block-indexed caches."""
+    """MoRIIO over RDMA, the default P/D backend, would register the ring's views
+    as block-indexed caches."""
     refusal = dw.draft_window_refusal(_transferring(kv_transfer_config))
     assert "P/D over moriio" in refusal
 
@@ -938,6 +939,18 @@ def test_a_pd_transport_that_does_not_move_the_ring_is_refused(kv_transfer_confi
 )
 def test_the_store_or_no_offload_tier_keeps_the_window(kv_transfer_config):
     assert dw.draft_window_refusal(_transferring(kv_transfer_config)) is None
+
+
+def test_the_fabric_keeps_the_window_alone_and_with_one_tp_rank():
+    fabric = {"kv_connector": "moriio", "moriio_backend": "fabric"}
+    config = _transferring(fabric)
+    assert dw.draft_window_refusal(config) is None
+    config.tensor_parallel_size = 4
+    assert "TP 4" in dw.draft_window_refusal(config)
+    config.enable_dp_attention = True  # each engine runs at TP1
+    assert dw.draft_window_refusal(config) is None
+    both = {"kv_connector": "multi", "connectors": [fabric, STORE]}
+    assert "only connector" in dw.draft_window_refusal(_transferring(both))
 
 
 def test_the_minimax_landing_keeps_the_window(monkeypatch):

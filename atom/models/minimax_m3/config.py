@@ -105,8 +105,11 @@ def _fp4_kv_refusal(config) -> str | None:
 def _mha_page_region_refusal(config) -> str | None:
     """Why MiniMax-M3 cannot run over a transport declaring
     ``restricts_mha_page_regions``, or None. Only KV and index keys both fp8, or over
-    RDMA both nvfp4, and no speculative draft, are admitted on that path."""
+    RDMA both nvfp4, are admitted on that path, and no speculative draft but one
+    whose window is per-request state: the page regions are the target's, and a slot
+    moves the window where the transport can (`draft_window_refusal`)."""
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+    from atom.spec_decode.draft_window import draft_window
 
     if config.kv_cache_dtype in FP4_CACHE_DTYPES or not config.kv_transfer_config:
         # an FP4 KV keeps its own transport rules (`_fp4_kv_refusal`), and its draft
@@ -126,10 +129,11 @@ def _mha_page_region_refusal(config) -> str | None:
             f"--kv-cache-dtype {config.kv_cache_dtype} and "
             f"--index-cache-dtype {config.index_cache_dtype}"
         )
-    if config.speculative_config is not None:
+    if config.speculative_config is not None and draft_window(config) is None:
         return (
             f"MiniMax-M3 over {who} (--kv-transfer-config): it runs without a "
-            "speculative draft, which is not in the layout that was run"
+            "speculative draft, or over moriio_backend fabric with a DSpark draft "
+            "that keeps its window as per-request state (draft_window_state)"
         )
     return None
 
@@ -150,8 +154,9 @@ def validate_runtime_config(config):
       registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV.
 
     Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only KV and
-    index keys both fp8, or over RDMA both nvfp4, and no speculative draft, are
-    admitted; any other layout is refused at startup.
+    index keys both fp8, or over RDMA both nvfp4, are admitted, and no speculative
+    draft but one that keeps its window as per-request state; any other layout is
+    refused at startup.
     """
     why = _mha_page_region_refusal(config)
     if why is not None:

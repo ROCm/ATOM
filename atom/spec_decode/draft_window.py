@@ -341,21 +341,27 @@ def draft_window_refusal(config: Any) -> str | None:
         if unmoved:
             return (
                 f"P/D over {unmoved[0]} does not move the ring; use the mooncake "
-                "connector on both sides"
+                "connector, or moriio with moriio_backend fabric and moriio_mode "
+                "write as the only connector and one TP rank per engine, on both sides"
             )
         return (
             "an offload tier that cannot keep the window (LMCache) would load "
             "a hit without it; use the Mooncake Store or no offload tier"
         )
     heads = config.speculative_config.draft_model_hf_config.num_key_value_heads
-    transfers = any(
-        not KVConnectorFactory.is_offload_backend(name)
-        for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
-    )
+    names = [name for name, _ in leaves or ()]
+    transfers = not all(map(KVConnectorFactory.is_offload_backend, names))
     # DP attention (DEP) runs every engine at TP1 (`engine_core_mgr` rewrites
     # `tensor_parallel_size` after this check): each rank holds every draft head
     # and takes the producer's ring whole.
     tp = 1 if config.enable_dp_attention else config.tensor_parallel_size
+    if "moriio_fabric" in names and (len(names) > 1 or tp > 1):
+        # No other layout has been run: a ring that landed wrong fails no request,
+        # it only lowers the draft's acceptance.
+        return (
+            "MoRIIO's fabric moves the ring as the only connector and with one TP "
+            f"rank per engine, got {', '.join(names)} and TP {tp}"
+        )
     if transfers and tp > heads:
         return (
             f"TP {tp} replicates the draft's {heads} KV "

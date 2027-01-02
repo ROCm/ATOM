@@ -961,6 +961,9 @@ KVConnectorFactory.register(
     scheduler_class="MoRIIOConnectorScheduler",
     internal_to="moriio",
     restricts_mha_page_regions=True,
+    # Moves a draft window held as per-request state as slot regions of the one
+    # pool it registers, which the runner keeps the rings in.
+    keeps_draft_window_state=True,
     # No `moves_nvfp4_pages`: its regions move whole as `moriio`'s do, but no GPU has
     # both the fabric and MiniMax-M3's NVFP4 kernels yet, so it has not been run.
     validate_config=(

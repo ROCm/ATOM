@@ -12,7 +12,9 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
+from atom.kv_transfer.disaggregation.types import KVTransferTensors
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
+from atom.model_engine.kv_block_pool import LocalPoolMemory
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_engine.state_runtime import StateTransfer
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
@@ -211,6 +213,43 @@ def test_the_owner_allocates_its_rings_and_only_it_warms(runner_module):
     assert owner.num_state_slots == 3
     assert owner.kv_pool.entries == 1 + 3 * owner.window.ring_blocks
     assert warmed == [owner]
+
+
+@pytest.mark.parametrize("single", [True, False])
+def test_the_rings_end_a_single_allocation(runner_module, monkeypatch, single):
+    """A fabric registers that one alone, and is told where the rings are in it."""
+    tensors = KVTransferTensors()
+    runner = _window_runner(runner_module, pool=True)
+    runner._bind_draft_state()
+    vars(runner.attn_metadata_builder).update(
+        invalidate_pool_rows=lambda: None,
+        paged_pool_bytes=lambda blocks: 64 * blocks,
+        allocate_kv_cache_tensors=lambda blocks, buf: {"pages": buf},
+        row_counts=dict,
+        get_kv_transfer_tensors=lambda: tensors,
+    )
+    runner.draft_kv_builder.invalidate_pool_rows = lambda: None  # keep its stub rows
+    runner._kv_pool_memory_provider = LocalPoolMemory()
+    runner._kv_pool_memory_provider.single_allocation = single
+    plan = SimpleNamespace(entries={STATE_SLOT_CLASS: 3}, total_reserved_bytes=0)
+    runner.pool_plan = plan
+    runner.state_runtime = SimpleNamespace(checkpoint_spec=None)
+    runner._recapture = SimpleNamespace()
+    runner._get_num_kv_heads = lambda: 1
+    monkeypatch.setattr(runner_module, "kv_cache_bindings", lambda runner: [])
+    monkeypatch.setattr(runner_module, "set_kv_cache_data", lambda *a, **k: None)
+    stats = {"allocated_bytes.all.current": 0}
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: stats)
+    runner.allocate_kv_cache(16, barrier=False)
+
+    rings, pool = runner.draft_kv_builder.kv_pool, runner.kv_cache
+    start, end = pool.data_ptr(), pool.data_ptr() + pool.numel()
+    assert (runner.pages.data_ptr(), runner.pages.numel()) == (start, 1024)
+    assert pool.numel() == 1024 + (rings.pool_bytes(rings.entries) if single else 0)
+    assert len(tensors.slot_regions) == 4  # K and V of two layers
+    for ring in tensors.slot_regions:
+        a, b = ring.base_addr, ring.base_addr + ring.total_bytes
+        assert start + 1024 <= a and b <= end if single else b <= start or end <= a
 
 
 @pytest.mark.parametrize("window_state", [True, False])

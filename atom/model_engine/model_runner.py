@@ -3025,6 +3025,8 @@ class ModelRunner:
         the imported pool on the P/D decode side; that side carves with the
         same walk rather than being told the offsets, so the two cannot drift.
         A builder that allocates its own answers zero and gets an empty region.
+        One more region ends the list: the state owner's per-request state,
+        empty where that has memory of its own (`_per_req_pool_bytes`).
         """
         builders = [self.attn_metadata_builder]
         if hasattr(self, "draft_kv_builder"):
@@ -3049,6 +3051,7 @@ class ModelRunner:
                     f"{type(builder).__name__} wants {size} B of the paged pool "
                     f"at {blocks} blocks but was charged {charged} B"
                 )
+        sizes.append(self._per_req_pool_bytes() if buf is None else 0)
         offsets, total = plan_regions(sizes)
         if buf is None:
             # Nothing to carve when every builder allocates its own (V4.1):
@@ -3083,8 +3086,17 @@ class ModelRunner:
             self._kv_pool_memory_provider = memory
         return memory
 
+    def _per_req_pool_bytes(self) -> int:
+        """Bytes the state owner's per-request state takes of the paged pool's
+        allocation; 0 where it has memory of its own."""
+        nbytes = self.state_builder.per_req_pool_bytes(self.pool_plan.entries)
+        if nbytes and self._kv_pool_memory().single_allocation:
+            return nbytes
+        return 0
+
     def _back_paged_pools(self, blocks: int, buf=None):
-        """Back every builder's paged pool and publish what comes back.
+        """Back every builder's paged pool and publish what comes back. Returns
+        the pool and the state owner's region of it (`_carve_paged_pool`).
 
         The one place, because there are two callers: this side allocates the
         buffer and the decode side of a P/D pair imports it. What the hook
@@ -3098,7 +3110,8 @@ class ModelRunner:
         # Make the pool visible to wake rollback from the first binding.
         if pool.numel():
             self.kv_cache = pool
-        for builder, region in zip(builders, regions):
+        *builder_regions, state_region = regions
+        for builder, region in zip(builders, builder_regions, strict=True):
             for name, value in builder.allocate_kv_cache_tensors(
                 blocks=blocks, buf=region
             ).items():
@@ -3111,15 +3124,17 @@ class ModelRunner:
                 )
                 or "nothing",
             )
-        return pool
+        return pool, state_region
 
-    def _allocate_per_req_state(self) -> None:
+    def _allocate_per_req_state(self, buf=None) -> None:
         """Per-request cache allocation (model-agnostic, delegated to the
         builders). For GDN this returns `{"mamba_k_cache": ..., "mamba_v_cache":
         ...}`; for stateless attentions an empty dict (no-op). Values are
         setattr'd on `self` so model layers can access them as
         `model_runner.<name>`. The state owner allocates it; the target always
-        gets the call, as a stateless one answers with nothing."""
+        gets the call, as a stateless one answers with nothing. `buf` is the
+        owner's region of the paged pool's allocation, None for memory of its
+        own (`_per_req_pool_bytes`)."""
         builders = [self.attn_metadata_builder]
         if self.state_builder is not self.attn_metadata_builder:
             builders.append(self.state_builder)
@@ -3127,7 +3142,12 @@ class ModelRunner:
         # if a later builder or the warmup fails during wake.
         self._per_req_state_names = []
         for builder in builders:
-            per_req_state = builder.allocate_per_req_cache(self.pool_plan.entries)
+            if buf is not None and builder is self.state_builder:
+                per_req_state = builder.allocate_per_req_cache(
+                    self.pool_plan.entries, buf=buf
+                )
+            else:
+                per_req_state = builder.allocate_per_req_cache(self.pool_plan.entries)
             # An interrupt can land immediately after any setattr.
             self._per_req_state_names.extend(per_req_state)
             for name, value in per_req_state.items():
@@ -3157,12 +3177,12 @@ class ModelRunner:
         # What comes back is only what a region cannot carry: scalars like
         # `aligned_index_dim` and the compact layer maps, setattr'd here so
         # their readers find them where they always have.
-        pool = self._back_paged_pools(num_kvcache_blocks)
+        pool, state_region = self._back_paged_pools(num_kvcache_blocks)
         # `_back_paged_pools` already bound it as `self.kv_cache`.
         if pool.numel():
             self._recapture.owns_shared_kv_pool = True
 
-        self._allocate_per_req_state()
+        self._allocate_per_req_state(state_region if state_region.numel() else None)
 
         # Build KVCacheConfig
         # lirong TODO: This is a simple solution to build KVCacheConfig,
