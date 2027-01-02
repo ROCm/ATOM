@@ -913,6 +913,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", str(1 << 20))
     ),
+    # `upload_numpy`: a pinned block for every size, not only past the pageable
+    # limit. A runtime may let smaller pageable copies wait for the work queued on
+    # the stream as well; a step prepared behind a running one then waits for it
+    # here. Same bytes. Off by default.
+    "ATOM_H2D_PINNED_UPLOADS": lambda: _flag_env("ATOM_H2D_PINNED_UPLOADS", "0"),
     # DSA MTP verify decode under DCP: keep the target's native per-token MLA
     # template in its buffers while the step's geometry repeats, instead of
     # planning it again; the layers rewrite only its items' KV ranges.

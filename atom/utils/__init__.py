@@ -663,10 +663,15 @@ def upload_numpy(arr: np.ndarray, device, *, non_blocking: bool = True) -> torch
     copy goes out on the current stream, so the event that makes reuse safe
     sits behind whatever is queued, and waiting on it costs what pageable
     costs. Only a block nobody else touches escapes that.
+
+    `ATOM_H2D_PINNED_UPLOADS` takes that block at every size.
     """
-    if arr.nbytes <= _PAGEABLE_H2D_LIMIT:
+    from atom.utils import envs
+
+    if arr.nbytes > _PAGEABLE_H2D_LIMIT:
+        _warn_oversize_upload(arr.nbytes)
+    elif not envs.ATOM_H2D_PINNED_UPLOADS:
         return torch.from_numpy(arr).to(device, non_blocking=non_blocking)
-    _warn_oversize_upload(arr.nbytes)
     return torch.from_numpy(arr).pin_memory().to(device, non_blocking=non_blocking)
 
 
