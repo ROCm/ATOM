@@ -389,6 +389,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_SAVE_PENDING_CKPT": lambda: _flag_env(
         "ATOM_SCHED_SAVE_PENDING_CKPT", "0"
     ),
+    # Full steps ahead that waiting requests reserve their place in a KV pool
+    # that copies prefixes from other ranks (`prefill_order.ReservedOrder`).
+    # Unset: 3 where it applies. 0: nothing is reserved.
+    "ATOM_POOL_RESERVE_PASSES": lambda: _optional_nonnegative_int_env(
+        "ATOM_POOL_RESERVE_PASSES"
+    ),
     # Queue-aware eviction (off by default): a free cached KV block or a PAGE
     # state checkpoint whose hash is in a waiting request's prompt chain is spent only
     # after every other evictable one, and then from the request furthest back
@@ -1937,7 +1943,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate, the short-first prefill order, the
     # shortest-first sort and the partial-reserve count;
-    # `BlockManager.can_allocate_memoized`).
+    # `BlockManager.can_allocate_memoized`) and the reservations of
+    # ATOM_POOL_RESERVE_PASSES (`BlockManager.cached_prefix_blocks`).
     # "0" re-walks every tick.
     "ATOM_PREFIX_WALK_MEMO": lambda: os.getenv("ATOM_PREFIX_WALK_MEMO", "1") == "1",
     # Hash the prompt block chain in the frontend and ship it to the engine.

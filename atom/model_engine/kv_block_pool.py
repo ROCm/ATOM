@@ -49,12 +49,14 @@ class KVBlockPool(ABC):
       `max_blocks`      how far `extend` may grow it
       `index_version`   bumped when a hash leaves the index or moves to another
                         block id; ids resolved at version v hold while it is v
+      `index_clears`    bumped by `clear_index`, whoever calls it
       `blocks_evicted`, `blocks_retired`   content destroyed, by cause
     """
 
     num_blocks: int
     max_blocks: int
     index_version: int
+    index_clears: int
     blocks_evicted: int
     blocks_retired: int
 
@@ -221,9 +223,32 @@ class KVBlockPool(ABC):
         blocks are indexed by `poll_fetches` once it lands."""
         return False
 
-    def fetch_pending(self, owner: Hashable) -> bool:
-        """Whether a background copy for `owner` is still in flight."""
+    def ask_async(
+        self,
+        owner: Hashable,
+        hashes: Sequence[int],
+        tokens_of: Callable[[int], array.array],
+        *,
+        reports_miss: bool = True,
+    ) -> bool:
+        """`fetch_async`, without the caller waiting to hear what other pools
+        hold: True, and `fetch_pending`, from the ask on. A later `poll_fetches`
+        takes in the answer and starts the copy, once there is room for all of it. `reports_miss`: whether
+        `take_removals` may tell of what was asked here."""
         return False
+
+    def drop_ask(self, owner: Hashable) -> bool:
+        """`owner` is gone: an ask not answered yet starts no copy, and no
+        `poll_fetches` tells of it. Whether there was one."""
+        return False
+
+    def fetch_pending(self, owner: Hashable) -> bool:
+        """Whether an ask or a background copy for `owner` is still in flight."""
+        return False
+
+    def fetch_size(self, owner: Hashable) -> int:
+        """Blocks the background copy in flight for `owner` writes into."""
+        return 0
 
     def take_removals(self) -> list[tuple[str, list[int]]]:
         """Blocks the backend found gone from a tier it does not evict itself,
@@ -232,11 +257,14 @@ class KVBlockPool(ABC):
         `take_fresh`. Empty for a backend with no such tier."""
         return []
 
-    def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:
-        """Index what finished background copies brought in. Once per
-        scheduling pass, before any prefix walk. For each owner whose copy
-        finished: which of the hashes it asked for are now indexed, by their
-        position among them."""
+    def poll_fetches(
+        self, *, wait_asks: bool = False
+    ) -> list[tuple[Hashable, list[int]]]:
+        """Index what finished background copies brought in. A scheduling pass
+        calls it before its first prefix walk, and may again with `wait_asks`:
+        wait for the answers still out (`ask_async`), not for the copies. For each
+        owner whose copy finished, or whose ask brought none: which of the hashes
+        it asked for are now indexed, by their position among them."""
         return []
 
     def take_block_copies(self) -> tuple[tuple[int, int], ...]:

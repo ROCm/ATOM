@@ -1359,7 +1359,7 @@ class EngineUtilityHandler:
                         "or KV offloaded, a weight sync)",
                     }
                 else:
-                    engine.scheduler.admission_closed = True
+                    engine.scheduler.close_admission()
                     reply = {
                         "cmd": PAUSE_GENERATION_CMD,
                         "drained": engine.scheduler.is_finished()

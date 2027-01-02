@@ -1225,6 +1225,7 @@ class Scheduler:
             state_runtime=state_runtime,
             kv_connector=self.kv_connector,
             retain_waiting_prefix=retain,
+            prefix_copies=self.prefill_order.prefix_copies,
         )
         self.waiting_retention = None
         if isinstance(self.block_manager.kv, RetainingBlockPool):
@@ -1845,9 +1846,9 @@ class Scheduler:
         prefix the ones behind can wait for. A receive parked for its load
         takes a seat and blocks, not a row. It admits nothing; asking
         admission's questions does what asking them does: a shared prefix
-        starts copying in, and the connector's admission gate (registered at
-        arrival, or by the walk's gate check) can notice an expired
-        admission. It does not foresee what Phase 2 learns only by admitting:
+        starts copying in (not where requests reserve), and the connector's
+        admission gate (registered at arrival, or by the walk's gate check) can
+        notice an expired admission. It does not foresee what Phase 2 learns only by admitting:
         a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
         `pd_admission`'s check, an allocation that fails, a tier load (only
         the connector's match can tell; such a request counts as a local
@@ -1981,8 +1982,8 @@ class Scheduler:
         blocked head's `walk_past`, whose window it does not start). Two keep
         their effect in the walk too: the connector's admission gate
         (`admission_ready` can expire a chunked admission, which Phase 2 then
-        rejects) and `shared_prefix_pending` (it starts the copy, as main's
-        prefix walk does). Charges the lookup bypass bound
+        rejects) and `shared_prefix_pending` (it starts the copy as the prefix
+        walk does, not where requests reserve). Charges the lookup bypass bound
         (`_spends_bypass`) and records an uncertain answer on `admission`."""
         charged_at_head = admission.has_bypass_charge and self._spends_bypass(seq)
         if charged_at_head:
@@ -2119,6 +2120,8 @@ class Scheduler:
                 )
                 num_cached_blocks = hbm_probe.num_cached_blocks
             if num_cached_blocks < 0:
+                if not admission.is_walk:
+                    self.prefill_order.no_room(self, seq)
                 return AdmissionDecision(AdmissionAction.BLOCKED)
             if needs_remote_load and num_cached_blocks > 0:
                 # The walk's needs a load only for a receive, never a tier's.
@@ -2859,6 +2862,11 @@ class Scheduler:
             and not self.deferred_free_blocks
         )
 
+    def close_admission(self) -> None:
+        """Hold back the requests that have not started, until a drain has ended."""
+        self.admission_closed = True
+        self.prefill_order.admission_closed(self)
+
     def _held_back(self, seq: Sequence) -> bool:
         """Whether ``seq`` waits for the drain to end (``admission_closed``): it has
         produced no token (an aborted one is reclaimed as always). A remote-KV receive in
@@ -3363,8 +3371,9 @@ class Scheduler:
         total_blocks = bm.kv.num_usable_blocks
         # `num_pool_blocks`, not `seq.num_blocks`: the latter counts global
         # blocks, while the pool is sized and drawn per-rank. Under dcp>1 the
-        # two differ by `dcp_world_size`.
-        pool_blocks = bm.num_pool_blocks(num_tokens)
+        # two differ by `dcp_world_size`. With the draft's lookahead, as admission
+        # charges it.
+        pool_blocks = bm.num_pool_blocks(num_tokens + bm.draft_lookahead)
         if pool_blocks > total_blocks:
             scope = (
                 f" (per-rank, dcp={bm.dcp_world_size})" if bm.dcp_world_size > 1 else ""

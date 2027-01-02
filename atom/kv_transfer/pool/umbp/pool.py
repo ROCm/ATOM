@@ -55,13 +55,16 @@ import time
 from collections import deque
 from collections.abc import Callable, Hashable, Iterable, Sequence
 from itertools import islice, pairwise
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from atom.distributed.kv_events import MEDIUM_CPU
 from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.kv_block import Block, pack_tokens
 from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
+
+if TYPE_CHECKING:
+    from concurrent.futures import Future
 
 logger = logging.getLogger("atom")
 
@@ -163,14 +166,25 @@ def _hash(key: bytes) -> int:
     return int.from_bytes(key, "little")
 
 
+class _Ask(NamedTuple):
+    """A probe of the group's pools out on the ask threads (`ask_async`)."""
+
+    future: Future
+    keys: list[bytes]
+    hashes: list[int]
+    tokens_of: Callable[[int], array.array]
+    reports_miss: bool
+    generation: int  # `index_clears` it was asked under
+
+
 class UmbpL1Pool(KVBlockPool):
     """`KVBlockPool` over the blocks UMBP manages (the `[P, N)` part).
 
     `client` is MORI's `mori_umbp_l1.L1Client`, which needs `Fetch` with
     `dst_slots` / `probe_only` and `Attach` with an external handle (ROCm/mori
-    #1045). Its calls may come from several threads at once -- the scheduler's
-    and the background fetches' -- which the client allows: each call is one
-    gRPC request on a shared channel, with the GIL released.
+    #1045). Its calls may come from several threads at once -- the scheduler's,
+    the asks' and the background fetches' -- which the client allows: each call
+    is one gRPC request on a shared channel, with the GIL released.
     """
 
     shares_content = True
@@ -227,18 +241,22 @@ class UmbpL1Pool(KVBlockPool):
         self.blocks_fetched = 0
         self.bytes_fetched = 0
         self.fetch_seconds = 0.0
-        # owner -> (future, block ids, hashes, tokens_of, start, generation) of a copy
-        # into held blocks (`fetch_async`).
+        # owner -> (future, block ids, hashes, number of the first of them in what was
+        # asked for, tokens_of, start, generation) of a copy into held blocks.
         self._fetches: dict = {}
+        # owner -> the ask whose answer `poll_fetches` turns into such a copy.
+        self._asks: dict[Hashable, _Ask] = {}
+        self._ask_executor = None
+        self.probe_failures = 0
         # With a backing store under the pools (`store` setting): the first
         # hash of each probe that no pool of the group could supply to this
         # rank and the store did not report holding.
         self.reports_misses = False
         self._fetch_misses: list[int] = []
         self._executor = None
-        # Bumped by `clear_index`: a copy started before a clear (a weight
-        # update, a cache reset) must not be indexed after it.
-        self._clear_generation = 0
+        # A copy started before a clear (a weight update, a cache reset) must not
+        # be indexed after it.
+        self.index_clears = 0
 
     # ------------------------------- counts -------------------------------- #
     @property
@@ -325,7 +343,7 @@ class UmbpL1Pool(KVBlockPool):
         self._client.clear(self.pool_id)
         self._hash_to_block_id.clear()
         self.index_version += 1
-        self._clear_generation += 1
+        self.index_clears += 1
         for block in self.blocks:
             if block.ref_count == 0:
                 block.hash = -1
@@ -581,7 +599,92 @@ class UmbpL1Pool(KVBlockPool):
         if not hashes:
             return False
         keys = [_key(h) for h in hashes]
+        available = self._heard(lambda: self._probe(keys))
+        if available is None:
+            return False
+        self._note_miss(hashes, available)
+        return self._start_copy(owner, keys, hashes, tokens_of, available)
+
+    def ask_async(
+        self,
+        owner: Hashable,
+        hashes: Sequence[int],
+        tokens_of: Callable[[int], array.array],
+        *,
+        reports_miss: bool = True,
+    ) -> bool:
+        """`fetch_async` with the probe, which changes nothing at UMBP, on a
+        thread of its own. The blocks to copy into are asked for on this one, by
+        `poll_fetches`: after every hold and release made before."""
+        self._check_fetch_state()
+        if self.fetch_pending(owner):
+            return True
+        if not hashes:
+            return False
+        keys = [_key(h) for h in hashes]
+        self._asks[owner] = _Ask(
+            self._ask_threads().submit(self._probe, keys),
+            keys,
+            list(hashes),
+            tokens_of,
+            reports_miss,
+            self.index_clears,
+        )
+        return True
+
+    def drop_ask(self, owner: Hashable) -> bool:
+        ask = self._asks.pop(owner, None)
+        if ask is None:
+            return False
+        ask.future.cancel()  # one not sent yet does not hold up the others
+        return True
+
+    def _take_answers(self, wait: bool) -> list[tuple[Hashable, list[int]]]:
+        """Start the copies of the asks that have answered, or `wait` for all.
+        Returns the owners it started none for, as `poll_fetches` does. An ask
+        whose blocks do not all fit now stays: a part would be all it gets."""
+        nothing = []
+        for owner, ask in list(self._asks.items()):
+            if not wait and not ask.future.done():
+                continue
+            available = self._heard(ask.future.result)
+            first = 0
+            if available is None or ask.generation != self.index_clears:
+                available = 0
+            else:
+                # Not what was computed here since.
+                index = self._hash_to_block_id
+                while first < available and ask.hashes[first] in index:
+                    first += 1
+                if available - first > self._room():
+                    continue
+                if ask.reports_miss:
+                    self._note_miss(ask.hashes, available)
+            del self._asks[owner]
+            if not self._start_copy(
+                owner, ask.keys, ask.hashes, ask.tokens_of, available, first
+            ):
+                nothing.append((owner, []))
+        return nothing
+
+    def _heard(self, answer: Callable[[], int]) -> int | None:
+        """What a probe answered, or None when it failed (an RPC deadline under
+        load). It moved nothing, so the request goes on with what is here, as
+        if no other pool held more; raising would end the engine."""
+        try:
+            return answer()
+        except Exception:
+            self.probe_failures += 1
+            message = "UMBP pool %s: a probe of the other pools failed (%d so far)"
+            logger.warning(message, self.pool_id, self.probe_failures, exc_info=True)
+            return None
+
+    def _probe(self, keys: list[bytes]) -> int:
+        """How many leading `keys` could be here after a copy."""
         *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+        return available
+
+    def _note_miss(self, hashes: Sequence[int], available: int) -> None:
         # One UMBP server (`ipc`; the settings refuse a store with `fabric`)
         # counts the leading run of keys it could load here (mori's
         # `PoolManager::Fetch`, probe only): the first key it does not count
@@ -589,8 +692,19 @@ class UmbpL1Pool(KVBlockPool):
         # store did not report holding.
         if self.reports_misses and available < len(hashes):
             self._fetch_misses.append(hashes[available])
-        room = self.num_free - len(self._stash) - len(self._granted)
-        n = min(available, room)
+
+    def _start_copy(
+        self,
+        owner: Hashable,
+        keys: list[bytes],
+        hashes: Sequence[int],
+        tokens_of: Callable[[int], array.array],
+        available: int,
+        first: int = 0,
+    ) -> bool:
+        """Copy in the leading `available` of `hashes`, from number `first` on;
+        True when that started."""
+        n = min(available - first, self._room())
         if n <= 0:
             return False
         self.prepare(n)
@@ -602,21 +716,31 @@ class UmbpL1Pool(KVBlockPool):
             # Held at UMBP since it granted them; nothing to tell it.
             self.allocate(block_id)
         future = self._fetch_executor().submit(
-            self._client.fetch, self.pool_id, keys[:n], dst_slots=ids
+            self._client.fetch, self.pool_id, keys[first : first + n], dst_slots=ids
         )
         self._fetches[owner] = (
             future,
             ids,
-            list(hashes[:n]),
+            list(hashes[first : first + n]),
+            first,
             tokens_of,
             time.perf_counter(),
-            self._clear_generation,
+            self.index_clears,
         )
         return True
 
+    def _room(self) -> int:
+        """Blocks a copy may take. The stash is room too: granted already, and
+        `prepare` asks for the rest."""
+        return self.num_free - len(self._granted)
+
     def fetch_pending(self, owner: Hashable) -> bool:
         self._check_fetch_state()
-        return owner in self._fetches
+        return owner in self._fetches or owner in self._asks
+
+    def fetch_size(self, owner: Hashable) -> int:
+        entry = self._fetches.get(owner)
+        return 0 if entry is None else len(entry[1])
 
     def take_removals(self) -> list[tuple[str, list[int]]]:
         """The first hash each probe since the last call did not count
@@ -629,15 +753,16 @@ class UmbpL1Pool(KVBlockPool):
         if self._fetch_error is not None:
             raise self._fetch_error
 
-    def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:
-        """Index what finished copies brought in; release the rest."""
+    def poll_fetches(self, *, wait_asks: bool = False) -> list:
+        """Start the copies whose probe has answered, then index what finished
+        copies brought in and release the rest."""
         self._check_fetch_state()
-        if not self._fetches:
-            return []
-        finished = []
+        finished = self._take_answers(wait_asks)
         done = [o for o, entry in self._fetches.items() if entry[0].done()]
         for owner in done:
-            future, ids, hashes, tokens_of, started, generation = self._fetches[owner]
+            future, ids, hashes, first, tokens_of, started, generation = self._fetches[
+                owner
+            ]
             try:
                 slots, _, copied, copied_bytes, *_ = future.result()
                 if self._fabric and list(slots) != ids[: len(slots)]:
@@ -661,15 +786,15 @@ class UmbpL1Pool(KVBlockPool):
                 slots, copied, copied_bytes = [], 0, 0
             del self._fetches[owner]
             # Content from before a clear is not indexed again.
-            landed = len(slots) if generation == self._clear_generation else 0
+            landed = len(slots) if generation == self.index_clears else 0
             index = self._hash_to_block_id
             indexed = []
             for i, block_id in enumerate(ids):
                 h = hashes[i]
                 # Computed here meanwhile: keep that copy, drop this one.
                 if i < landed and h not in index:
-                    self.publish(block_id, h, tokens_of(i))
-                    indexed.append(i)
+                    self.publish(block_id, h, tokens_of(first + i))
+                    indexed.append(first + i)
                 self.free(block_id)
             if indexed:
                 # A memoised walk stops at a miss it rereads; make it reread.
@@ -701,13 +826,22 @@ class UmbpL1Pool(KVBlockPool):
             self._executor = ThreadPoolExecutor(4, thread_name_prefix="umbp-fetch")
         return self._executor
 
+    def _ask_threads(self):
+        if self._ask_executor is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            # Not the copies' threads: an ask must not queue behind them.
+            self._ask_executor = ThreadPoolExecutor(2, thread_name_prefix="umbp-ask")
+        return self._ask_executor
+
     def close(self) -> None:
         try:
             self.flush()
         except Exception:  # noqa: BLE001 - the server may already be gone
             logger.debug("UMBP pool %s: flush on close failed", self.pool_id)
-        if self._executor is not None:
-            self._executor.shutdown(wait=False, cancel_futures=True)
+        for executor in (self._ask_executor, self._executor):
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
 
 
 class UmbpPoolMemory(KVPoolMemory):
@@ -1010,8 +1144,8 @@ class UmbpBlockPool(KVBlockPool):
         self._kept_issued: list[tuple[int, int, bytes, int]] = []
         self.blocks_kept = 0
         self._version = 0
-        # Bumped by `clear_index`; a move recorded before it publishes nothing.
-        self._clear_generation = 0
+        # A move recorded before a clear publishes nothing.
+        self.index_clears = 0
         self.blocks_demoted = 0
         self.demotions_dropped = 0
         self._logged_demoted = 0
@@ -1161,14 +1295,14 @@ class UmbpBlockPool(KVBlockPool):
         if slot is None:
             return
         self._copies.append((block_id, slot + self.offset))
-        self._unissued.append((slot, h, pack_tokens(token_ids), self._clear_generation))
+        self._unissued.append((slot, h, pack_tokens(token_ids), self.index_clears))
         self.blocks_written_through += 1
 
     def clear_index(self) -> None:
         self.private.clear_index()
         self.umbp.clear_index()
         self._version += 1
-        self._clear_generation += 1
+        self.index_clears += 1
 
     # ---------------------------- allocation ------------------------------- #
     def prepare(self, count: int) -> None:
@@ -1217,7 +1351,7 @@ class UmbpBlockPool(KVBlockPool):
         if slot is None:
             return
         self._copies.append((block_id, slot + self.offset))
-        self._unissued.append((slot, h, pack_tokens(token_ids), self._clear_generation))
+        self._unissued.append((slot, h, pack_tokens(token_ids), self.index_clears))
         self.blocks_demoted += 1
 
     def _take_umbp_slot(self) -> int | None:
@@ -1242,7 +1376,7 @@ class UmbpBlockPool(KVBlockPool):
         self.private.allocate(block_id)
         self._copies.append((slot + self.offset, block_id))
         self._kept_unissued.append(
-            (block_id, h, pack_tokens(token_ids), self._clear_generation)
+            (block_id, h, pack_tokens(token_ids), self.index_clears)
         )
         self.blocks_kept += 1
 
@@ -1262,7 +1396,7 @@ class UmbpBlockPool(KVBlockPool):
             return
         # A move recorded before a clear carries content from before it.
         for slot, h, token_ids, generation in self._issued:
-            current = generation == self._clear_generation
+            current = generation == self.index_clears
             # A demoted block: unless it was computed again meanwhile. A
             # written-through one: its private copy stays, so only UMBP's
             # part decides.
@@ -1275,7 +1409,7 @@ class UmbpBlockPool(KVBlockPool):
             self.umbp.free(slot)
         self._issued.clear()
         for block_id, h, token_ids, generation in self._kept_issued:
-            current = generation == self._clear_generation
+            current = generation == self.index_clears
             if current and self.lookup(h) == -1:
                 self.private.publish(block_id, h, token_ids)
             self.private.free(block_id)
@@ -1339,14 +1473,23 @@ class UmbpBlockPool(KVBlockPool):
     def fetch_async(self, owner: Hashable, hashes, tokens_of) -> bool:
         return self.umbp.fetch_async(owner, hashes, tokens_of)
 
+    def ask_async(self, owner, hashes, tokens_of, *, reports_miss=True) -> bool:
+        return self.umbp.ask_async(owner, hashes, tokens_of, reports_miss=reports_miss)
+
+    def drop_ask(self, owner: Hashable) -> bool:
+        return self.umbp.drop_ask(owner)
+
     def fetch_pending(self, owner: Hashable) -> bool:
         return self.umbp.fetch_pending(owner)
+
+    def fetch_size(self, owner: Hashable) -> int:
+        return self.umbp.fetch_size(owner)
 
     def take_removals(self) -> list[tuple[str, list[int]]]:
         return self.umbp.take_removals()
 
-    def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:
-        return self.umbp.poll_fetches()
+    def poll_fetches(self, *, wait_asks: bool = False) -> list:
+        return self.umbp.poll_fetches(wait_asks=wait_asks)
 
     def flush(self) -> None:
         self.umbp.flush()

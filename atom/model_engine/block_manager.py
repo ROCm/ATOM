@@ -44,6 +44,7 @@ from atom.model_engine.page_unit_checkpoint import (
     checkpoint_copy_ops_per_batch,
 )
 from atom.model_engine.per_request_state import StateRebuild
+from atom.model_engine.pool_reservation import PrefixCopies
 from atom.model_engine.prefix_hash import (
     block_hash,
     chained_block_hashes,
@@ -269,6 +270,7 @@ class BlockManager:
         state_runtime: StateRuntime = DEFAULT_STATE_RUNTIME,
         kv_connector: Any = None,
         retain_waiting_prefix: bool = False,
+        prefix_copies: type[PrefixCopies] = PrefixCopies,
     ):
         self._min_load_tokens = config.offload_min_load_tokens
         # Asked whether a P/D receive brings a request's state whole.
@@ -330,13 +332,12 @@ class BlockManager:
         self.shipped_chains_rejected: int = 0
         self.total_evicted_blocks: int = 0
         # `can_allocate_memoized`'s memo, validated against the hashes
-        # evicted or remapped since (`_note_index_change`) and `clear_cache`.
+        # evicted or remapped since (`_note_index_change`) and the pool's clears.
         self._cached_walks: WeakKeyDictionary[Sequence, _CachedWalk] = (
             WeakKeyDictionary()
         )
         self._recent_index_changes: deque[int] = deque(maxlen=_RECENT_INDEX_CHANGES)
         self._index_changes = 0
-        self._index_clears = 0
         self.walk_memo: bool = envs.ATOM_PREFIX_WALK_MEMO
         # `_hit_walk`, whose ids `allocate` claims; off = per-block walks.
         self.fast_prefix_walk: bool = envs.ATOM_PREFIX_FAST_WALK
@@ -396,11 +397,9 @@ class BlockManager:
             if self.swa_checkpoints is not None and hasattr(self.kv, "dedupe"):
                 # the images are filed under content hashes, not block ids: a second copy of a block's content is of no use to a hit and holds a unit
                 self.kv.dedupe = True
-        # Sequences whose prompt chain a content-sharing pool was already asked
-        # for (`_fetch_shared_prefix`), by the seed it was asked under.
-        self._shared_prefix_asked: WeakKeyDictionary[Sequence, int] = (
-            WeakKeyDictionary()
-        )
+        # When a content-sharing pool is asked for a request's prefix, and what
+        # is held for it until its admission.
+        self.prefix_copies = prefix_copies(self)
         # The background copies to tell the event stream of once they land:
         # by owner, the sequence, the first block it asked for and its chain.
         self._shared_fetches: dict[Any, tuple[Sequence, int, list[int]]] = {}
@@ -1756,6 +1755,7 @@ class BlockManager:
             protected_hash=protected_hash,
         )
         self._record_checkpoint_end(seq)
+        reserved += self.prefix_copies.kept_from(seq, num_new_blocks)
         if not self._has_page_units(num_new_blocks + reserved, protected_hash):
             return -1
         # `record_allocation` re-checks a joint against this demand instead of
@@ -1850,7 +1850,7 @@ class BlockManager:
     def _walk_prefix(self, seq: Sequence) -> _PrefixWalk:
         """`seq`'s contiguous HBM prefix hit, the costly half of `can_allocate`."""
         if self.kv.shares_content and self.enable_prefix_caching:
-            self._fetch_shared_prefix(seq)
+            self.prefix_copies.before_walk(seq)
         prompt = self._prompt_hashes(seq)
         if self.fast_prefix_walk:
             hashes, ids = self._hit_walk(seq, prompt)
@@ -1869,19 +1869,17 @@ class BlockManager:
             seq.num_tokens, seq.cache_seed, self.kv.index_version, hashes, ids
         )
 
-    def _fetch_shared_prefix(self, seq: Sequence) -> None:
+    def fetch_shared_prefix(
+        self, seq: Sequence, fetch_async: Callable[..., bool]
+    ) -> None:
         """Have the pool bring in `seq`'s prompt from the group's pools or the
-        store under them.
-
-        Once per sequence and cache seed, before its first walk: the blocks
-        arrive free and indexed, so the walk that follows hits them like any
-        local prefix and `allocate` claims them. Only the part of the chain
+        store under them, with the pool's `fetch_async` or `ask_async` where it
+        copies in the background. `PrefixCopies` says when, and whether the blocks,
+        which arrive free and indexed, are held until `allocate` claims them like
+        any local prefix. Only the part of the chain
         past the local hit is asked for, and never the last hash block, which
         the walk does not match either.
         """
-        if self._shared_prefix_asked.get(seq) == seq.cache_seed:
-            return
-        self._shared_prefix_asked[seq] = seq.cache_seed
         n = self._n_hash_blocks(seq) - 1
         if n <= 0:
             return
@@ -1898,7 +1896,7 @@ class BlockManager:
         if self.kv.async_fetch:
             # Copied in the background; the scheduler holds the sequence back
             # while it is in flight (`shared_prefix_pending`).
-            started = self.kv.fetch_async(seq.id, chain[local:], tokens_of)
+            started = fetch_async(seq.id, chain[local:], tokens_of)
             if started and self._events_enabled:
                 self._shared_fetches[seq.id] = (seq, local, chain)
             self._record_pool_removals(seq.cache_seed)
@@ -1919,15 +1917,21 @@ class BlockManager:
         for medium, hashes in removals:
             self._event_log.append(_make_block_removed(hashes, medium))
 
-    def poll_shared_fetches(self) -> None:
+    def poll_shared_fetches(self, *, wait_asks: bool = False) -> None:
         """Index what finished background copies brought in, and report those
         blocks to the event stream. A consumer of the events otherwise never
         learns that this rank holds them, and cannot place the blocks the rank
-        then computes after them, whose parent it has not seen stored here."""
-        for owner, indexed in self.kv.poll_fetches():
+        then computes after them, whose parent it has not seen stored here.
+        `wait_asks`: hear first what other pools hold for every request asked
+        for (`KVBlockPool.ask_async`)."""
+        # First hold what was computed here since: no copy may evict it.
+        self.prefix_copies.landed()
+        for owner, indexed in self.kv.poll_fetches(wait_asks=wait_asks):
             entry = self._shared_fetches.pop(owner, None)
             if entry is not None and indexed:
                 self._record_fetched(*entry, indexed)
+        self._record_pool_removals(-1)  # of the asks answered just now
+        self.prefix_copies.landed()
 
     def _record_fetched(
         self, seq: Sequence, first: int, chain: list[int], indexed
@@ -1958,13 +1962,22 @@ class BlockManager:
         """Whether `seq` should wait for its prefix to arrive from the group's
         pools or the store under them.
 
-        Starts the copy on the first ask (`_fetch_shared_prefix`, which a
-        walk would otherwise start), so the scheduler can ask before probing.
+        Starts the copy on the first ask (`PrefixCopies`, which a walk would
+        otherwise start), so the scheduler can ask before probing. Where
+        requests reserve (`PoolReservations`), only a reservation starts it, and
+        a request without one waits.
         """
-        if not self.fetches_shared_prefix:
-            return False
-        self._fetch_shared_prefix(seq)
-        return self.kv.fetch_pending(seq.id)
+        return self.fetches_shared_prefix and self.prefix_copies.is_pending(seq)
+
+    def cached_prefix_blocks(self, seq: Sequence) -> list[int]:
+        """The blocks here of `seq`'s contiguous prefix hit, by the memoised walk."""
+        return self._memoised_walk_of()(seq).ids
+
+    def drop_shared_prefix_ask(self, seq: Sequence) -> None:
+        """`seq` no longer waits for its prefix: an ask of other pools that has
+        not answered starts no copy. One in flight lands as before."""
+        if self.kv.drop_ask(seq.id):
+            self._shared_fetches.pop(seq.id, None)
 
     def _admission_walk(self, seq: Sequence) -> _PrefixWalk:
         """The exact probe's walk, kept on the fast walk for `seq`'s `allocate`
@@ -2063,9 +2076,10 @@ class BlockManager:
 
         The walk is reused while nothing it read moved: no `watched` hash was
         evicted or remapped to another block (`_note_index_change`; more than
-        `_RECENT_INDEX_CHANGES` since the last check re-walks), no
-        `clear_cache`, the first miss still resolves the same (a hit only grows
-        by a publish of that hash), and token count and seed are unchanged.
+        `_RECENT_INDEX_CHANGES` since the last check re-walks), nobody cleared
+        the pool's index (`index_clears`), the first miss still resolves the same
+        (a hit only grows by a publish of that hash), and token count and seed
+        are unchanged.
         `probe`: filled with the fit, as `can_allocate`'s.
         """
         return self._evaluate(seq, self._memoised_walk_of(), False, None, probe)
@@ -2143,7 +2157,7 @@ class BlockManager:
             watched.add(boundary_hash)
         self._cached_walks[seq] = _CachedWalk(
             walk=walk,
-            index_clears=self._index_clears,
+            index_clears=self.kv.index_clears,
             index_changes_seen=self._index_changes,
             watched=watched,
             boundary_hash=boundary_hash,
@@ -2157,7 +2171,7 @@ class BlockManager:
         if (
             memo.walk.num_tokens != seq.num_tokens
             or memo.walk.cache_seed != seq.cache_seed
-            or memo.index_clears != self._index_clears
+            or memo.index_clears != self.kv.index_clears
         ):
             return False
         new = self._index_changes - memo.index_changes_seen
@@ -2614,6 +2628,8 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
+        # What it reserved is its own from here: claimed above, and taken below.
+        self.prefix_copies.release(seq)
         fresh = self.num_pool_blocks(len(seq)) - len(seq.block_table)
         if not self._take_fresh_run(seq.block_table, fresh):
             self.kv.prepare(fresh)
@@ -4129,6 +4145,7 @@ class BlockManager:
             self.kv.eviction_stats()
             | self.state.occupancy()
             | self.state_checkpoint_fates()
+            | self.prefix_copies.stats()
         )
 
     def checkpointers_at(
@@ -4676,6 +4693,7 @@ class BlockManager:
         return keep
 
     def deallocate(self, seq: Sequence):
+        self.prefix_copies.release(seq)  # aborted while it waited
         if self.swa is not None:
             table = seq.block_table
             prompt_blocks = self._swa_prompt_blocks(seq)
@@ -4922,13 +4940,13 @@ class BlockManager:
         admin APIs. Does NOT touch blocks currently held by live sequences —
         they remain valid via their block_table refs, just unhashable for
         future requests."""
+        self.prefix_copies.clear()
         self.kv.clear_index()
         self._state_checkpoint_cache.clear_index()
         if self.swa is not None:
             self.swa.reset_retained()
         if self.swa_checkpoints is not None:
             self.swa_checkpoints.clear_index()
-        self._index_clears += 1
         if self._event_log is not None:
             self._event_log.append(_make_all_cleared())
 

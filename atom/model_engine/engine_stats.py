@@ -702,6 +702,13 @@ class EngineStats:
             f"state: {p['slots_used']}/{p['slots_total']} used, "
             f"{p['slots_held']} checkpointed, {p['slots_vacant']} vacant"
         )
+        if "requests_reserved" in p:  # ATOM_POOL_RESERVE_PASSES
+            logger.info(
+                "[Pool Reservations] "
+                f"{p['requests_reserved']} waiting requests: "
+                f"{p['blocks_held_for_waiting']} blocks held, "
+                f"{p['blocks_kept_for_waiting']} kept free"
+            )
         # The state pool's own losses, which `blocks_evicted` cannot express:
         # a checkpoint can die without any block dying (`evicted`, the pool ran
         # out of slots) or *because* a block died (`orphaned`, the prefix it
