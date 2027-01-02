@@ -1135,6 +1135,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_GLUON_FUSED_AR": lambda: (
         os.getenv("ATOM_ENABLE_GLUON_FUSED_AR", "1") == "1"
     ),
+    # MiniMax-M3 EP decode at TP 1 (DP attention) on gfx1250, with the one-launch
+    # EP combine tail and an MXFP8 next input norm: a MoE layer's combine tail runs
+    # in the next layer's input-norm launch (residual add + Gemma RMSNorm + MXFP8,
+    # mono/gfx1250/ep_combine_tail.ep_tail_input_norm) instead of two launches.
+    # The residual is the same bytes; the norm's square sum is summed in another
+    # order (rare one-step E4M3 / E8M0 differences). Opt-in for A/B.
+    "ATOM_MINIMAX_M3_EP_TAIL_NORM": lambda: _flag_env("ATOM_MINIMAX_M3_EP_TAIL_NORM"),
+    # With ATOM_MINIMAX_M3_EP_TAIL_NORM: the fewest rows of a step whose combine
+    # tail is deferred into the next input norm (under DP every rank runs the
+    # group's height, so these are the step's rows, not a rank's own requests).
+    # Unset: mono/gfx1250/ep_combine_tail.TAIL_NORM_MIN_ROWS (64), where the fused
+    # launch -- one workgroup a row -- started to win on DP4 / EP4. An A/B knob
+    # for layouts whose ranks run fewer rows (DEP8); read when the model pairs the
+    # layers (post_load), at most TAIL_NORM_MAX_ROWS (256).
+    "ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS": lambda: _optional_int_env(
+        "ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS", min_value=1
+    ),
+    # The one-launch EP combine tail (plain or with the next input norm): its
+    # cross-device barrier pushes the phase to the peers before the arrival
+    # fetch-add, which moves off the polling wave (kernels/ep_combine_tail.py,
+    # `early_push`). Same protocol and bytes. Read per launch build. Opt-in.
+    "ATOM_M3_EP_TAIL_EARLY_PUSH": lambda: _flag_env("ATOM_M3_EP_TAIL_EARLY_PUSH"),
     # DSpark block sampling: replace the Markov head's
     #   bias = W1[x] @ W2.float().t() ; argmax(base_logits + bias)
     # with one fused Triton kernel (atom/model_ops/dspark_markov_argmax.py).
@@ -1676,6 +1698,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TP-partial, all-reduced by the next layer's fused AR + RMSNorm, instead
     # of the MegaMoE kernel. "0": MegaMoE on every step.
     "ATOM_M3_TP_SMALL_MOE": lambda: os.getenv("ATOM_M3_TP_SMALL_MOE", "1") == "1",
+    # MiniMax-M3 EP decode on gfx1250: when the routed experts take the scale and the
+    # shared add (`MiniMaxM3MoE.reduce_adds_shared`), MegaMoE's fused-scatter combine
+    # barrier + reduce run in ATOM's one-launch combine tail
+    # (mono/gfx1250/ep_combine_tail). "0" (default): aiter's own sync + reduce.
+    "ATOM_MINIMAX_M3_EP_COMBINE_TAIL": lambda: os.getenv(
+        "ATOM_MINIMAX_M3_EP_COMBINE_TAIL", "0"
+    )
+    == "1",
     # Gate/Up interleave mode for MoE weight preshuffle and kernel gate_mode.
     # "0" (default) = SEPARATED layout; "1" = INTERLEAVE layout. Always
     # INTERLEAVE on gfx1250: aiter's gfx1250 fused_moe takes no other layout.

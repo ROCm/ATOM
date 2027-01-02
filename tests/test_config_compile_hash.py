@@ -72,6 +72,19 @@ def test_the_m3_tp_small_moe_switch_keys_the_compile_cache(monkeypatch):
     assert _hash(moe_backend="mega") != on
 
 
+def test_the_m3_ep_tail_switches_key_the_compile_cache(monkeypatch):
+    # With both on, the paired MoE layers and the next layers' input norms are
+    # other ops in the traced graph (`MiniMaxM3Model._bind_ep_tail_norm`); a
+    # restart with another setting must not reuse the compiled artifact.
+    monkeypatch.delenv("ATOM_MINIMAX_M3_EP_COMBINE_TAIL", raising=False)
+    monkeypatch.delenv("ATOM_MINIMAX_M3_EP_TAIL_NORM", raising=False)
+    off = _hash()
+    monkeypatch.setenv("ATOM_MINIMAX_M3_EP_COMBINE_TAIL", "1")
+    tail = _hash()
+    monkeypatch.setenv("ATOM_MINIMAX_M3_EP_TAIL_NORM", "1")
+    assert len({off, tail, _hash()}) == 3
+
+
 def test_the_moe_backend_keys_the_compile_cache(monkeypatch):
     # TP MegaMoE traces another MoE op and other norms' all-reduces, with the
     # small-M dispatch off too.
